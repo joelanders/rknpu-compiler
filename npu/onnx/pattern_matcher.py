@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
-from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, Precision
+from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp, CastOp, Precision
 
 
 class PatternMatcher:
@@ -217,6 +217,45 @@ class PatternMatcher:
                 return [a_info.shape]
             return [()]
 
+        elif node.op_type == 'ReduceMean':
+            # ReduceMean: output shape depends on axes and keepdims
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape:
+                # Get axes and keepdims from attributes
+                axes = []
+                keepdims = True
+                for attr in node.attribute:
+                    if attr.name == "axes":
+                        axes = list(attr.ints)
+                    elif attr.name == "keepdims":
+                        keepdims = bool(attr.i)
+
+                if keepdims:
+                    output_shape = list(a_info.shape)
+                    for axis in axes:
+                        if axis < 0:
+                            axis = len(output_shape) + axis
+                        output_shape[axis] = 1
+                    return [tuple(output_shape)]
+                else:
+                    output_shape = [s for i, s in enumerate(a_info.shape) if i not in axes]
+                    return [tuple(output_shape) if output_shape else (1,)]
+            return [()]
+
+        elif node.op_type == 'LayerNormalization':
+            # LayerNorm: output shape = input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'Cast':
+            # Cast: output shape = input shape (only dtype changes)
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
         else:
             return [()] * len(node.output)
 
@@ -245,6 +284,18 @@ class PatternMatcher:
         # Elementwise unary
         elif op_type in ("Relu", "Sigmoid", "Tanh"):
             return self._match_elementwise_unary(node, op_type, graph)
+
+        # Reduction operations
+        elif op_type == "ReduceMean":
+            return self._match_reducemean(node, graph)
+
+        # Normalization operations
+        elif op_type == "LayerNormalization":
+            return self._match_layernorm(node, graph)
+
+        # Type conversion
+        elif op_type == "Cast":
+            return self._match_cast(node, graph)
 
         # Unsupported operation
         else:
@@ -390,6 +441,132 @@ class PatternMatcher:
             op_type=op_type,
             inputs=[A],
             output=B,
+        )
+
+    def _match_reducemean(self, node: Any, graph: OpGraph) -> ReduceMeanOp:
+        """Match ReduceMean node.
+
+        Args:
+            node: ONNX ReduceMean node
+            graph: OpGraph being built
+
+        Returns:
+            ReduceMeanOp
+        """
+        # ReduceMean(data, axes, keepdims) -> output
+        input_name = node.input[0]
+        output_name = node.output[0]
+
+        # Get axes attribute
+        axes = []
+        for attr in node.attribute:
+            if attr.name == "axes":
+                axes = tuple(attr.ints)
+            elif attr.name == "keepdims":
+                keepdims = bool(attr.i)
+        else:
+            # Default values
+            keepdims = True
+
+        input_tensor = graph.get_tensor(input_name)
+        output_tensor = graph.get_tensor(output_name)
+
+        return ReduceMeanOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+            axes=axes,
+            keepdims=keepdims,
+        )
+
+    def _match_layernorm(self, node: Any, graph: OpGraph) -> LayerNormOp:
+        """Match LayerNormalization node.
+
+        Args:
+            node: ONNX LayerNormalization node
+            graph: OpGraph being built
+
+        Returns:
+            LayerNormOp
+        """
+        # LayerNormalization(X, W, B, axis, epsilon) -> Y
+        input_name = node.input[0]
+        weight_name = node.input[1] if len(node.input) > 1 else None
+        bias_name = node.input[2] if len(node.input) > 2 else None
+        output_name = node.output[0]
+
+        # Get attributes
+        eps = 1e-5
+        axis = -1
+        for attr in node.attribute:
+            if attr.name == "epsilon":
+                eps = attr.f
+            elif attr.name == "axis":
+                axis = attr.i
+
+        input_tensor = graph.get_tensor(input_name)
+        output_tensor = graph.get_tensor(output_name)
+
+        weight_tensor = graph.get_tensor(weight_name) if weight_name else None
+        bias_tensor = graph.get_tensor(bias_name) if bias_name else None
+
+        # Compute normalized_shape from axis
+        if axis < 0:
+            axis = len(input_tensor.shape) + axis
+        normalized_shape = input_tensor.shape[axis:]
+
+        return LayerNormOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+            normalized_shape=normalized_shape,
+            weight=weight_tensor,
+            bias=bias_tensor,
+            eps=eps,
+        )
+
+    def _match_cast(self, node: Any, graph: OpGraph) -> CastOp:
+        """Match Cast node.
+
+        Args:
+            node: ONNX Cast node
+            graph: OpGraph being built
+
+        Returns:
+            CastOp
+        """
+        # Cast(input, to) -> output
+        input_name = node.input[0]
+        output_name = node.output[0]
+
+        # Get target type
+        to_type = None
+        for attr in node.attribute:
+            if attr.name == "to":
+                # ONNX tensor type enum
+                onnx_type = attr.i
+                # Convert to numpy dtype
+                type_map = {
+                    1: np.float32,
+                    2: np.uint8,
+                    3: np.int8,
+                    4: np.uint16,
+                    5: np.int16,
+                    6: np.int32,
+                    7: np.int64,
+                    10: np.float16,
+                    11: np.double,
+                }
+                to_type = type_map.get(onnx_type, np.float32)
+
+        input_tensor = graph.get_tensor(input_name)
+        output_tensor = graph.get_tensor(output_name)
+
+        return CastOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+            to_type=to_type,
         )
 
     def _mark_inputs_outputs(self, onnx_model: Any, graph: OpGraph) -> None:

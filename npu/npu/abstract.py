@@ -8,6 +8,7 @@ They can be optimized, fused, and transformed before lowering to concrete Tasks.
 from dataclasses import dataclass
 from abc import ABC
 from typing import TYPE_CHECKING
+import numpy as np
 
 if TYPE_CHECKING:
     from .handles import TensorHandle
@@ -177,6 +178,135 @@ class AbstractElementwiseTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract ReduceMean Task
+# ==============================================================================
+
+@dataclass
+class AbstractReduceMeanTask(AbstractTask):
+    """Abstract reduce mean operation task.
+
+    Computes mean over specified axes, reducing dimensionality.
+
+    Attributes:
+        op_name: Operation name
+        shape: Input tensor shape
+        axes: Axes to reduce over
+        keepdims: Whether to keep reduced dimensions (with size 1)
+    """
+    op_name: str
+    shape: tuple[int, ...]
+    axes: tuple[int, ...]
+    keepdims: bool = True
+
+    allow_fuse: bool = False  # Reduction ops generally don't fuse
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=self.allow_fuse,
+        )
+
+    @property
+    def output_size(self) -> int:
+        """Compute output size after reduction."""
+        if self.keepdims:
+            result = list(self.shape)
+            for axis in self.axes:
+                result[axis] = 1
+            return int(np.prod(result))
+        else:
+            result = [s for i, s in enumerate(self.shape) if i not in self.axes]
+            return int(np.prod(result)) if result else 1
+
+    def __repr__(self) -> str:
+        axes_str = ",".join(str(a) for a in self.axes)
+        return f"AbstractReduceMeanTask({self.op_name}, axes=[{axes_str}], keepdims={self.keepdims})"
+
+
+# =============================================================================
+# Abstract LayerNorm Task
+# ==============================================================================
+
+@dataclass
+class AbstractLayerNormTask(AbstractTask):
+    """Abstract layer normalization task.
+
+    Normalizes over specified dimensions (usually the last N dims).
+    Composed of multiple primitive operations.
+
+    Attributes:
+        op_name: Operation name
+        shape: Input tensor shape
+        normalized_shape: Shape of dimensions to normalize over
+        eps: Small constant for numerical stability
+    """
+    op_name: str
+    shape: tuple[int, ...]
+    normalized_shape: tuple[int, ...]
+    eps: float = 1e-5
+
+    allow_fuse: bool = False  # Complex operation, doesn't fuse
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=self.allow_fuse,
+        )
+
+    def __repr__(self) -> str:
+        norm_str = "×".join(str(d) for d in self.normalized_shape)
+        return f"AbstractLayerNormTask({self.op_name}, norm_shape=[{norm_str}], eps={self.eps})"
+
+
+# =============================================================================
+# Abstract Cast Task
+# ==============================================================================
+
+@dataclass
+class AbstractCastTask(AbstractTask):
+    """Abstract type conversion task.
+
+    Converts tensor from one data type to another (e.g., FP16 ↔ FP32).
+
+    Attributes:
+        op_name: Operation name
+        shape: Tensor shape (unchanged by cast)
+        from_type: Source data type (string like "float16")
+        to_type: Target data type (string like "float32")
+    """
+    op_name: str
+    shape: tuple[int, ...]
+    from_type: str
+    to_type: str
+
+    allow_fuse: bool = True  # Casts can fuse with adjacent ops
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=self.allow_fuse,
+        )
+
+    def __repr__(self) -> str:
+        return f"AbstractCastTask({self.op_name}, {self.from_type}→{self.to_type})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -185,4 +315,7 @@ __all__ = [
     'AbstractTask',
     'AbstractMatmulTask',
     'AbstractElementwiseTask',
+    'AbstractReduceMeanTask',
+    'AbstractLayerNormTask',
+    'AbstractCastTask',
 ]

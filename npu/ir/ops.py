@@ -214,6 +214,130 @@ class ElementwiseOp(Op):
 
 
 # =============================================================================
+# Reduction Operations
+# ==============================================================================
+
+@dataclass
+class ReduceMeanOp(Op):
+    """ReduceMean operation (computes mean over specified axis).
+
+    Rockchip accelerates this: 16,645 RegCmds, 2 tasks for large operations.
+    Uses special DPU reduction modes.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor (reduced shape)
+        axes: Axes to reduce over
+        keepdims: Whether to keep reduced dimensions
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    axes: tuple[int, ...]
+    keepdims: bool = True
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        """Lower to AbstractReduceMeanTask."""
+        from npu.npu.abstract import AbstractReduceMeanTask
+        return AbstractReduceMeanTask(
+            op_name=self.name,
+            shape=self.input.shape,
+            axes=self.axes,
+            keepdims=self.keepdims,
+        )
+
+
+# =============================================================================
+# Normalization Operations
+# ==============================================================================
+
+@dataclass
+class LayerNormOp(Op):
+    """Layer normalization operation.
+
+    Rockchip accelerates this: 5,285 RegCmds, 18 tasks.
+    Composed of: ReduceMean → Sub → Mul → Add → Sqrt → Div → Mul → Add
+
+    Formula: output = (x - mean) / sqrt(var + eps) * weight + bias
+    where var = E[(x - mean)^2]
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor
+        normalized_shape: Shape of dimensions to normalize over (usually last N dims)
+        weight: Scale/weight parameter (gamma)
+        bias: Shift/bias parameter (beta)
+        eps: Small constant for numerical stability
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    normalized_shape: tuple[int, ...]
+    weight: Tensor | None
+    bias: Tensor | None
+    eps: float = 1e-5
+
+    def __post_init__(self):
+        inputs = [self.input]
+        if self.weight is not None:
+            inputs.append(self.weight)
+        if self.bias is not None:
+            inputs.append(self.bias)
+        Op.__init__(self, self.name, inputs, [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        """Lower to AbstractLayerNormTask."""
+        from npu.npu.abstract import AbstractLayerNormTask
+        return AbstractLayerNormTask(
+            op_name=self.name,
+            shape=self.input.shape,
+            normalized_shape=self.normalized_shape,
+            eps=self.eps,
+        )
+
+
+# =============================================================================
+# Type Conversion Operations
+# ==============================================================================
+
+@dataclass
+class CastOp(Op):
+    """Cast (type conversion) operation.
+
+    Rockchip accelerates this: 4,339 RegCmds, 45 variants.
+    Used for FP16↔FP32 conversions.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor (with different dtype)
+        to_type: Target data type
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    to_type: type  # Target dtype (e.g., float16, float32)
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        """Lower to AbstractCastTask."""
+        from npu.npu.abstract import AbstractCastTask
+        return AbstractCastTask(
+            op_name=self.name,
+            shape=self.input.shape,
+            from_type=str(self.input.dtype),
+            to_type=str(self.to_type),
+        )
+
+
+# =============================================================================
 # Convolution Operations (Future)
 # =============================================================================
 
@@ -251,6 +375,9 @@ __all__ = [
     # Ops
     'MatmulOp',
     'ElementwiseOp',
+    'ReduceMeanOp',
+    'LayerNormOp',
+    'CastOp',
     'Conv2DOp',
 
     # Precision

@@ -2,12 +2,11 @@
 """Runtime package: execution planning and NPU execution."""
 
 from .exec_plan import ExecPlan, ExecPlanBuilder
-from .executor import Executor, ExecResult, MockExecutor
+from .executor import Executor, ExecResult
 
 __all__ = [
     'ExecPlan',
     'ExecPlanBuilder',
     'Executor',
     'ExecResult',
-    'MockExecutor',
 ]

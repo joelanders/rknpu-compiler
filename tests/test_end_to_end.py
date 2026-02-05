@@ -18,7 +18,7 @@ from npu.npu import (
 )
 from npu.runtime import (
     ExecPlanBuilder,
-    MockExecutor,
+    Executor,
 )
 from npu.hardware import BlockType
 
@@ -81,7 +81,7 @@ class TestEndToEndMatmul:
         assert plan.metadata['task_0'] == "matmul1"
 
         # Step 5: Execute (mock)
-        executor = MockExecutor(simulate_delay_ms=1)
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         # Verify execution
@@ -125,7 +125,7 @@ class TestEndToEndMatmul:
         assert plan.total_regcmds == 112
 
         # Execute
-        executor = MockExecutor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
@@ -178,7 +178,7 @@ class TestEndToEndMatmul:
         assert plan.total_regcmds == 112 + 112
 
         # Execute
-        executor = MockExecutor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
@@ -222,7 +222,7 @@ class TestEndToEndElementwise:
         assert plan.total_regcmds == 73  # PPU for elementwise
 
         # Execute
-        executor = MockExecutor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
@@ -263,7 +263,7 @@ class TestEndToEndElementwise:
         assert plan.total_regcmds == 73
 
         # Execute
-        executor = MockExecutor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
@@ -307,7 +307,7 @@ class TestEndToEndElementwise:
         assert plan.total_regcmds == 73 + 73
 
         # Execute
-        executor = MockExecutor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
@@ -365,7 +365,7 @@ class TestEndToEndMlp:
         assert plan.total_regcmds == 112 + 112  # matmul + matmul
 
         # Execute
-        executor = MockExecutor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success

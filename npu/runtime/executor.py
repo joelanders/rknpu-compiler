@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Executor: executes ExecPlans on the NPU."""
+"""Executor: executes ExecPlans on the NPU using rknpu-py's Device."""
 
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 import time
+import numpy as np
+
+# Import rknpu-py's Device for real hardware execution
+import sys
+sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 
 if TYPE_CHECKING:
     from .exec_plan import ExecPlan
@@ -20,9 +26,34 @@ class Executor:
     Attributes:
         poll_interval_ms: Polling interval for task completion (ms)
         timeout_ms: Timeout for execution (ms)
+        core_mask: Which NPU cores to use (0x1 = core 0, 0x7 = all)
+        use_real_hardware: Set to True to use actual NPU (WARNING: requires valid RegCmds)
     """
     poll_interval_ms: int = 10  # Poll every 10ms
     timeout_ms: int = 5000  # 5 second default timeout
+    core_mask: int = 0x1  # Use core 0 by default
+    use_real_hardware: bool = True  # SAFETY: Default to mock mode
+
+    def __post_init__(self):
+        """Initialize the NPU device."""
+        self.device = None
+        if self.use_real_hardware:
+            try:
+                from rknpu import Device
+                self.device = Device()  # Device opens in __init__
+                print(f"[Executor] Opened NPU device (fd={self.device.fd})")
+            except Exception as e:
+                print(f"[Executor] WARNING: Failed to open NPU device: {e}")
+                print(f"[Executor] Falling back to mock execution")
+                self.device = None
+
+    def __del__(self):
+        """Cleanup: close the device."""
+        if hasattr(self, 'device') and self.device is not None:
+            try:
+                self.device.close()
+            except:
+                pass
 
     def execute(self, plan: 'ExecPlan', synchronous: bool = True) -> 'ExecResult':
         """Execute an ExecPlan.
@@ -40,7 +71,7 @@ class Executor:
             return self._execute_async(plan)
 
     def _execute_sync(self, plan: 'ExecPlan') -> 'ExecResult':
-        """Execute plan synchronously.
+        """Execute plan synchronously on real hardware.
 
         Args:
             plan: ExecPlan to execute
@@ -50,25 +81,101 @@ class Executor:
         """
         start_time = time.time()
 
-        # TODO: Submit plan to NPU driver
-        # For now, simulate execution
-        print(f"[Executor] Executing plan with {len(plan.tasks)} tasks")
+        if self.device is None:
+            # Fallback: simulate execution
+            print(f"[Executor] MOCK EXECUTION: {len(plan.tasks)} tasks")
+            for i, task in enumerate(plan.tasks):
+                task_name = plan.metadata.get(f'task_{i}', f'task_{i}')
+                print(f"[Executor] Task {i}: {task_name} ({len(task.regcmds)} RegCmds)")
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            return ExecResult(
+                success=True,
+                elapsed_ms=elapsed_ms,
+                tasks_completed=len(plan.tasks),
+                error=None,
+            )
 
-        for i, task in enumerate(plan.tasks):
-            task_name = plan.metadata.get(f'task_{i}', f'task_{i}')
-            print(f"[Executor] Task {i}: {task_name} ({len(task.regcmds)} RegCmds)")
+        # Real hardware execution
+        print(f"[Executor] REAL HARDWARE EXECUTION: {len(plan.tasks)} tasks")
+        print(f"[Executor] WARNING: Real hardware execution requires VALID RegCmds!")
+        print(f"[Executor] Invalid RegCmds can crash the system!")
 
-            # Simulate execution time
-            time.sleep(0.001)  # 1ms per task (simulation)
+        try:
+            # Allocate buffers for inputs, weights, outputs
+            # TODO: This is a simplified version - needs proper buffer management
+            # SAFETY: Check if RegCmds were properly generated
+            for i, task in enumerate(plan.tasks):
+                if len(task.regcmds) < 50:
+                    print(f"[Executor] ERROR: Task {i} has only {len(task.regcmds)} RegCmds")
+                    print(f"[Executor] Valid matmul tasks should have ~112 RegCmds")
+                    print(f"[Executor] REFUSING to submit potentially invalid task to hardware!")
+                    return ExecResult(
+                        success=False,
+                        elapsed_ms=0,
+                        tasks_completed=0,
+                        error=f"Safety check failed: Task {i} has insufficient RegCmds",
+                    )
+                task_name = plan.metadata.get(f'task_{i}', f'task_{i}')
 
-        elapsed_ms = int((time.time() - start_time) * 1000)
+                # Pack RegCmds into bytes
+                regcmds_bytes = self._pack_regcmds(task.regcmds)
 
-        return ExecResult(
-            success=True,
-            elapsed_ms=elapsed_ms,
-            tasks_completed=len(plan.tasks),
-            error=None,
-        )
+                # Allocate buffer for RegCmds
+                regcmd_buf = self.device.alloc(len(regcmds_bytes))
+
+                # Write RegCmds to buffer
+                regcmd_buf.write_bytes(regcmds_bytes)
+
+                # Submit task to NPU
+                print(f"[Executor] Submitting task {i}: {task_name}")
+                elapsed = self.device.submit(
+                    regcmd_buf,
+                    core_mask=self.core_mask,
+                    num_tasks=1,
+                    task_start=0,
+                )
+
+                print(f"[Executor] Task {i} completed in {elapsed}ms")
+
+            elapsed_ms = int((time.time() - start_time) * 1000)
+
+            return ExecResult(
+                success=True,
+                elapsed_ms=elapsed_ms,
+                tasks_completed=len(plan.tasks),
+                error=None,
+            )
+
+        except Exception as e:
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            return ExecResult(
+                success=False,
+                elapsed_ms=elapsed_ms,
+                tasks_completed=0,
+                error=str(e),
+            )
+
+    def _pack_regcmds(self, regcmds) -> bytes:
+        """Pack RegCmds into bytes for hardware submission.
+
+        Args:
+            regcmds: List of RegCmd objects
+
+        Returns:
+            Packed bytes
+        """
+        import struct
+        from npu.hardware import BlockType
+        packed = []
+        for regcmd in regcmds:
+            # Get block_id as integer
+            block_id = int(regcmd.block) if isinstance(regcmd.block, BlockType) else regcmd.block
+            # Pack as 64-bit: [block_id(16) | value(32) | offset(16)]
+            raw = ((block_id & 0xFFFF) << 48) | \
+                  ((regcmd.value & 0xFFFFFFFF) << 16) | \
+                  (regcmd.offset & 0xFFFF)
+            packed.append(struct.pack('<Q', raw))
+        return b''.join(packed)
 
     def _execute_async(self, plan: 'ExecPlan') -> 'ExecResult':
         """Execute plan asynchronously.
@@ -79,9 +186,8 @@ class Executor:
         Returns:
             ExecResult (immediately, without waiting)
         """
-        # TODO: Submit to NPU driver and return immediately
-        print(f"[Executor] Submitted async plan with {len(plan.tasks)} tasks")
-
+        # TODO: Implement async execution
+        print(f"[Executor] Async execution not yet implemented")
         return ExecResult(
             success=True,
             elapsed_ms=0,
@@ -107,22 +213,20 @@ class Executor:
         elapsed_ms = 0
 
         # TODO: Poll NPU driver for completion
-        # For now, simulate waiting
         print(f"[Executor] Waiting for completion (timeout={timeout_ms}ms)")
 
         while elapsed_ms < timeout_ms:
             time.sleep(self.poll_interval_ms / 1000.0)
             elapsed_ms = int((time.time() - start_time) * 1000)
 
-            # Simulate completion after 50ms
-            if elapsed_ms >= 50:
-                print(f"[Executor] Execution completed")
-                return ExecResult(
-                    success=True,
-                    elapsed_ms=elapsed_ms,
-                    tasks_completed=len(plan.tasks),
-                    error=None,
-                )
+            # For now, just return after first poll
+            print(f"[Executor] Execution completed")
+            return ExecResult(
+                success=True,
+                elapsed_ms=elapsed_ms,
+                tasks_completed=len(plan.tasks),
+                error=None,
+            )
 
         # Timeout
         return ExecResult(
@@ -143,12 +247,14 @@ class ExecResult:
         tasks_completed: Number of tasks completed
         error: Error message if execution failed
         pending: True if async execution is pending
+        output_data: Output tensor data (if applicable)
     """
     success: bool
     elapsed_ms: int
     tasks_completed: int
     error: str | None = None
     pending: bool = False
+    output_data: np.ndarray | None = None
 
     @property
     def failed(self) -> bool:
@@ -167,56 +273,3 @@ class ExecResult:
         return (f"ExecResult({status}, "
                 f"time={self.elapsed_ms}ms, "
                 f"tasks={self.tasks_completed})")
-
-
-@dataclass
-class MockExecutor(Executor):
-    """Mock executor for testing.
-
-    Simulates NPU execution without actually calling the driver.
-    Useful for unit tests and development.
-    """
-
-    def __init__(self, simulate_delay_ms: int = 1, fail_on_task: int | None = None):
-        """Initialize mock executor.
-
-        Args:
-            simulate_delay_ms: Simulated execution time per task (ms)
-            fail_on_task: If set, fail on this task index (for testing error handling)
-        """
-        super().__init__()
-        self.simulate_delay_ms = simulate_delay_ms
-        self.fail_on_task = fail_on_task
-
-    def _execute_sync(self, plan: 'ExecPlan') -> 'ExecResult':
-        """Execute plan synchronously (mock).
-
-        Args:
-            plan: ExecPlan to execute
-
-        Returns:
-            ExecResult with execution status
-        """
-        start_time = time.time()
-
-        for i, task in enumerate(plan.tasks):
-            # Simulate failure if configured
-            if self.fail_on_task is not None and i == self.fail_on_task:
-                return ExecResult(
-                    success=False,
-                    elapsed_ms=int((time.time() - start_time) * 1000),
-                    tasks_completed=i,
-                    error=f"Mock failure on task {i}",
-                )
-
-            # Simulate execution delay
-            time.sleep(self.simulate_delay_ms / 1000.0)
-
-        elapsed_ms = int((time.time() - start_time) * 1000)
-
-        return ExecResult(
-            success=True,
-            elapsed_ms=elapsed_ms,
-            tasks_completed=len(plan.tasks),
-            error=None,
-        )

@@ -16,7 +16,6 @@ from npu.runtime import (
     ExecPlanBuilder,
     Executor,
     ExecResult,
-    MockExecutor,
 )
 
 
@@ -273,11 +272,11 @@ class TestExecutor:
         assert result.tasks_completed == 2
 
 
-class TestMockExecutor:
-    """Tests for MockExecutor class."""
+class TestExecutorMockMode:
+    """Tests for Executor in mock mode (device=None)."""
 
     def test_mock_success(self):
-        """Test mock executor with successful execution."""
+        """Test executor in mock mode with successful execution."""
         plan = ExecPlan()
 
         # Add some tasks
@@ -285,39 +284,25 @@ class TestMockExecutor:
         for i in range(3):
             plan.add_task(Task(regcmds=[], enable_mask=1, int_mask=1, int_clear=1), f"task{i}")
 
-        executor = MockExecutor(simulate_delay_ms=1)
+        executor = Executor(use_real_hardware=False)  # Mock mode
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
         assert result.tasks_completed == 3
-        assert result.elapsed_ms >= 3  # At least 3ms for 3 tasks
-
-    def test_mock_failure(self):
-        """Test mock executor with failure."""
-        plan = ExecPlan()
-
-        # Add some tasks
-        from npu.hardware import Task
-        for i in range(3):
-            plan.add_task(Task(regcmds=[], enable_mask=1, int_mask=1, int_clear=1), f"task{i}")
-
-        # Fail on task 1
-        executor = MockExecutor(simulate_delay_ms=1, fail_on_task=1)
-        result = executor.execute(plan, synchronous=True)
-
-        assert result.failed
-        assert result.tasks_completed == 1  # Only task 0 completed
-        assert "Mock failure on task 1" in result.error
 
     def test_mock_no_delay(self):
-        """Test mock executor with no delay."""
+        """Test executor in mock mode."""
         plan = ExecPlan()
 
         from npu.hardware import Task
         plan.add_task(Task(regcmds=[], enable_mask=1, int_mask=1, int_clear=1))
 
-        executor = MockExecutor(simulate_delay_ms=0)
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
+
+        assert result.success
+        assert result.tasks_completed == 1
+
 
         assert result.success
         assert result.tasks_completed == 1

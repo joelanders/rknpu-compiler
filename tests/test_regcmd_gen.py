@@ -199,7 +199,7 @@ class TestRegCmdGenerator:
         input_a = TensorHandle(name="A", shape=(1, 128), dtype="float16", size_bytes=256)
         output = TensorHandle(name="B", shape=(1, 128), dtype="float16", size_bytes=256)
 
-        hw_task = generator.generate_elementwise(task, [input_a], output)
+        hw_task = generator.generate_elementwise(task, input_a, input_a, output)
 
         # Verify task structure
         assert len(hw_task.regcmds) == 73  # PPU expects 73 RegCmds
@@ -229,7 +229,7 @@ class TestRegCmdGenerator:
         input_b = TensorHandle(name="B", shape=(1, 128), dtype="float16", size_bytes=256)
         output = TensorHandle(name="C", shape=(1, 128), dtype="float16", size_bytes=256)
 
-        hw_task = generator.generate_elementwise(task, [input_a, input_b], output)
+        hw_task = generator.generate_elementwise(task, input_a, input_b, output)
 
         # Verify task structure
         assert len(hw_task.regcmds) == 73
@@ -266,7 +266,7 @@ class TestRegCmdGenerator:
         input_a = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
         output = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
 
-        hw_task = generator.generate_elementwise(task, [input_a], output)
+        hw_task = generator.generate_elementwise(task, input_a, input_a, output)
 
         # Check operation type (PPU offset 0x0C)
         # For unary ops, operation type is at index 2
@@ -287,7 +287,7 @@ class TestRegCmdGenerator:
         input_a = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
         output = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
 
-        hw_task = generator.generate_elementwise(task, [input_a], output)
+        hw_task = generator.generate_elementwise(task, input_a, input_a, output)
 
         # Check operation type (PPU offset 0x0C)
         # For unary ops, operation type is at index 2

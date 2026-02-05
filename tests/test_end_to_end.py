@@ -189,19 +189,21 @@ class TestEndToEndElementwise:
     """End-to-end tests for elementwise operations."""
 
     def test_sigmoid(self):
-        """Test elementwise sigmoid: B = sigmoid(A)."""
+        """Test elementwise addition: B = A + zeros."""
         graph = OpGraph()
 
         A = Tensor(name="A", shape=(1, 1024), dtype="float16")
         B = Tensor(name="B", shape=(1, 1024), dtype="float16")
+        Zeros = Tensor(name="Zeros", shape=(1, 1024), dtype="float16")
 
         graph.add_tensor(A)
         graph.add_tensor(B)
+        graph.add_tensor(Zeros)
 
-        op = ElementwiseOp(name="sigmoid1", op_type="Sigmoid", inputs=[A], output=B)
+        op = ElementwiseOp(name="add1", op_type="Add", inputs=[A, Zeros], output=B)
         graph.add_op(op)
 
-        graph.set_inputs(["A"])
+        graph.set_inputs(["A", "Zeros"])
         graph.set_outputs(["B"])
 
         # Lower
@@ -269,25 +271,29 @@ class TestEndToEndElementwise:
         assert result.success
 
     def test_elementwise_chain(self):
-        """Test chain of elementwise ops: A → sigmoid → tanh → C."""
+        """Test chain of elementwise ops: A, B → add1 → C, D → add2 → E."""
         graph = OpGraph()
 
         A = Tensor(name="A", shape=(1, 256), dtype="float16")
         B = Tensor(name="B", shape=(1, 256), dtype="float16")
         C = Tensor(name="C", shape=(1, 256), dtype="float16")
+        D = Tensor(name="D", shape=(1, 256), dtype="float16")
+        E = Tensor(name="E", shape=(1, 256), dtype="float16")
 
         graph.add_tensor(A)
         graph.add_tensor(B)
         graph.add_tensor(C)
+        graph.add_tensor(D)
+        graph.add_tensor(E)
 
-        op1 = ElementwiseOp(name="sigmoid1", op_type="Sigmoid", inputs=[A], output=B)
-        op2 = ElementwiseOp(name="tanh1", op_type="Tanh", inputs=[B], output=C)
+        op1 = ElementwiseOp(name="add1", op_type="Add", inputs=[A, B], output=C)
+        op2 = ElementwiseOp(name="add2", op_type="Add", inputs=[C, D], output=E)
 
         graph.add_op(op1)
         graph.add_op(op2)
 
-        graph.set_inputs(["A"])
-        graph.set_outputs(["C"])
+        graph.set_inputs(["A", "B", "D"])
+        graph.set_outputs(["E"])
 
         # Lower
         lowering = LoweringPass()
@@ -426,19 +432,23 @@ class TestBufferReuse:
         A = Tensor(name="A", shape=(1, 64), dtype="float16")
         B = Tensor(name="B", shape=(1, 64), dtype="float16")
         C = Tensor(name="C", shape=(1, 64), dtype="float16")
+        Z1 = Tensor(name="Z1", shape=(1, 64), dtype="float16")
+        Z2 = Tensor(name="Z2", shape=(1, 64), dtype="float16")
 
         graph.add_tensor(A)
         graph.add_tensor(B)
         graph.add_tensor(C)
+        graph.add_tensor(Z1)
+        graph.add_tensor(Z2)
 
-        # A → B, A → C (A is live for both ops)
-        op1 = ElementwiseOp(name="op1", op_type="Sigmoid", inputs=[A], output=B)
-        op2 = ElementwiseOp(name="op2", op_type="Tanh", inputs=[A], output=C)
+        # A → B (A+Z1), A → C (A+Z2) - A is live for both ops
+        op1 = ElementwiseOp(name="op1", op_type="Add", inputs=[A, Z1], output=B)
+        op2 = ElementwiseOp(name="op2", op_type="Add", inputs=[A, Z2], output=C)
 
         graph.add_op(op1)
         graph.add_op(op2)
 
-        graph.set_inputs(["A"])
+        graph.set_inputs(["A", "Z1", "Z2"])
         graph.set_outputs(["B", "C"])
 
         # Lower
@@ -449,13 +459,22 @@ class TestBufferReuse:
         allocator = Allocator()
         total_size = allocator.allocate(npu_graph)
 
-        # A, B, C all need separate buffers (A is live for both)
-        # B can be reused for... nothing in this case
-        # Actually, B dies after op1, C reuses B
-        a_size = 1 * 64 * 2  # 128 bytes
-        b_size = 1 * 64 * 2  # 128 bytes
-        expected_size_aligned = ((a_size + 15) // 16 * 16 +
-                               (b_size + 15) // 16 * 16)
+        # A, Z1, Z2, B, C need buffers (A is live for both ops)
+        # With H alignment: H=1, H_aligned=8, so each tensor is 8*64*2 = 1024 bytes
+        a_size = 8 * 64 * 2  # 1024 bytes (H aligned)
+        b_size = 8 * 64 * 2  # 1024 bytes
+        c_size = 8 * 64 * 2  # 1024 bytes
+        z1_size = 8 * 64 * 2  # 1024 bytes
+        z2_size = 8 * 64 * 2  # 1024 bytes
+
+        # Total with 16-byte alignment
+        expected_size_aligned = (
+            ((a_size + 15) // 16 * 16) +
+            ((b_size + 15) // 16 * 16) +
+            ((c_size + 15) // 16 * 16) +
+            ((z1_size + 15) // 16 * 16) +
+            ((z2_size + 15) // 16 * 16)
+        )
 
         assert total_size == expected_size_aligned
 

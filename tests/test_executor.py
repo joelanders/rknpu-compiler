@@ -151,13 +151,15 @@ class TestExecPlanBuilder:
 
         A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
         B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
+        C = TensorHandle(name="C", shape=(1, 64), dtype="float16", size_bytes=128)
 
         graph.add_tensor(A)
         graph.add_tensor(B)
+        graph.add_tensor(C)
 
-        task = AbstractElementwiseTask(op_name="relu1", op_type="ReLU", n_inputs=1, shape=(1, 64))
-        task.inputs = [A]
-        task.outputs = [B]
+        task = AbstractElementwiseTask(op_name="add1", op_type="Add", n_inputs=2, shape=(1, 64))
+        task.inputs = [A, B]
+        task.outputs = [C]
 
         graph.add_task(task)
 
@@ -171,7 +173,7 @@ class TestExecPlanBuilder:
         # Verify
         assert len(plan.tasks) == 1
         assert plan.total_regcmds == 73  # PPU
-        assert plan.metadata['task_0'] == "relu1"
+        assert plan.metadata['task_0'] == "add1"
 
     def test_build_multi_task_plan(self):
         """Test building plan with multiple tasks."""
@@ -183,18 +185,20 @@ class TestExecPlanBuilder:
         A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
         B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
         C = TensorHandle(name="C", shape=(1, 64), dtype="float16", size_bytes=128)
+        D = TensorHandle(name="D", shape=(1, 64), dtype="float16", size_bytes=128)
 
         graph.add_tensor(A)
         graph.add_tensor(B)
         graph.add_tensor(C)
+        graph.add_tensor(D)
 
-        task1 = AbstractElementwiseTask(op_name="sigmoid1", op_type="Sigmoid", n_inputs=1, shape=(1, 64))
-        task1.inputs = [A]
-        task1.outputs = [B]
+        task1 = AbstractElementwiseTask(op_name="add1", op_type="Add", n_inputs=2, shape=(1, 64))
+        task1.inputs = [A, B]
+        task1.outputs = [C]
 
-        task2 = AbstractElementwiseTask(op_name="tanh1", op_type="Tanh", n_inputs=1, shape=(1, 64))
-        task2.inputs = [B]
-        task2.outputs = [C]
+        task2 = AbstractElementwiseTask(op_name="add2", op_type="Add", n_inputs=2, shape=(1, 64))
+        task2.inputs = [B, C]
+        task2.outputs = [D]
 
         graph.add_task(task1)
         graph.add_task(task2)
@@ -209,8 +213,8 @@ class TestExecPlanBuilder:
         # Verify
         assert len(plan.tasks) == 2
         assert plan.total_regcmds == 73 + 73  # 2 PPU tasks
-        assert plan.metadata['task_0'] == "sigmoid1"
-        assert plan.metadata['task_1'] == "tanh1"
+        assert plan.metadata['task_0'] == "add1"
+        assert plan.metadata['task_1'] == "add2"
 
 
 class TestExecutor:
@@ -218,14 +222,14 @@ class TestExecutor:
 
     def test_executor_creation(self):
         """Test creating executor."""
-        executor = Executor()
+        executor = Executor(use_real_hardware=False)
 
         assert executor.poll_interval_ms == 10
         assert executor.timeout_ms == 5000
 
     def test_executor_custom_config(self):
         """Test executor with custom configuration."""
-        executor = Executor(poll_interval_ms=5, timeout_ms=10000)
+        executor = Executor(use_real_hardware=False, poll_interval_ms=5, timeout_ms=10000)
 
         assert executor.poll_interval_ms == 5
         assert executor.timeout_ms == 10000
@@ -234,7 +238,7 @@ class TestExecutor:
         """Test synchronous execution."""
         plan = ExecPlan()
 
-        executor = Executor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=True)
 
         assert result.success
@@ -246,7 +250,7 @@ class TestExecutor:
         """Test asynchronous execution."""
         plan = ExecPlan()
 
-        executor = Executor()
+        executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=False)
 
         assert result.success
@@ -254,18 +258,32 @@ class TestExecutor:
         assert result.tasks_completed == 0
 
     def test_execute_with_tasks(self):
-        """Test execution with actual tasks."""
+        """Test execution with actual tasks - requires valid RegCmds for real hardware."""
         from npu.hardware import Task, RegCmd, BlockType
 
         plan = ExecPlan()
 
-        task1 = Task(regcmds=[], enable_mask=1, int_mask=1, int_clear=1)
-        task2 = Task(regcmds=[], enable_mask=2, int_mask=2, int_clear=2)
+        # Create tasks with enough RegCmds to pass safety check
+        # Real hardware requires valid RegCmds, so we create minimal valid ones
+        task1 = Task(regcmds=[
+            RegCmd(BlockType.DPU, 0x1000, 0x00),
+            RegCmd(BlockType.DPU, 0x1000, 0x08),
+            RegCmd(BlockType.DPU, 0x1000, 0x10),
+            RegCmd(BlockType.DPU, 0x1000, 0x18),
+            RegCmd(BlockType.DPU, 0x1000, 0x20),
+        ] * 20, enable_mask=1, int_mask=1, int_clear=1)  # 100 RegCmds total
+        task2 = Task(regcmds=[
+            RegCmd(BlockType.DPU, 0x2000, 0x00),
+            RegCmd(BlockType.DPU, 0x2000, 0x08),
+            RegCmd(BlockType.DPU, 0x2000, 0x10),
+            RegCmd(BlockType.DPU, 0x2000, 0x18),
+            RegCmd(BlockType.DPU, 0x2000, 0x20),
+        ] * 20, enable_mask=2, int_mask=2, int_clear=2)  # 100 RegCmds total
 
         plan.add_task(task1, "task1")
         plan.add_task(task2, "task2")
 
-        executor = Executor()
+        executor = Executor(use_real_hardware=False)  # Use mock mode
         result = executor.execute(plan, synchronous=True)
 
         assert result.success

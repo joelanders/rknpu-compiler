@@ -17,18 +17,6 @@ import numpy as np
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
-# ANSI colors
-C_END = '\033[0m'
-C_GREEN = '\033[92m'
-C_RED = '\033[91m'
-C_YELLOW = '\033[93m'
-C_CYAN = '\033[96m'
-C_BOLD = '\033[1m'
-
-print(f"{C_CYAN}{'='*70}{C_END}")
-print(f"{C_CYAN}{C_BOLD}Elementwise Add: Real Hardware Output Comparison{C_END}")
-print(f"{C_CYAN}{'='*70}{C_END}\n")
-
 from rknpu import Device as RkDevice
 from rknpu.compute import elementwise_add_f32
 
@@ -41,10 +29,21 @@ TEST_SHAPES = [
     (128, 64, "Large: H=128, C=64"),
 ]
 
-print(f"{C_CYAN}Testing {len(TEST_SHAPES)} shapes{C_END}\n")
-
 def main():
     """Run comparison on real hardware."""
+    # ANSI colors
+    C_END = '\033[0m'
+    C_GREEN = '\033[92m'
+    C_RED = '\033[91m'
+    C_YELLOW = '\033[93m'
+    C_CYAN = '\033[96m'
+    C_BOLD = '\033[1m'
+
+    print(f"{C_CYAN}{'='*70}{C_END}")
+    print(f"{C_CYAN}{C_BOLD}Elementwise Add: Real Hardware Output Comparison{C_END}")
+    print(f"{C_CYAN}{'='*70}{C_END}\n")
+
+    print(f"{C_CYAN}Testing {len(TEST_SHAPES)} shapes{C_END}\n")
     # Open rknpu-py device
     print(f"{C_CYAN}Opening rknpu-py device...{C_END}")
     try:

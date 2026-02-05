@@ -19,6 +19,7 @@ C_END = '\033[0m'
 C_GREEN = '\033[92m'
 C_RED = '\033[91m'
 C_CYAN = '\033[96m'
+C_YELLOW = '\033[93m'
 C_BOLD = '\033[1m'
 
 print(f"{C_CYAN}{'='*70}{C_END}")

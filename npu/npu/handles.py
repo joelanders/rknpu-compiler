@@ -27,6 +27,7 @@ class TensorHandle:
         alignment: Byte alignment requirement (NPU requires 16-byte alignment)
         first_use: First task that uses this tensor (for liveness)
         last_use: Last task that uses this tensor (for liveness)
+        dma_addr: DMA address assigned by allocator (None until allocated)
     """
     name: str
     shape: tuple[int, ...]
@@ -38,10 +39,13 @@ class TensorHandle:
     first_use: 'AbstractTask | None' = None
     last_use: 'AbstractTask | None' = None
 
+    # DMA address (set by Allocator)
+    dma_addr: int | None = None
+
     @property
     def is_allocated(self) -> bool:
-        """Whether this tensor has been allocated (has buffer assigned)."""
-        return self.last_use is not None
+        """Whether this tensor has been allocated (has DMA address)."""
+        return self.dma_addr is not None
 
     def is_dead_at(self, task: 'AbstractTask') -> bool:
         """Check if tensor is dead before this task executes.
@@ -60,4 +64,6 @@ class TensorHandle:
 
     def __repr__(self) -> str:
         """String representation."""
+        if self.dma_addr is not None:
+            return f"TensorHandle({self.name}, size={self.size_bytes}B, addr=0x{self.dma_addr:x})"
         return f"TensorHandle({self.name}, size={self.size_bytes}B)"

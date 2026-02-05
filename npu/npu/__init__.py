@@ -10,6 +10,7 @@ from .abstract import (
 from .handles import TensorHandle
 from .graph import NpuGraph
 from .regcmd_gen import RegCmdGenerator
+from .allocator import LivenessAnalyzer, Allocator, SimpleAllocator
 
 from ..hardware import BlockType
 
@@ -22,4 +23,7 @@ __all__ = [
     'NpuGraph',
     'RegCmdGenerator',
     'BlockType',
+    'LivenessAnalyzer',
+    'Allocator',
+    'SimpleAllocator',
 ]

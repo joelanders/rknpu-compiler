@@ -65,17 +65,11 @@ class TestTensorHandle:
             size_bytes=256,
         )
 
-        # No last_use → not allocated
+        # No dma_addr → not allocated
         assert not handle.is_allocated
 
-        # With last_use → allocated
-        dummy_task = AbstractMatmulTask(
-            op_name="dummy",
-            M=1,
-            K=64,
-            N=64,
-        )
-        handle.last_use = dummy_task
+        # With dma_addr → allocated
+        handle.dma_addr = 0x10000000
         assert handle.is_allocated
 
 

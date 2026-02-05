@@ -39,7 +39,6 @@ from npu.ir import (
 from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder, Executor
-from npu.runtime.hardware_executor import execute_on_hardware
 
 # =============================================================================
 # Configuration
@@ -140,11 +139,7 @@ def compile_and_execute(
     """
     if use_real_hw is None:
         use_real_hw = is_real_hw_enabled()
-    """Compile graph to ExecPlan and execute on NPU.
 
-    Returns:
-        (success, outputs, error_message)
-    """
     try:
         # Step 1: Lower to NpuGraph
         lowering = LoweringPass(default_precision="float16")
@@ -160,26 +155,13 @@ def compile_and_execute(
         plan = builder.build(npu_graph, regcmd_gen)
 
         # Step 4: Execute
-        if use_real_hw:
-            # Real hardware execution
-            success, outputs, error = execute_on_hardware(plan, inputs, core_mask=0x1)
+        executor = Executor(use_real_hardware=use_real_hw)
+        result = executor.execute(plan, synchronous=True, inputs=inputs)
 
-            if not success:
-                return False, None, error
+        if not result.success:
+            return False, None, result.error
 
-            return True, outputs, None
-        else:
-            # Mock execution
-            executor = Executor(use_real_hardware=False)
-            result = executor.execute(plan, synchronous=True)
-
-            if not result.success:
-                return False, None, result.error
-
-            # Mock executor doesn't produce actual outputs
-            outputs = None
-
-            return True, outputs, None
+        return True, result.output_data, None
 
     except Exception as e:
         import traceback

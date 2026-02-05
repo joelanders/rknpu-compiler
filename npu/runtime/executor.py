@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Executor: executes ExecPlans on the NPU."""
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import time
 import numpy as np
+import struct
+import ctypes
+import sys
 
 # Import Device from our local copy (copied from rknpu-py)
-from .device import Device
+from .device import Device, MEM_TASK, RknpuTask
 
 if TYPE_CHECKING:
     from .exec_plan import ExecPlan
@@ -37,8 +41,8 @@ class Executor:
         self.device = None
         if self.use_real_hardware:
             try:
-                from rknpu import Device
-                self.device = Device()  # Device opens in __init__
+                # Import from our local Device class (copied from rknpu-py)
+                self.device = Device()
                 print(f"[Executor] Opened NPU device (fd={self.device.fd})")
             except Exception as e:
                 print(f"[Executor] WARNING: Failed to open NPU device: {e}")
@@ -53,26 +57,28 @@ class Executor:
             except:
                 pass
 
-    def execute(self, plan: 'ExecPlan', synchronous: bool = True) -> 'ExecResult':
+    def execute(self, plan: 'ExecPlan', synchronous: bool = True, inputs: dict[str, np.ndarray] | None = None) -> 'ExecResult':
         """Execute an ExecPlan.
 
         Args:
             plan: ExecPlan to execute
             synchronous: If True, wait for completion; if False, return immediately
+            inputs: Dict mapping tensor name to numpy array (for real hardware execution)
 
         Returns:
             ExecResult with execution status
         """
         if synchronous:
-            return self._execute_sync(plan)
+            return self._execute_sync(plan, inputs)
         else:
             return self._execute_async(plan)
 
-    def _execute_sync(self, plan: 'ExecPlan') -> 'ExecResult':
+    def _execute_sync(self, plan: 'ExecPlan', inputs: dict[str, np.ndarray] | None = None) -> 'ExecResult':
         """Execute plan synchronously on real hardware.
 
         Args:
             plan: ExecPlan to execute
+            inputs: Dict mapping tensor name to numpy array (for real hardware execution)
 
         Returns:
             ExecResult with execution status
@@ -91,82 +97,242 @@ class Executor:
                 elapsed_ms=elapsed_ms,
                 tasks_completed=len(plan.tasks),
                 error=None,
+                output_data=None,
             )
 
         # Real hardware execution
+        if inputs is None:
+            inputs = {}
+
         print(f"[Executor] REAL HARDWARE EXECUTION: {len(plan.tasks)} tasks")
-        print(f"[Executor] WARNING: Real hardware execution requires VALID RegCmds!")
-        print(f"[Executor] Invalid RegCmds can crash the system!")
 
         try:
-            # Group tasks for PC chaining
-            task_groups = self._group_tasks_for_chaining(plan.tasks)
+            # Import rknpu-py layout functions
+            sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+            from rknpu.layout import feature_index
+            from rknpu.compute import _scatter_to_feature, _gather_from_feature, pack_weights_fp16
 
-            total_completed = 0
-            for group_idx, task_group in enumerate(task_groups):
-                num_tasks = len(task_group)
+            # Detect operation type from RegCmds
+            op_type = 'matmul'
+            num_regcmds = len(plan.regcmd_buffer) // 8
+            if num_regcmds == 73:
+                op_type = 'elementwise'
+            elif num_regcmds == 112:
+                op_type = 'matmul'
 
-                # SAFETY: Check if RegCmds were properly generated
-                for i, task in enumerate(task_group):
-                    if len(task.regcmds) < 50:
-                        print(f"[Executor] ERROR: Task {i} in group {group_idx} has only {len(task.regcmds)} RegCmds")
-                        print(f"[Executor] Valid matmul tasks should have ~112 RegCmds")
-                        print(f"[Executor] REFUSING to submit potentially invalid task to hardware!")
-                        return ExecResult(
-                            success=False,
-                            elapsed_ms=0,
-                            tasks_completed=total_completed,
-                            error=f"Safety check failed: Task has insufficient RegCmds",
-                        )
+            # Alignment helpers
+            def align_up(val, align):
+                return ((val + align - 1) // align) * align
+            def pad_m(M):
+                return M if M <= 1 else ((M + 3) // 4) * 4
 
-                # Pack all RegCmds into a single buffer
-                all_regcmds_bytes = self._pack_regcmd_group(task_group)
+            # Determine sizes from tensor shapes
+            max_m, max_k, max_n, max_h, max_c = 1, 1, 1, 1, 1
 
-                # Allocate buffer for RegCmds
-                regcmd_buf = self.device.alloc(len(all_regcmds_bytes))
+            if op_type == 'elementwise':
+                for name, tensor_info in plan.tensors.items():
+                    if len(tensor_info.shape) == 2:
+                        H, C = tensor_info.shape
+                        max_h = max(max_h, H)
+                        max_c = max(max_c, C)
+            else:
+                for name, tensor_info in plan.tensors.items():
+                    if len(tensor_info.shape) == 2:
+                        M, K_or_N = tensor_info.shape
+                        if name in ['A', 'input']:
+                            max_m = max(max_m, M)
+                            max_k = max(max_k, K_or_N)
+                        elif name in ['B', 'W', 'weight']:
+                            max_k = max(max_k, M)
+                            max_n = max(max_n, K_or_N)
+                        elif name in ['C', 'output']:
+                            max_m = max(max_m, M)
+                            max_n = max(max_n, K_or_N)
 
-                # Write RegCmds to buffer
-                regcmd_buf.write_bytes(all_regcmds_bytes)
+            K_aligned = align_up(max_k, 32)
+            Mp = pad_m(max_m)
+            N_aligned = align_up(max_n, 16)
+            H_aligned = align_up(max_h, 8)
+            C_aligned = align_up(max_c, 8)
 
-                # Apply PC chaining using actual DMA address
-                if len(task_group) > 1:
-                    self._apply_pc_chaining(regcmd_buf, task_group)
+            # Allocate buffers
+            buffers = {}
+            for name, tensor_info in plan.tensors.items():
+                if tensor_info.is_input:
+                    if len(tensor_info.shape) == 2:
+                        if op_type == 'matmul' and name in ['A', 'input']:
+                            size = Mp * K_aligned * 2
+                        elif op_type == 'matmul' and name in ['B', 'W']:
+                            size = K_aligned * N_aligned * 2
+                        elif op_type == 'elementwise':
+                            H, C = tensor_info.shape
+                            size = H_aligned * C * 2
+                        else:
+                            size = tensor_info.size_bytes
+                    elif len(tensor_info.shape) == 1:
+                        size = tensor_info.size_bytes
+                    else:
+                        size = tensor_info.size_bytes
+                    buf = self.device.alloc(size)
+                    buffers[name] = buf
 
-                # Submit tasks to NPU
-                if num_tasks == 1:
-                    task_name = plan.metadata.get(f'task_{total_completed}', f'task_{total_completed}')
-                    print(f"[Executor] Submitting single task: {task_name}")
+                elif tensor_info.is_output:
+                    if len(tensor_info.shape) == 2:
+                        if op_type == 'matmul':
+                            M, N = tensor_info.shape
+                            size = Mp * N_aligned * 4
+                        elif op_type == 'elementwise':
+                            H, C = tensor_info.shape
+                            size = H_aligned * C * 2
+                        else:
+                            size = tensor_info.size_bytes
+                    elif len(tensor_info.shape) == 1:
+                        size = tensor_info.size_bytes * 2
+                    else:
+                        size = tensor_info.size_bytes
+                    buf = self.device.alloc(size)
+                    buffers[name] = buf
+
+            # Allocate RegCmd and task buffers
+            regcmd_size = len(plan.regcmd_buffer)
+            task_size = ctypes.sizeof(RknpuTask)
+
+            regcmd_buf = self.device.alloc(regcmd_size)
+            task_buf = self.device.alloc(task_size, flags=MEM_TASK)
+
+            # Prepare and scatter input data
+            C2_in = 8
+            C2_out = 4
+
+            for input_info in plan.inputs:
+                name = input_info.name
+                if name not in inputs:
+                    continue
+
+                data = inputs[name].astype(np.float16)
+                buf = buffers[name]
+
+                if op_type == 'matmul' and len(data.shape) == 2:
+                    if name in ['A', 'input']:
+                        M, K = data.shape
+                        inp = buf.as_np(np.float16, count=Mp * K_aligned)
+                        _scatter_to_feature(inp, data, M, K, K_aligned, Mp, C2_in)
+                    elif name in ['B', 'W', 'weight']:
+                        K_weights, N_weights = data.shape
+                        pack_weights_fp16(buf, data, K_weights, N_weights)
+
+                elif op_type == 'elementwise':
+                    H, C = data.shape
+                    C2 = 8
+                    inp = buf.as_np(np.float16, count=H_aligned * C_aligned)
+                    inp[:] = 0
+
+                    h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+                    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+                    idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+                    inp[idx] = data.ravel()
+
+                self.device.sync_to_device(buf)
+
+            # Patch RegCmds with actual DMA addresses
+            addr_map = {}
+            for name, tensor_info in plan.tensors.items():
+                if tensor_info.dma_addr is not None and name in buffers:
+                    addr_map[tensor_info.dma_addr] = buffers[name].dma_addr
+
+            regcmds = []
+            for i in range(0, len(plan.regcmd_buffer), 8):
+                raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
+                value = (raw >> 16) & 0xFFFFFFFF
+
+                if value in addr_map:
+                    new_value = addr_map[value]
+                    block_id = (raw >> 48) & 0xFFFF
+                    offset = raw & 0xFFFF
+                    raw = (block_id << 48) | ((new_value & 0xFFFFFFFF) << 16) | offset
+
+                regcmds.append(raw)
+
+            # Write RegCmds to buffer
+            regcmd_array = regcmd_buf.as_np(np.uint64, count=len(regcmds))
+            regcmd_array[:] = regcmds
+            self.device.sync_to_device(regcmd_buf)
+
+            # Fill task struct
+            task = RknpuTask()
+            task.enable_mask = 0x000D
+            task.int_mask = 0x0300
+            task.int_clear = 0x1FFFF
+            task.regcfg_amount = 108
+            task.regcmd_addr = regcmd_buf.dma_addr
+
+            task_buf.write_bytes(bytes(task))
+            self.device.sync_to_device(task_buf)
+
+            # Zero output buffers and submit
+            for output_info in plan.outputs:
+                if output_info.name in buffers:
+                    buffers[output_info.name].zero()
+                    self.device.sync_to_device(buffers[output_info.name])
+
+            # Submit to NPU
+            elapsed = self.device.submit(task_buf, core_mask=self.core_mask, num_tasks=1, task_start=0)
+            print(f"[Executor] Completed in {elapsed}ms")
+
+            # Gather output data
+            outputs = {}
+            for output_info in plan.outputs:
+                name = output_info.name
+                if name not in buffers:
+                    continue
+
+                buf = buffers[name]
+                self.device.sync_from_device(buf)
+
+                if op_type == 'matmul' and len(output_info.shape) == 2:
+                    M, N = output_info.shape
+                    out = buf.as_np(np.float32, count=Mp * N_aligned)
+                    outputs[name] = _gather_from_feature(out, M, N, N_aligned, Mp, C2_out)
+
+                elif op_type == 'elementwise':
+                    H, C = output_info.shape
+                    C2 = 8
+                    npu_data = buf.as_np(np.float16, count=H_aligned * C_aligned)
+
+                    h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+                    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+                    idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+
+                    gathered = npu_data[idx].reshape(H, C).astype(np.float32)
+                    outputs[name] = gathered
                 else:
-                    print(f"[Executor] Submitting PC-chained group of {num_tasks} tasks")
+                    outputs[name] = buf.as_np(dtype=np.float32)
 
-                elapsed = self.device.submit(
-                    regcmd_buf,
-                    core_mask=self.core_mask,
-                    num_tasks=num_tasks,
-                    task_start=0,
-                )
-
-                print(f"[Executor] Group {group_idx} completed in {elapsed}ms")
-                total_completed += num_tasks
+            # Cleanup
+            for buf in buffers.values():
+                self.device.free(buf)
+            self.device.free(regcmd_buf)
+            self.device.free(task_buf)
 
             elapsed_ms = int((time.time() - start_time) * 1000)
 
             return ExecResult(
                 success=True,
                 elapsed_ms=elapsed_ms,
-                tasks_completed=total_completed,
+                tasks_completed=len(plan.tasks),
                 error=None,
+                output_data=outputs if len(outputs) > 0 else None,
             )
 
         except Exception as e:
             elapsed_ms = int((time.time() - start_time) * 1000)
             import traceback
-            traceback.print_exc()
             return ExecResult(
                 success=False,
                 elapsed_ms=elapsed_ms,
                 tasks_completed=0,
-                error=str(e),
+                error=f"{type(e).__name__}: {str(e)}\n{traceback.format_exc()}",
+                output_data=None,
             )
 
     def _group_tasks_for_chaining(self, tasks) -> list:

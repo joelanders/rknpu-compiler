@@ -1,0 +1,9 @@
+rknpu-compiler
+Copyright (C) 2026 Joe Landers
+Licensed under the GNU General Public License v3.0 or later (see LICENSE).
+
+The register-command generation and device code started from rknpu-py
+(https://github.com/joelanders/rknpu-py), a Python port of rknpu
+(https://github.com/joelanders/rknpu), which contains code ported from
+rk3588-npu (https://github.com/mtx512/rk3588-npu),
+Copyright (C) 2024 Jasbir Matharu <jasjnuk@gmail.com>, GPL-3.0.

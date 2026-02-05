@@ -210,11 +210,11 @@ class RegCmd:
         → 0x0201f00000001070  (in hex)
 
     Attributes:
-        block: Which hardware block to configure
+        block: Which hardware block to configure (BlockType enum or raw int for special opcodes)
         value: 32-bit value to write to register
         offset: Register offset within the block
     """
-    block: BlockType
+    block: BlockType | int  # Allow raw int for special opcodes (OP_NONE, OP_40, OP_ENABLE)
     value: int       # 32-bit register value
     offset: int      # 16-bit register offset
 
@@ -311,7 +311,7 @@ def make_regcmd(block: BlockType | int, value: int, offset: int) -> RegCmd:
     Accepts either BlockType enum or int for block ID.
 
     Args:
-        block: Hardware block (BlockType or raw int)
+        block: Hardware block (BlockType or raw int for special opcodes)
         value: 32-bit register value
         offset: 16-bit register offset
 
@@ -322,8 +322,8 @@ def make_regcmd(block: BlockType | int, value: int, offset: int) -> RegCmd:
         >>> make_regcmd(BlockType.CNA, 0xf0000000, CNA_FEATURE_DATA_ADDR)
         RegCmd(block=BlockType.CNA, value=4026531840, offset=4240)
     """
-    if isinstance(block, int):
-        block = BlockType(block)
+    # Don't convert int to BlockType - pass through directly
+    # This allows special opcodes (OP_NONE=0, OP_40=0x41, OP_ENABLE=0x81)
     return RegCmd(block, value, offset)
 
 

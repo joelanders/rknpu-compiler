@@ -53,14 +53,15 @@ class Op(ABC):
             tensor.set_producer(self)
 
     @abstractmethod
-    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        """Lower this Op to an AbstractTask.
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        """Lower this Op to an AbstractTask (or list of tasks).
 
         Args:
             ctx: Compiler context (configuration, metadata, etc.)
 
         Returns:
-            AbstractTask for NPU execution
+            AbstractTask for NPU execution, or list of AbstractTasks for
+            ops that require multiple tasks (e.g., N-tiling for matmul).
 
         Raises:
             NotImplementedError: If lowering not implemented for this op
@@ -117,34 +118,59 @@ class MatmulOp(Op):
         """Output columns / features."""
         return self.B.shape[1]
 
-    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        """Lower to AbstractMatmulTask."""
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        """Lower to AbstractMatmulTask(s).
+
+        Returns a single task for N <= 8192, or multiple tasks for N > 8192
+        (N-tiling required).
+        """
         from npu.npu.abstract import AbstractMatmulTask
 
-        # Apply N-tiling if N > 16384 (RKLLM behavior)
-        N_tile = None
-        is_ntile = False
+        # NPU_MAX_N_PER_SUBMIT = 8192 (from rknpu-py hardware limits)
+        MAX_N_PER_TILE = 8192
+
+        # Single task case: N <= 8192
+        if self.N <= MAX_N_PER_TILE:
+            return AbstractMatmulTask(
+                op_name=self.name,
+                M=self.M,
+                K=self.K,
+                N=self.N,
+                precision=self.precision,
+                relu=self.relu,
+                N_tile=None,
+                is_ntile=False,
+                n_offset=0,
+            )
+
+        # N-tiling case: N > 8192 - create multiple tasks
+        tasks = []
         n_offset = 0
+        tile_idx = 0
 
-        if self.N > 16384:
-            # Split N dimension into tiles of max 16384
-            N_tile = 16384
-            is_ntile = True
-            # Note: For multi-tile, we'd create multiple tasks here
-            # For now, just mark as tiled
-            n_offset = 0  # First tile
+        while n_offset < self.N:
+            # Calculate tile size (max 8192)
+            N_tile = min(self.N - n_offset, MAX_N_PER_TILE)
 
-        return AbstractMatmulTask(
-            op_name=self.name,
-            M=self.M,
-            K=self.K,
-            N=self.N,
-            precision=self.precision,
-            relu=self.relu,
-            N_tile=N_tile,
-            is_ntile=is_ntile,
-            n_offset=n_offset,
-        )
+            # Create task for this tile
+            task = AbstractMatmulTask(
+                op_name=f"{self.name}_tile{tile_idx}",
+                M=self.M,
+                K=self.K,
+                N=self.N,  # Original full N
+                precision=self.precision,
+                relu=self.relu,
+                N_tile=N_tile,
+                is_ntile=True,
+                n_offset=n_offset,
+            )
+            tasks.append(task)
+
+            # Move to next tile
+            n_offset += N_tile
+            tile_idx += 1
+
+        return tasks
 
     def __repr__(self) -> str:
         """String representation with dimensions."""

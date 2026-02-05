@@ -47,14 +47,20 @@ class LoweringPass:
         sorted_ops = op_graph.topological_sort()
 
         for op in sorted_ops:
-            # Lower each op to AbstractTask
-            task = op.to_task(ctx)
+            # Lower each op to AbstractTask(s)
+            tasks = op.to_task(ctx)
 
-            # Connect TensorHandles to task
-            self._connect_tensor_handles(op, task, ctx)
+            # Handle both single tasks and lists of tasks
+            if not isinstance(tasks, list):
+                tasks = [tasks]
 
-            # Add task to graph
-            ctx.add_task(task)
+            # Connect TensorHandles and add each task to graph
+            for task in tasks:
+                # Connect TensorHandles to task
+                self._connect_tensor_handles(op, task, ctx)
+
+                # Add task to graph
+                ctx.add_task(task)
 
         # Mark graph inputs and outputs
         self._mark_inputs_outputs(op_graph, npu_graph, ctx)

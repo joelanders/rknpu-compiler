@@ -58,18 +58,27 @@ class ExecPlan:
     outputs: list[TensorInfo] = field(default_factory=list)
     tensors: dict[str, TensorInfo] = field(default_factory=dict)
 
-    def add_task(self, task: 'Task', name: str = '') -> None:
+    def add_task(self, task: 'Task', name: str = '', metadata: dict | None = None) -> None:
         """Add a task to the execution plan.
 
         Args:
             task: Hardware Task to add
             name: Optional task name for debugging
+            metadata: Optional task metadata (e.g., tiling information)
         """
         self.tasks.append(task)
         self.total_regcmds += len(task.regcmds)
 
+        task_idx = len(self.tasks) - 1
         if name:
-            self.metadata[f'task_{len(self.tasks) - 1}'] = name
+            if metadata:
+                # Merge name and metadata
+                task_meta = {'name': name, **metadata}
+                self.metadata[f'task_{task_idx}'] = task_meta
+            else:
+                self.metadata[f'task_{task_idx}'] = name
+        elif metadata:
+            self.metadata[f'task_{task_idx}'] = metadata
 
     def _add_tensor(self, tensor_handle, is_input=False, is_output=False) -> None:
         """Add tensor metadata to the execution plan.
@@ -189,7 +198,21 @@ class ExecPlanBuilder:
             # Get task name from metadata or use generic name
             task_name = getattr(abstract_task, 'op_name', f'task_{task_index}')
 
-            plan.add_task(hw_task, task_name)
+            # Extract tile metadata from AbstractTask
+            task_metadata = {}
+            if hasattr(abstract_task, 'is_ntile'):
+                task_metadata['is_ntile'] = abstract_task.is_ntile
+                task_metadata['n_offset'] = abstract_task.n_offset
+                task_metadata['n_tile'] = abstract_task.N_tile if abstract_task.N_tile else abstract_task.N
+            if hasattr(abstract_task, 'is_mtile'):
+                task_metadata['is_mtile'] = abstract_task.is_mtile
+                task_metadata['m_offset'] = abstract_task.m_offset
+                task_metadata['m_tile'] = abstract_task.M_tile if abstract_task.M_tile else abstract_task.M
+
+            # Track RegCmd offset for this task
+            task_metadata['regcmd_offset'] = plan.total_regcmds
+
+            plan.add_task(hw_task, task_name, task_metadata)
 
         # Pack RegCmds into buffer
         plan.pack_regcmds()

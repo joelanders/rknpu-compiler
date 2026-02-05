@@ -271,11 +271,8 @@ class TestMatmulSweep:
     def test_matmul_hw_n_tiling(self, M, K, N, relu, desc):
         """Test matmul on real hardware - N tiling (N > 8192).
 
-        Note: N-tiling requires executor refactor for separate submissions (TODO).
+        Note: N-tiling now uses separate submissions like Rockchip does.
         """
-        # Skip N > 8192 for real hardware (requires proper output offset handling)
-        if is_real_hw_enabled() and N > 8192:
-            pytest.skip(f"N-tiling with N={N} requires separate submissions (TODO)")
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
     @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")

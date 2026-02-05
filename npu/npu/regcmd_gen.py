@@ -9,6 +9,7 @@ Ported from: ~/code/rknpu-py/rknpu/regcmd.py
 Original author: Jasbir Matharu <jasjnuk@gmail.com>
 """
 
+import os
 from dataclasses import dataclass
 import numpy as np
 from typing import TYPE_CHECKING
@@ -1029,6 +1030,26 @@ class RegCmdGenerator:
         # Align K and N for hardware (M is padded via pad_m in fill_matmul_descriptors)
         K_aligned = ((task.K + 31) // 32) * 32  # align_up(K, 32)
         N_aligned = ((N_actual + 15) // 16) * 16  # align_up(N, 16)
+
+        # For N-tiling, add weight offset to read correct slice of weight matrix
+        # Weight matrix [K, N] is packed as [K/16, N/32, 16, 32] by pack_weights_fp16
+        # weight_index_fp16(C, k, c) returns packed index where C=K_aligned, k=n+1, c=k_idx+1
+        if task.is_ntile and task.n_offset > 0:
+            import sys
+            sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+            from rknpu.layout import weight_index_fp16
+
+            # Get packed index of weight [k=0, n=n_offset] (first row, first column of this tile)
+            # This gives us the byte offset into the packed weight buffer
+            weight_offset_idx = weight_index_fp16(K_aligned, task.n_offset + 1, 1)
+            weights_dma = weights_dma + weight_offset_idx * 2  # Convert index to bytes
+
+        # Fill descriptors with ALIGNED dimensions (critical for hardware correctness)
+        cna, core, dpu = fill_matmul_descriptors(
+            M_actual, K_aligned, N_aligned,
+            input_dma, weights_dma, output_dma,
+            task.relu, pc
+        )
 
         # Fill descriptors with ALIGNED dimensions (critical for hardware correctness)
         cna, core, dpu = fill_matmul_descriptors(

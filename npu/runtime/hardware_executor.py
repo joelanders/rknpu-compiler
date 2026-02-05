@@ -732,12 +732,10 @@ def execute_plan_compat(
             # Debug: show first few elements
             print(f"    NPU layout (first 16): {npu_data[:16]}")
 
-            # Write to mmap'd buffer
-            mm[:npu_data.nbytes] = npu_data.tobytes()
-
-            # Verify write by reading back
-            written_data = np.frombuffer(mm[:npu_data.nbytes], dtype=np.float16)
-            print(f"    Verified write (first 16): {written_data[:16]}")
+            # Write full NPU layout buffer to device (H_aligned * C elements)
+            # The scatter function creates an H_aligned buffer with padding zeros
+            npu_data_bytes = npu_data.tobytes()
+            mm[:len(npu_data_bytes)] = npu_data_bytes
 
             print(f"    -> DMA addr: 0x{dma_addr:x}, size: {buf_size}")
 

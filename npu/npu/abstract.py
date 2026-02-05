@@ -161,6 +161,32 @@ class AbstractElementwiseTask(AbstractTask):
             allow_fuse=self.allow_fuse,
         )
 
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for H alignment.
+
+        This must be called after TensorHandles are connected to the task.
+        Elementwise uses transposed feature layout where H becomes channels
+        and must be aligned to 8 (C2 = 8 for FP16).
+        """
+        if len(self.shape) == 2:  # [H, C] format
+            H, C = self.shape
+            H_aligned = ((H + 7) // 8) * 8
+
+            # Get dtype size from first tensor
+            dtype_sizes = {"float32": 4, "float16": 2, "int32": 4, "int16": 2, "int8": 1, "uint8": 1}
+            # Try to get dtype from first tensor
+            dtype = "float16"  # Default
+            if self.inputs:
+                dtype = self.inputs[0].dtype
+            elif self.outputs:
+                dtype = self.outputs[0].dtype
+            dtype_size = dtype_sizes.get(dtype, 2)
+
+            # Update input and output tensor sizes to account for alignment padding
+            for tensor in self.inputs + self.outputs:
+                if tensor.shape == self.shape:
+                    tensor.size_bytes = H_aligned * C * dtype_size
+
     @property
     def is_unary(self) -> bool:
         """Whether this is a unary operation."""

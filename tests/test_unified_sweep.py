@@ -191,10 +191,9 @@ class TestMatmulSweep:
     ]
 
     # N alignment boundaries (16-aligned for FP16)
-    # Note: N values not divisible by 16 require multi-core segmentation (TODO)
+    # Note: N not divisible by 16 now supported with proper alignment handling
     MATMUL_N_BOUNDARY = [
-        pytest.param(4, 64, N, False, f"n_boundary_N{N}", id=f"n_boundary_N{N}",
-                    marks=pytest.mark.skipif(N % 16 != 0, reason=f"N={N} requires multi-core segmentation (TODO)"))
+        pytest.param(4, 64, N, False, f"n_boundary_N{N}", id=f"n_boundary_N{N}")
         for N in [15, 16, 17, 31, 32, 33, 47, 48, 49]
     ]
 
@@ -207,7 +206,7 @@ class TestMatmulSweep:
     ]
 
     # N-tiling tests (N > 8192)
-    # Note: N-tiling requires PC chaining (TODO: not yet implemented)
+    # Note: N-tiling requires PC chaining with proper output offset handling (TODO)
     # Tests run in dry-run mode to verify correct task generation
     MATMUL_N_TILING = [
         pytest.param(1, 64, 8192, False, "ntil_N8192_boundary", id="ntil_N8192_boundary"),
@@ -268,17 +267,15 @@ class TestMatmulSweep:
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
     @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
-    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_N_TILING)
     def test_matmul_hw_n_tiling(self, M, K, N, relu, desc):
         """Test matmul on real hardware - N tiling (N > 8192).
 
-        Note: N > 8192 requires PC chaining (TODO: not yet implemented).
-        Tests with N > 8192 will be skipped when real hardware is enabled.
+        Note: N-tiling requires executor refactor for separate submissions (TODO).
         """
-        # Skip N > 8192 for real hardware (requires PC chaining)
+        # Skip N > 8192 for real hardware (requires proper output offset handling)
         if is_real_hw_enabled() and N > 8192:
-            pytest.skip(f"N-tiling with N={N} requires PC chaining (TODO)")
+            pytest.skip(f"N-tiling with N={N} requires separate submissions (TODO)")
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
     @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")

@@ -1021,9 +1021,18 @@ class RegCmdGenerator:
         weights_dma = input_b.dma_addr
         output_dma = output_c.dma_addr
 
-        # Fill descriptors
+        # Compute aligned dimensions (like rknpu-py does)
+        # NPU requires K aligned to 32, N aligned to 16 for FP16
+        M_actual = task.M_tile if task.is_mtile else task.M
+        N_actual = task.N_tile if task.is_ntile else task.N
+
+        # Align K and N for hardware (M is padded via pad_m in fill_matmul_descriptors)
+        K_aligned = ((task.K + 31) // 32) * 32  # align_up(K, 32)
+        N_aligned = ((N_actual + 15) // 16) * 16  # align_up(N, 16)
+
+        # Fill descriptors with ALIGNED dimensions (critical for hardware correctness)
         cna, core, dpu = fill_matmul_descriptors(
-            task.M, task.K, task.N,
+            M_actual, K_aligned, N_aligned,
             input_dma, weights_dma, output_dma,
             task.relu, pc
         )

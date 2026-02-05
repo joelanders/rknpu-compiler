@@ -338,14 +338,7 @@ class Executor:
     def _group_tasks_for_chaining(self, tasks) -> list:
         """Group tasks for PC chaining.
 
-        Consecutive matmul tasks with matching tile characteristics are
-        grouped together for PC chaining.
-
-        Args:
-            tasks: List of Tasks from ExecPlan
-
-        Returns:
-            List of task groups (each group is a list of Tasks)
+        Consecutive matmul tasks are grouped together for PC chaining.
         """
         groups = []
         current_group = []
@@ -355,8 +348,7 @@ class Executor:
             is_matmul = len(task.regcmds) == 112
 
             if is_matmul and current_group:
-                # Check if we can chain with the previous task
-                # For now, chain consecutive matmuls together
+                # Chain consecutive matmuls together
                 current_group.append(task)
             else:
                 # Start a new group

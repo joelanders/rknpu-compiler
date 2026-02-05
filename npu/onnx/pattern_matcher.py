@@ -1,0 +1,399 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""PatternMatcher: converts ONNX models to OpGraph.
+
+This module implements pattern matching to recognize ONNX operation patterns
+and convert them to our IR Ops (MatmulOp, ElementwiseOp, etc.).
+"""
+
+from typing import Any
+import numpy as np
+
+from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
+from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, Precision
+
+
+class PatternMatcher:
+    """Matches ONNX operations and converts to OpGraph.
+
+    The PatternMatcher traverses an ONNX model graph and converts each
+    node to the corresponding IR Op by pattern matching.
+
+    Supported patterns:
+    - MatMul, Gemm → MatmulOp
+    - Add, Mul, Sub, Div → ElementwiseOp
+    - Relu, Sigmoid, Tanh → ElementwiseOp
+    """
+
+    def __init__(self):
+        """Initialize pattern matcher."""
+        self.tensor_info: dict[str, ONNXTensorInfo] = {}
+
+    def match(self, onnx_model: Any) -> OpGraph:
+        """Match ONNX model and create OpGraph.
+
+        Args:
+            onnx_model: Loaded ONNX model (onnx.ModelProto)
+
+        Returns:
+            OpGraph with matched operations
+        """
+        # Step 1: Extract tensor information
+        self._extract_tensor_info(onnx_model)
+
+        # Step 2: Create OpGraph
+        graph = OpGraph()
+
+        # Step 3: Create IR Tensors for all ONNX tensors
+        for name, info in self.tensor_info.items():
+            tensor = Tensor(
+                name=name,
+                shape=info.shape,
+                dtype=info.dtype_str,
+            )
+            graph.add_tensor(tensor)
+
+        # Step 4: Match operations and create Ops
+        # (now that all tensors are added to the graph)
+        for node in onnx_model.graph.node:
+            op = self._match_node(node, graph)
+            if op is not None:
+                graph.add_op(op)
+
+        # Step 5: Mark graph inputs and outputs
+        self._mark_inputs_outputs(onnx_model, graph)
+
+        return graph
+
+    def _extract_tensor_info(self, onnx_model: Any) -> None:
+        """Extract tensor information from ONNX model.
+
+        Args:
+            onnx_model: ONNX model
+        """
+        import onnx
+
+        # Map value_info to names
+        value_info = {}
+
+        for vi in onnx_model.graph.value_info:
+            dtype = dtype_from_onnx(vi.type.tensor_type.elem_type)
+            shape = tuple(vi.type.tensor_type.shape.dim)
+            # Convert dim values to ints
+            shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
+            value_info[vi.name] = (dtype, shape)
+
+        # Check initializers for constants
+        initializer_names = set(init.name for init in onnx_model.graph.initializer)
+
+        # Build tensor info from value_info and initializers
+        self.tensor_info = {}
+        for name in set(value_info.keys()) | initializer_names:
+            if name in value_info:
+                dtype, shape = value_info[name]
+            else:
+                # Initializer without value_info
+                for init in onnx_model.graph.initializer:
+                    if init.name == name:
+                        dtype = dtype_from_onnx(init.data_type)
+                        shape = tuple(init.dims)
+                        break
+                else:
+                    dtype = np.float32
+                    shape = ()
+
+            is_constant = name in initializer_names
+            value = None
+            if is_constant:
+                value = get_tensor_value(onnx_model, name)
+
+            self.tensor_info[name] = ONNXTensorInfo(
+                name=name,
+                dtype=dtype,
+                shape=shape,
+                is_constant=is_constant,
+                value=value,
+            )
+
+        # If value_info was empty, extract from inputs and outputs
+        # Also extract intermediate tensors from node connections
+        if not value_info:
+            # Add inputs
+            for inp in onnx_model.graph.input:
+                dtype = dtype_from_onnx(inp.type.tensor_type.elem_type)
+                shape = tuple(inp.type.tensor_type.shape.dim)
+                shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
+
+                self.tensor_info[inp.name] = ONNXTensorInfo(
+                    name=inp.name,
+                    dtype=dtype,
+                    shape=shape,
+                    is_constant=False,
+                )
+
+            # Add outputs
+            for outp in onnx_model.graph.output:
+                dtype = dtype_from_onnx(outp.type.tensor_type.elem_type)
+                shape = tuple(outp.type.tensor_type.shape.dim)
+                shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
+
+                self.tensor_info[outp.name] = ONNXTensorInfo(
+                    name=outp.name,
+                    dtype=dtype,
+                    shape=shape,
+                    is_constant=False,
+                )
+
+        # Extract intermediate tensors from node connections
+        # These are tensors that are neither inputs, outputs, nor initializers
+        all_tensor_names = set(self.tensor_info.keys())
+        for node in onnx_model.graph.node:
+            # Infer shapes for outputs based on op type and input shapes
+            output_shapes = self._infer_output_shapes(node, all_tensor_names)
+
+            for i, input_name in enumerate(node.input):
+                if input_name not in all_tensor_names:
+                    # Input might be from initializer
+                    for init in onnx_model.graph.initializer:
+                        if init.name == input_name:
+                            dtype = dtype_from_onnx(init.data_type)
+                            shape = tuple(init.dims)
+                            self.tensor_info[input_name] = ONNXTensorInfo(
+                                name=input_name,
+                                dtype=dtype,
+                                shape=shape,
+                                is_constant=True,
+                                value=get_tensor_value(onnx_model, input_name),
+                            )
+                            all_tensor_names.add(input_name)
+                            break
+
+            for i, output_name in enumerate(node.output):
+                if output_name not in all_tensor_names:
+                    shape = output_shapes[i] if i < len(output_shapes) else ()
+                    self.tensor_info[output_name] = ONNXTensorInfo(
+                        name=output_name,
+                        dtype=np.float32,  # TODO: infer from op
+                        shape=shape,
+                        is_constant=False,
+                    )
+                    all_tensor_names.add(output_name)
+
+    def _infer_output_shapes(self, node: Any, known_tensor_names: set[str]) -> list[tuple[int, ...]]:
+        """Infer output shapes for a node.
+
+        Args:
+            node: ONNX node
+            known_tensor_names: Set of tensors with known shapes
+
+        Returns:
+            List of output shapes
+        """
+        if node.op_type == 'MatMul':
+            # MatMul(A, B) -> C
+            # A: [M, K], B: [K, N], C: [M, N]
+            a_info = self.tensor_info.get(node.input[0])
+            b_info = self.tensor_info.get(node.input[1])
+
+            if a_info and a_info.shape and b_info and b_info.shape:
+                # Known shapes
+                M = a_info.shape[0]
+                K = a_info.shape[1]
+                N = b_info.shape[1]
+                return [(M, N)]
+            else:
+                return [()]
+
+        elif node.op_type in ('Add', 'Mul', 'Sub', 'Div'):
+            # Binary elementwise: output shape = input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type in ('Relu', 'Sigmoid', 'Tanh'):
+            # Unary elementwise: output shape = input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        else:
+            return [()] * len(node.output)
+
+    def _match_node(self, node: Any, graph: OpGraph) -> Any:
+        """Match ONNX node to IR Op.
+
+        Args:
+            node: ONNX node
+            graph: OpGraph being built
+
+        Returns:
+            IR Op (MatmulOp, ElementwiseOp, etc.) or None if not matched
+        """
+        op_type = node.op_type
+
+        # Matrix multiplication
+        if op_type == "MatMul":
+            return self._match_matmul(node, graph)
+        elif op_type == "Gemm":
+            return self._match_gemm(node, graph)
+
+        # Elementwise binary
+        elif op_type in ("Add", "Mul", "Sub", "Div"):
+            return self._match_elementwise_binary(node, op_type, graph)
+
+        # Elementwise unary
+        elif op_type in ("Relu", "Sigmoid", "Tanh"):
+            return self._match_elementwise_unary(node, op_type, graph)
+
+        # Unsupported operation
+        else:
+            print(f"[PatternMatcher] Warning: unsupported op type: {op_type}")
+            return None
+
+    def _match_matmul(self, node: Any, graph: OpGraph) -> MatmulOp:
+        """Match MatMul node.
+
+        Args:
+            node: ONNX MatMul node
+            graph: OpGraph being built
+
+        Returns:
+            MatmulOp
+        """
+        # MatMul(A, B) -> C
+        # A: [M, K], B: [K, N], C: [M, N]
+        a_name = node.input[0]
+        b_name = node.input[1]
+        c_name = node.output[0]
+
+        A = graph.get_tensor(a_name)
+        B = graph.get_tensor(b_name)
+        C = graph.get_tensor(c_name)
+
+        return MatmulOp(
+            name=node.name,
+            A=A,
+            B=B,
+            C=C,
+            relu=False,
+            precision=Precision.FP16,
+        )
+
+    def _match_gemm(self, node: Any, graph: OpGraph) -> MatmulOp:
+        """Match Gemm node (General Matrix Multiplication).
+
+        Gemm is often used for fully connected layers. Can include:
+        - Bias addition: C = alpha * A @ B + beta * C
+        - Relu activation
+
+        Args:
+            node: ONNX Gemm node
+            graph: OpGraph being built
+
+        Returns:
+            MatmulOp (with relu=True if fused)
+        """
+        # Gemm(A, B, C, alpha, beta, transA, transB)
+        # We'll handle the common case: C = A @ B + C
+        # Attributes: transA, transB for transpose
+        a_name = node.input[0]
+        b_name = node.input[1]
+
+        # Optional bias
+        if len(node.input) > 2 and node.input[2]:
+            c_name = node.input[2]  # Bias
+            output_name = node.output[0]
+        else:
+            c_name = None
+            output_name = node.output[0]
+
+        A = graph.get_tensor(a_name)
+        B = graph.get_tensor(b_name)
+        output = graph.get_tensor(output_name)
+
+        # Check if we have bias and need to add a separate Add op
+        # For now, just create matmul and handle bias separately
+        return MatmulOp(
+            name=node.name,
+            A=A,
+            B=B,
+            C=output,
+            relu=False,  # Check for fusion attribute
+            precision=Precision.FP16,
+        )
+
+    def _match_elementwise_binary(self, node: Any, op_type: str, graph: OpGraph) -> ElementwiseOp:
+        """Match binary elementwise operation.
+
+        Args:
+            node: ONNX node
+            op_type: Operation type (Add, Mul, etc.)
+            graph: OpGraph being built
+
+        Returns:
+            ElementwiseOp
+        """
+        # Binary op: C = op(A, B)
+        a_name = node.input[0]
+        b_name = node.input[1]
+        c_name = node.output[0]
+
+        A = graph.get_tensor(a_name)
+        B = graph.get_tensor(b_name)
+        C = graph.get_tensor(c_name)
+
+        return ElementwiseOp(
+            name=node.name,
+            op_type=op_type,
+            inputs=[A, B],
+            output=C,
+        )
+
+    def _match_elementwise_unary(self, node: Any, op_type: str, graph: OpGraph) -> ElementwiseOp:
+        """Match unary elementwise operation.
+
+        Args:
+            node: ONNX node
+            op_type: Operation type (Relu, Sigmoid, Tanh)
+            graph: OpGraph being built
+
+        Returns:
+            ElementwiseOp
+        """
+        # Unary op: B = op(A)
+        a_name = node.input[0]
+        b_name = node.output[0]
+
+        A = graph.get_tensor(a_name)
+        B = graph.get_tensor(b_name)
+
+        return ElementwiseOp(
+            name=node.name,
+            op_type=op_type,
+            inputs=[A],
+            output=B,
+        )
+
+    def _mark_inputs_outputs(self, onnx_model: Any, graph: OpGraph) -> None:
+        """Mark graph inputs and outputs.
+
+        Args:
+            onnx_model: ONNX model
+            graph: OpGraph being built
+        """
+        import onnx
+
+        # Mark inputs
+        input_names = set(inp.name for inp in onnx_model.graph.input)
+        # Remove inputs that are initializers (weights)
+        initializer_names = set(init.name for init in onnx_model.graph.initializer)
+        input_names = input_names - initializer_names
+
+        if input_names:
+            graph.set_inputs(list(input_names))
+
+        # Mark outputs
+        output_names = set(outp.name for outp in onnx_model.graph.output)
+        if output_names:
+            graph.set_outputs(list(output_names))

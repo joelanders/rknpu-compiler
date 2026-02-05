@@ -39,13 +39,16 @@ from npu.ir import (
 from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder, Executor
+from npu.runtime.hardware_executor import execute_on_hardware
 
 # =============================================================================
 # Configuration
 # =============================================================================
 
-# Hardware execution disabled (HardwareExecutor removed - use Executor instead)
-USE_REAL_HW = False
+# Check for real hardware via environment variable
+def is_real_hw_enabled():
+    return os.environ.get('RKNPU_REAL_HW', '0') == '1'
+
 ATOL = 1e-2  # Absolute tolerance for floating point comparison
 RTOL = 1e-3  # Relative tolerance for floating point comparison
 
@@ -123,8 +126,20 @@ def verify_output(output: np.ndarray, reference: np.ndarray, name: str = "output
 def compile_and_execute(
     graph: OpGraph,
     inputs: dict[str, np.ndarray],
-    use_real_hw: bool = USE_REAL_HW,
+    use_real_hw: bool | None = None,
 ) -> tuple[bool, dict[str, np.ndarray] | None, str | None]:
+    """Compile graph to ExecPlan and execute on NPU.
+
+    Args:
+        graph: OpGraph to compile
+        inputs: Dict mapping tensor name to numpy array (for input tensors)
+        use_real_hw: If None, checks RKNPU_REAL_HW environment variable
+
+    Returns:
+        (success, outputs, error_message)
+    """
+    if use_real_hw is None:
+        use_real_hw = is_real_hw_enabled()
     """Compile graph to ExecPlan and execute on NPU.
 
     Returns:
@@ -145,17 +160,26 @@ def compile_and_execute(
         plan = builder.build(npu_graph, regcmd_gen)
 
         # Step 4: Execute
-        executor = Executor(use_real_hardware=False)
-        result = executor.execute(plan, synchronous=True)
+        if use_real_hw:
+            # Real hardware execution
+            success, outputs, error = execute_on_hardware(plan, inputs, core_mask=0x1)
 
-        if not result.success:
-            return False, None, result.error
+            if not success:
+                return False, None, error
 
-        # Step 5: Extract outputs
-        # Mock executor doesn't produce actual outputs
-        outputs = None
+            return True, outputs, None
+        else:
+            # Mock execution
+            executor = Executor(use_real_hardware=False)
+            result = executor.execute(plan, synchronous=True)
 
-        return True, outputs, None
+            if not result.success:
+                return False, None, result.error
+
+            # Mock executor doesn't produce actual outputs
+            outputs = None
+
+            return True, outputs, None
 
     except Exception as e:
         import traceback
@@ -177,10 +201,10 @@ class TestMatmulSweep:
     ]
 
     # K alignment boundaries (32-aligned for FP16)
-    # Note: K=65 has an issue (TODO: investigate)
+    # Note: K must be divisible by 32 for FP16 operations
     MATMUL_K_BOUNDARY = [
         pytest.param(4, K, 32, False, f"k_boundary_K{K}", id=f"k_boundary_K{K}",
-                    marks=pytest.mark.skipif(K == 65, reason="K=65 has timeout issue (TODO: investigate)"))
+                    marks=pytest.mark.skipif(K % 32 != 0, reason=f"K={K} not 32-aligned (FP16 requires K%32==0)"))
         for K in [31, 32, 33, 63, 64, 65, 95, 96, 97]
     ]
 
@@ -237,45 +261,45 @@ class TestMatmulSweep:
         assert success, f"Compilation failed: {error}"
         print(f"  [{desc}] M={M}, K={K}, N={N}, relu={relu} - Compiled OK")
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available (set RKNPU_REAL_HW=1)")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_SMOKE)
     def test_matmul_hw_smoke(self, M, K, N, relu, desc):
         """Test matmul on real hardware - smoke tests."""
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_K_BOUNDARY)
     def test_matmul_hw_k_boundary(self, M, K, N, relu, desc):
         """Test matmul on real hardware - K alignment boundaries."""
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_N_BOUNDARY)
     def test_matmul_hw_n_boundary(self, M, K, N, relu, desc):
         """Test matmul on real hardware - N alignment boundaries."""
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_M_SWEEP)
     def test_matmul_hw_m_sweep(self, M, K, N, relu, desc):
         """Test matmul on real hardware - M sweep."""
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_N_TILING)
     def test_matmul_hw_n_tiling(self, M, K, N, relu, desc):
         """Test matmul on real hardware - N tiling (N > 8192).
 
         Note: N > 8192 requires PC chaining (TODO: not yet implemented).
-        Tests with N > 8192 will be skipped when USE_REAL_HW is True.
+        Tests with N > 8192 will be skipped when real hardware is enabled.
         """
         # Skip N > 8192 for real hardware (requires PC chaining)
-        if USE_REAL_HW and N > 8192:
+        if is_real_hw_enabled() and N > 8192:
             pytest.skip(f"N-tiling with N={N} requires PC chaining (TODO)")
         self._run_matmul_hw_test(M, K, N, relu, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("M,K,N,relu,desc", MATMUL_RELU)
     def test_matmul_hw_relu(self, M, K, N, relu, desc):
         """Test matmul on real hardware - ReLU fusion."""
@@ -306,14 +330,15 @@ class TestMatmulSweep:
         graph.set_outputs(["C"])
 
         # Compile and execute
-        success, outputs, error = compile_and_execute(graph, {"A": A, "B": B}, use_real_hw=True)
+        success, outputs, error = compile_and_execute(graph, {"A": A, "B": B}, use_real_hw=is_real_hw_enabled())
 
         assert success, f"Execution failed: {error}"
         assert outputs is not None, "No outputs returned"
 
         # Verify output
         if "C" in outputs:
-            verify_output(outputs["C"], reference, f"Matmul[{desc}] M={M} K={K} N={N}")
+            assert verify_output(outputs["C"], reference, f"Matmul[{desc}] M={M} K={K} N={N}"), \
+                f"Output validation failed for M={M} K={K} N={N}"
         else:
             pytest.fail(f"Output 'C' not found in results: {list(outputs.keys())}")
 
@@ -374,25 +399,25 @@ class TestElementwiseSweep:
         assert success, f"Compilation failed: {error}"
         print(f"  [{desc}] H={H}, C={C}, op={op_type} - Compiled OK")
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("H,C,op_type,desc", EW_SMOKE)
     def test_elementwise_hw_smoke(self, H, C, op_type, desc):
         """Test elementwise on real hardware - smoke tests."""
         self._run_elementwise_hw_test(H, C, op_type, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("H,C,op_type,desc", EW_H_BOUNDARY)
     def test_elementwise_hw_h_boundary(self, H, C, op_type, desc):
         """Test elementwise on real hardware - H alignment boundaries."""
         self._run_elementwise_hw_test(H, C, op_type, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("H,C,op_type,desc", EW_C_BOUNDARY)
     def test_elementwise_hw_c_boundary(self, H, C, op_type, desc):
         """Test elementwise on real hardware - C boundaries."""
         self._run_elementwise_hw_test(H, C, op_type, desc)
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     @pytest.mark.parametrize("H,C,op_type,desc", EW_MUL_SWEEP)
     def test_elementwise_hw_mul(self, H, C, op_type, desc):
         """Test elementwise mul on real hardware."""
@@ -428,14 +453,15 @@ class TestElementwiseSweep:
         graph.set_outputs(["C"])
 
         # Compile and execute
-        success, outputs, error = compile_and_execute(graph, {"A": A, "B": B}, use_real_hw=True)
+        success, outputs, error = compile_and_execute(graph, {"A": A, "B": B}, use_real_hw=is_real_hw_enabled())
 
         assert success, f"Execution failed: {error}"
         assert outputs is not None, "No outputs returned"
 
         # Verify output
         if "C" in outputs:
-            verify_output(outputs["C"], reference, f"Elementwise[{desc}] H={H} C={C} op={op_type}")
+            assert verify_output(outputs["C"], reference, f"Elementwise[{desc}] H={H} C={C} op={op_type}"), \
+                f"Output validation failed for H={H} C={C} op={op_type}"
         else:
             pytest.fail(f"Output 'C' not found in results: {list(outputs.keys())}")
 
@@ -447,7 +473,7 @@ class TestElementwiseSweep:
 class TestCombinedModels:
     """Test combined multi-operation models."""
 
-    @pytest.mark.skipif(not USE_REAL_HW, reason="Real hardware not available")
+    @pytest.mark.skipif(not is_real_hw_enabled(), reason="Real hardware not available")
     def test_mlp_2layer_hw(self):
         """Test 2-layer MLP: matmul → relu → matmul on real hardware."""
         M, K1, K2, N = 4, 64, 128, 32

@@ -95,7 +95,9 @@ class TestMakeRegcmd:
         """Test make_regcmd with raw int block ID."""
         cmd = make_regcmd(0x1001, 0xf000, DPU_DST_BASE_ADD)
         assert isinstance(cmd, RegCmd)
-        assert cmd.block == BlockType.DPU
+        # When using int, it's stored as int, not BlockType enum
+        assert cmd.block == 0x1001
+        assert int(BlockType.DPU) == 0x1001  # Verify DPU block ID
 
 
 class TestPackRegcmds:

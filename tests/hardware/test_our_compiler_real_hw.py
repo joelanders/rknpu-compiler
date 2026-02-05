@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 
 from npu.runtime.device import Device, MEM_TASK
 from npu.ir import Tensor, MatmulOp, Precision
-from npu.npu import AbstractMatmulTask, TensorHandle, RegCmdGenerator
+from npu.npu import AbstractMatmulTask, TensorHandle, RegCmdGenerator, Allocator
 from npu.hardware import pack_regcmds
 
 
@@ -37,6 +37,13 @@ def compile_matmul(M, K, N):
     tensor_a = TensorHandle(name="A", shape=(M, K), dtype="float16", size_bytes=size_a)
     tensor_b = TensorHandle(name="B", shape=(K, N), dtype="float16", size_bytes=size_b)
     tensor_c = TensorHandle(name="C", shape=(M, N), dtype="float16", size_bytes=size_c)
+
+    # Allocate addresses for tensors (required by RegCmdGenerator)
+    abstract_task.inputs = [tensor_a, tensor_b]
+    abstract_task.outputs = [tensor_c]
+
+    allocator = Allocator(base_addr=0x10000000)
+    allocator.allocate_task(abstract_task)
 
     # Generate RegCmds (generator handles addresses)
     gen = RegCmdGenerator(base_addr=0x10000000)
@@ -120,21 +127,23 @@ def main():
             raw = struct.unpack('<Q', regcmds_bytes[i:i+8])[0]
             regcmds.append(raw)
 
-        # Patch addresses - CNA input (offset 0x08), weight (offset 0x0C), output (offset 0x10)
-        # DPU output (offset 0x4020)
-        base_addr = 0x10000000
+        # Build address mapping from allocator addresses to actual DMA addresses
+        addr_map = {
+            tensor_a.dma_addr: input_buf.dma_addr,
+            tensor_b.dma_addr: weight_buf.dma_addr,
+            tensor_c.dma_addr: output_buf.dma_addr,
+        }
+
+        # Patch addresses - replace allocator addresses with actual DMA addresses
         patched_regcmds = []
         for raw in regcmds:
             block_id = (raw >> 48) & 0xFFFF
             value = (raw >> 16) & 0xFFFFFFFF
             offset = raw & 0xFFFF
 
-            if block_id == 0x0201 and offset == 0x08:  # CNA input
-                value = input_buf.dma_addr & 0xFFFFFFFF
-            elif block_id == 0x0201 and offset == 0x0C:  # CNA weight
-                value = weight_buf.dma_addr & 0xFFFFFFFF
-            elif block_id == 0x1001 and offset == 0x4020:  # DPU output
-                value = output_buf.dma_addr & 0xFFFFFFFF
+            # Replace allocator addresses with actual DMA addresses
+            if value in addr_map:
+                value = addr_map[value] & 0xFFFFFFFF
 
             raw = (block_id << 48) | (value << 16) | offset
             patched_regcmds.append(raw)

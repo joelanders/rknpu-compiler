@@ -101,59 +101,178 @@ class Executor:
         print(f"[Executor] Invalid RegCmds can crash the system!")
 
         try:
-            # Allocate buffers for inputs, weights, outputs
-            # TODO: This is a simplified version - needs proper buffer management
-            # SAFETY: Check if RegCmds were properly generated
-            for i, task in enumerate(plan.tasks):
-                if len(task.regcmds) < 50:
-                    print(f"[Executor] ERROR: Task {i} has only {len(task.regcmds)} RegCmds")
-                    print(f"[Executor] Valid matmul tasks should have ~112 RegCmds")
-                    print(f"[Executor] REFUSING to submit potentially invalid task to hardware!")
-                    return ExecResult(
-                        success=False,
-                        elapsed_ms=0,
-                        tasks_completed=0,
-                        error=f"Safety check failed: Task {i} has insufficient RegCmds",
-                    )
-                task_name = plan.metadata.get(f'task_{i}', f'task_{i}')
+            # Group tasks for PC chaining
+            task_groups = self._group_tasks_for_chaining(plan.tasks)
 
-                # Pack RegCmds into bytes
-                regcmds_bytes = self._pack_regcmds(task.regcmds)
+            total_completed = 0
+            for group_idx, task_group in enumerate(task_groups):
+                num_tasks = len(task_group)
+
+                # SAFETY: Check if RegCmds were properly generated
+                for i, task in enumerate(task_group):
+                    if len(task.regcmds) < 50:
+                        print(f"[Executor] ERROR: Task {i} in group {group_idx} has only {len(task.regcmds)} RegCmds")
+                        print(f"[Executor] Valid matmul tasks should have ~112 RegCmds")
+                        print(f"[Executor] REFUSING to submit potentially invalid task to hardware!")
+                        return ExecResult(
+                            success=False,
+                            elapsed_ms=0,
+                            tasks_completed=total_completed,
+                            error=f"Safety check failed: Task has insufficient RegCmds",
+                        )
+
+                # Pack all RegCmds into a single buffer
+                all_regcmds_bytes = self._pack_regcmd_group(task_group)
 
                 # Allocate buffer for RegCmds
-                regcmd_buf = self.device.alloc(len(regcmds_bytes))
+                regcmd_buf = self.device.alloc(len(all_regcmds_bytes))
 
                 # Write RegCmds to buffer
-                regcmd_buf.write_bytes(regcmds_bytes)
+                regcmd_buf.write_bytes(all_regcmds_bytes)
 
-                # Submit task to NPU
-                print(f"[Executor] Submitting task {i}: {task_name}")
+                # Apply PC chaining using actual DMA address
+                if len(task_group) > 1:
+                    self._apply_pc_chaining(regcmd_buf, task_group)
+
+                # Submit tasks to NPU
+                if num_tasks == 1:
+                    task_name = plan.metadata.get(f'task_{total_completed}', f'task_{total_completed}')
+                    print(f"[Executor] Submitting single task: {task_name}")
+                else:
+                    print(f"[Executor] Submitting PC-chained group of {num_tasks} tasks")
+
                 elapsed = self.device.submit(
                     regcmd_buf,
                     core_mask=self.core_mask,
-                    num_tasks=1,
+                    num_tasks=num_tasks,
                     task_start=0,
                 )
 
-                print(f"[Executor] Task {i} completed in {elapsed}ms")
+                print(f"[Executor] Group {group_idx} completed in {elapsed}ms")
+                total_completed += num_tasks
 
             elapsed_ms = int((time.time() - start_time) * 1000)
 
             return ExecResult(
                 success=True,
                 elapsed_ms=elapsed_ms,
-                tasks_completed=len(plan.tasks),
+                tasks_completed=total_completed,
                 error=None,
             )
 
         except Exception as e:
             elapsed_ms = int((time.time() - start_time) * 1000)
+            import traceback
+            traceback.print_exc()
             return ExecResult(
                 success=False,
                 elapsed_ms=elapsed_ms,
                 tasks_completed=0,
                 error=str(e),
             )
+
+    def _group_tasks_for_chaining(self, tasks) -> list:
+        """Group tasks for PC chaining.
+
+        Consecutive matmul tasks with matching tile characteristics are
+        grouped together for PC chaining.
+
+        Args:
+            tasks: List of Tasks from ExecPlan
+
+        Returns:
+            List of task groups (each group is a list of Tasks)
+        """
+        groups = []
+        current_group = []
+
+        for task in tasks:
+            # Check if this is a matmul task (has 112 RegCmds)
+            is_matmul = len(task.regcmds) == 112
+
+            if is_matmul and current_group:
+                # Check if we can chain with the previous task
+                # For now, chain consecutive matmuls together
+                current_group.append(task)
+            else:
+                # Start a new group
+                if current_group:
+                    groups.append(current_group)
+                current_group = [task]
+
+        if current_group:
+            groups.append(current_group)
+
+        return groups
+
+    def _apply_pc_chaining(self, regcmd_buf, tasks) -> None:
+        """Apply PC chaining to RegCmds in buffer.
+
+        Modifies the buffer in-place to patch PC tails with actual DMA addresses.
+
+        Args:
+            regcmd_buf: DMA buffer containing RegCmds
+            tasks: List of Tasks that were packed into the buffer
+        """
+        import numpy as np
+        from npu.npu.regcmd_gen import patch_pc_chain, REGCMD_COUNT
+
+        REGCMD_BYTES = REGCMD_COUNT * 8
+        num_tasks = len(tasks)
+
+        # Map the buffer as numpy array
+        all_regcmds = np.frombuffer(regcmd_buf._mmap, dtype=np.uint64)
+
+        # Apply PC chaining to all but the last task
+        for task_idx in range(num_tasks - 1):
+            start_idx = task_idx * REGCMD_COUNT
+            end_idx = (task_idx + 1) * REGCMD_COUNT
+            ops = all_regcmds[start_idx:end_idx]
+
+            # Calculate next task's absolute DMA address
+            next_dma_addr = regcmd_buf.dma_addr + (task_idx + 1) * REGCMD_BYTES
+
+            # Apply PC chaining
+            patch_pc_chain(ops, next_dma_addr)
+
+        # Sync back to device
+        regcmd_buf.sync_to_device()
+
+    def _pack_regcmd_group(self, tasks) -> bytes:
+        """Pack a group of RegCmds into bytes (without PC chaining).
+
+        PC chaining is applied later in _apply_pc_chaining after buffer allocation.
+
+        Args:
+            tasks: List of Tasks to pack
+
+        Returns:
+            Packed bytes
+        """
+        import numpy as np
+        from npu.hardware import BlockType
+
+        # Calculate total size
+        total_regcmds = sum(len(task.regcmds) for task in tasks)
+
+        # Create numpy array for all RegCmds
+        all_regcmds = np.zeros(total_regcmds, dtype=np.uint64)
+
+        # Pack each task's RegCmds into the array
+        regcmd_idx = 0
+        for task in tasks:
+            for regcmd in task.regcmds:
+                # Get block_id as integer
+                block_id = int(regcmd.block) if isinstance(regcmd.block, BlockType) else regcmd.block
+                # Pack as 64-bit: [block_id(16) | value(32) | offset(16)]
+                raw = ((block_id & 0xFFFF) << 48) | \
+                      ((regcmd.value & 0xFFFFFFFF) << 16) | \
+                      (regcmd.offset & 0xFFFF)
+                all_regcmds[regcmd_idx] = raw
+                regcmd_idx += 1
+
+        # Convert to bytes
+        return all_regcmds.tobytes()
 
     def _pack_regcmds(self, regcmds) -> bytes:
         """Pack RegCmds into bytes for hardware submission.

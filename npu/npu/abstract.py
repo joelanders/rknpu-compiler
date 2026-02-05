@@ -80,7 +80,9 @@ class AbstractMatmulTask(AbstractTask):
         relu: Whether to apply ReLU activation
         M_tile: M dimension after tiling (None if no tiling)
         N_tile: N dimension after tiling (None if no tiling)
+        is_mtile: True if this task is a result of M-tiling
         is_ntile: True if this task is a result of N-tiling
+        m_offset: Offset in M dimension (for M-tiled tasks)
         n_offset: Offset in N dimension (for N-tiled tasks)
     """
     op_name: str
@@ -91,7 +93,9 @@ class AbstractMatmulTask(AbstractTask):
     relu: bool = False
     M_tile: int | None = None
     N_tile: int | None = None
+    is_mtile: bool = False
     is_ntile: bool = False
+    m_offset: int = 0
     n_offset: int = 0
 
     # Allow fusion by default (can be disabled)
@@ -124,6 +128,9 @@ class AbstractMatmulTask(AbstractTask):
             Mp = pad_m(M) (M if M<=1, else next multiple of 4)
             K_aligned = align_up(K, 32)
             N_aligned = align_up(N, 16)
+
+        For tiled tasks:
+            M_tile or N_tile is used instead of M or N for buffer sizing
         """
         # Helper functions
         def align_up(val, align):
@@ -134,10 +141,14 @@ class AbstractMatmulTask(AbstractTask):
                 return M
             return ((M + 3) // 4) * 4
 
+        # Use tile size if this is a tiled task
+        M_actual = self.M_tile if self.is_mtile else self.M
+        N_actual = self.N_tile if self.is_ntile else self.N
+
         # Aligned dimensions
-        Mp = pad_m(self.M)
+        Mp = pad_m(M_actual)
         K_aligned = align_up(self.K, 32)
-        N_aligned = align_up(self.N, 16)
+        N_aligned = align_up(N_actual, 16)
 
         # Dtype sizes
         dtype_sizes = {"float32": 4, "float16": 2, "int32": 4, "int16": 2, "int8": 1, "uint8": 1}
@@ -163,16 +174,60 @@ class AbstractMatmulTask(AbstractTask):
             dtype_size = 4  # FP32
             self.outputs[0].size_bytes = Mp * N_aligned * dtype_size
 
+    def compute_m_tile_size(self) -> int:
+        """Compute optimal M tile size based on CBUF constraints.
+
+        Returns the maximum M_tile that fits in the NPU's Coefficient Buffer
+        for the given K dimension.
+
+        Returns
+        -------
+        int
+            Maximum tile size for M dimension (multiple of 4).
+        """
+        from .regcmd_gen import compute_m_tile
+
+        def align_up(val, align):
+            return ((val + align - 1) // align) * align
+
+        def pad_m(M):
+            if M <= 1:
+                return M
+            return ((M + 3) // 4) * 4
+
+        K_aligned = align_up(self.K, 32)
+        Mp = pad_m(self.M)
+
+        return compute_m_tile(K_aligned, Mp)
+
+    @property
+    def needs_m_tiling(self) -> bool:
+        """Whether this task needs M-tiling based on CBUF constraints."""
+        if self.M <= 1:
+            return False
+        m_tile_size = self.compute_m_tile_size()
+        return self.M > m_tile_size
+
+    @property
+    def needs_n_tiling(self) -> bool:
+        """Whether this task needs N-tiling based on hardware limits."""
+        from .regcmd_gen import NPU_MAX_N_PER_SUBMIT
+        return self.N > NPU_MAX_N_PER_SUBMIT
+
     @property
     def is_tiled(self) -> bool:
         """Whether this task has been tiled (M or N split)."""
-        return self.M_tile is not None or self.N_tile is not None
+        return self.is_mtile or self.is_ntile
 
     def __repr__(self) -> str:
         """String representation with dimensions."""
         act = "ReLU" if self.relu else "linear"
-        tiled = " (tiled)" if self.is_tiled else ""
-        return f"AbstractMatmulTask({self.op_name}, M={self.M}, K={self.K}, N={self.N}, {act}{tiled})"
+        tiling_str = ""
+        if self.is_mtile:
+            tiling_str += f" M_tile={self.M_tile}"
+        if self.is_ntile:
+            tiling_str += f" N_tile={self.N_tile}"
+        return f"AbstractMatmulTask({self.op_name}, M={self.M}, K={self.K}, N={self.N}, {act}{tiling_str})"
 
 
 # =============================================================================

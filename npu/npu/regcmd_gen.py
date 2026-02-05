@@ -714,6 +714,109 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
 
 
 # =============================================================================
+# PC Chaining and Tiling
+# =============================================================================
+
+def patch_pc_chain(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = REGCMD_COUNT) -> None:
+    """Patch PC tail of a CNA+DPU task to chain to the next task.
+
+    The PC_BASE_ADDRESS regcmd (ops[108]) directly updates the hardware's
+    PC data fetch address — it must be an absolute DMA address.
+    PC_REGISTER_AMOUNTS (ops[109]) encodes the command count as
+    next_n_cmds // 2 - 1 (matching kernel PC_DATA_AMOUNT formula).
+
+    Parameters
+    ----------
+    ops : numpy uint64 array (length REGCMD_COUNT)
+        Register commands for this task (already generated).
+    next_dma_addr : int
+        Absolute DMA address of the next task's regcmd blob.
+    next_n_cmds : int
+        Number of 64-bit register commands in the next task (default 112).
+    """
+    ops[108] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[109] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
+def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:
+    """Compute maximum M_tile that fits in CBUF for given K_aligned (FP16).
+
+    This uses the hardware-specific formula from the reverse-engineered driver.
+    M-tiling is needed when the batch/sequence dimension (M) is too large to
+    fit in the NPU's Coefficient Buffer (CBUF) simultaneously.
+
+    Parameters
+    ----------
+    K_aligned : int
+        K dimension aligned to 32.
+    Mp : int, optional
+        Padded M dimension (M if M<=1, else next multiple of 4).
+        If None, returned tile_size is not capped.
+
+    Returns
+    -------
+    int
+        Maximum tile size for M dimension (multiple of 4).
+
+    Formula
+    -------
+    The CBUF has 12 banks of 32KB each. Feature data (input) needs:
+        fd_bytes = Mp * K_aligned * 2 (FP16)
+        fd_banks = ceil(fd_bytes / 32768)
+
+    We reserve at least 1 bank for weights (min_wb), so:
+        max_fd_banks = NPU_CBUF_BANKS - min_wb
+        max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * 2)
+        m_tile = floor(max_pad_m / 4) * 4  # Must be multiple of 4
+    """
+    # Minimum weight banks (32 * K_aligned is the weight read stride)
+    min_wb = ((32 * K_aligned + NPU_CBUF_BANK_SIZE // 2)
+              + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    if min_wb < 1:
+        min_wb = 1
+
+    # Max feature data banks
+    max_fd_banks = NPU_CBUF_BANKS - min_wb
+    if max_fd_banks > NPU_CBUF_BANKS - 1:
+        max_fd_banks = NPU_CBUF_BANKS - 1
+    if max_fd_banks < 1:
+        max_fd_banks = 1
+
+    # Max padded M that fits in available banks
+    max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * 2)
+
+    # Round down to multiple of 4
+    m_tile = (max_pad_m // 4) * 4
+    if m_tile < 4:
+        m_tile = 4
+
+    # Cap at Mp if provided
+    if Mp is not None and m_tile > Mp:
+        m_tile = Mp
+
+    return m_tile
+
+
+def compute_n_tile(N: int) -> int:
+    """Compute N tile size for output channel dimension.
+
+    N-tiling is needed when N > NPU_MAX_N_PER_SUBMIT (8192).
+    Each tile can have at most 8192 output channels.
+
+    Parameters
+    ----------
+    N : int
+        Total N dimension (output channels).
+
+    Returns
+    -------
+    int
+        Tile size for N dimension (min(N, 8192)).
+    """
+    return min(N, NPU_MAX_N_PER_SUBMIT)
+
+
+# =============================================================================
 # EW (Elementwise) Operations
 # =============================================================================
 

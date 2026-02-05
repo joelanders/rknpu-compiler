@@ -295,6 +295,24 @@ class HardwareExecutor:
             self.fd = -1
             print(f"[HardwareExecutor] Closed rknpu device")
 
+    def reset(self):
+        """Reset the NPU hardware."""
+        if self.fd < 0:
+            return  # Device not open
+
+        try:
+            act = RknpAction()
+            act.flags = 6  # ACT_RESET
+            ret = self._ioctl(_CMD_ACTION, act)
+            if ret == 0:
+                print(f"[HardwareExecutor] NPU reset successful")
+                import time
+                time.sleep(0.01)  # Small delay to let reset complete
+            else:
+                print(f"[HardwareExecutor] NPU reset failed: ret={ret}")
+        except Exception as e:
+            print(f"[HardwareExecutor] NPU reset error: {e}")
+
     def _ioctl(self, request, arg):
         """Perform an ioctl call.
 
@@ -884,14 +902,16 @@ def execute_plan_compat(
                 # Matmul input A: [M, K] -> feature layout
                 # Matmul input B: [K, N] -> weight layout
                 if len(input_info.shape) == 2:
-                    M, K_or_N = input_info.shape
-                    # Check if this looks like input A or weights B
-                    # Input A is typically first dimension small (batch), B is weight
-                    # Use heuristic: if name is 'A' or first dimension is small
-                    if input_info.name.upper() == 'A' or (data.shape[0] < data.shape[1] and data.shape[0] <= 256):
+                    # Use tensor name to distinguish A vs B
+                    # A = activation/input (first operand), B = weights (second operand)
+                    # Also recognize common names like 'input', 'x', 'activation'
+                    is_input_a = input_info.name.upper() in ['A', 'INPUT', 'X', 'ACTIVATION', 'HIDDEN']
+
+                    if is_input_a:
                         npu_data = scatter_matmul_input_a(data, input_info.dtype)
                         print(f"    Using matmul input A scatter (feature layout)")
                     else:
+                        # Default to weight layout for B and any other matmul inputs
                         npu_data = pack_matmul_weights_b(data, input_info.dtype)
                         print(f"    Using matmul input B scatter (weight layout)")
                 else:
@@ -1008,8 +1028,10 @@ def execute_plan_compat(
             executor.mem_sync(handle, 0, buf_size, RKNPU_MEM_SYNC_FROM_DEVICE)
 
             # Read from mmap'd buffer
+            # Matmul output is FP32 (4 bytes), elementwise output is FP16 (2 bytes)
+            output_dtype = np.float32 if output_op_type == 'matmul' else np.float16
             npu_data_bytes = mm[:buf_size]
-            npu_data = np.frombuffer(npu_data_bytes, dtype=np.float16)
+            npu_data = np.frombuffer(npu_data_bytes, dtype=output_dtype)
 
             print(f"  Raw output buffer (first 32 elements): {npu_data[:32]}")
 
@@ -1027,6 +1049,10 @@ def execute_plan_compat(
             executor.mem_destroy(handle)
         executor.mem_destroy(regcmd_handle)
         executor.mem_destroy(task_handle)
+
+        # Reset and close device to prevent state pollution between tests
+        executor.reset()
+        executor.close()
 
         return ExecResult(
             success=True,

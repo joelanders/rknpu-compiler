@@ -90,9 +90,11 @@ class LoweringPass:
             handle = ctx.get_or_create_handle(output_tensor)
             task.outputs.append(handle)
 
-        # For elementwise tasks, fix tensor sizes for H alignment
-        from npu.npu.abstract import AbstractElementwiseTask
+        # Fix tensor sizes for NPU layout alignment
+        from npu.npu.abstract import AbstractElementwiseTask, AbstractMatmulTask
         if isinstance(task, AbstractElementwiseTask):
+            task.fix_tensor_sizes()
+        elif isinstance(task, AbstractMatmulTask):
             task.fix_tensor_sizes()
 
     def _mark_inputs_outputs(

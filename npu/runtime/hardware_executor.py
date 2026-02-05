@@ -557,6 +557,109 @@ def align_up(val, align):
     return ((val + align - 1) // align) * align
 
 
+def pad_m(M):
+    """Pad M to the next multiple of 4 (NPU processes height in groups of 4).
+
+    M=1 is special-cased to avoid unnecessary padding.
+    """
+    if M <= 1:
+        return M
+    return ((M + 3) // 4) * 4
+
+
+def weight_index_fp16(C, k, c):
+    """Return the flat element index for kernel k, channel c (FP16).
+
+    Tiles of 16 kernels x 32 channels. k and c are 1-based.
+    C is the total (aligned) channel count.
+
+    Ported from rknpu-py/rknpu/layout.py
+    """
+    kpg = (k - 1) // 16
+    cpg = (c - 1) // 32
+    base = (cpg * 32) * 16 + kpg * 16 * C
+    return base + (c - 1) % 32 + ((k - 1) % 16) * 32
+
+
+def scatter_matmul_input_a(data, dtype='float16'):
+    """Scatter matmul input A from row-major [M, K] to NPU feature layout.
+
+    Layout: [K_aligned/8, Mp, 1, 8] where:
+        Mp = pad_m(M) (M if M<=1, else next multiple of 4)
+        K_aligned = align_up(K, 32)
+
+    Args:
+        data: numpy array with shape [M, K]
+        dtype: Data type ('float16' or 'float32')
+
+    Returns:
+        numpy array in NPU layout (size: Mp * K_aligned elements)
+    """
+    import numpy as np
+
+    M, K = data.shape
+    Mp = pad_m(M)
+    K_aligned = align_up(K, 32)
+    C2 = 8  # FP16 channel group
+
+    # Allocate buffer for NPU layout
+    buf_elems = Mp * K_aligned
+    npu_data = np.zeros(buf_elems, dtype=np.float16 if dtype == 'float16' else np.float32)
+
+    # Scatter data to NPU layout
+    # feature_index(C_total, H_total, W_total, C2, c, h, w)
+    # Here: C_total=K_aligned, H_total=Mp, W_total=1
+    # c = k_val+1 (K becomes channels), h = m_val+1 (M becomes height), w = 1
+    m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+    k_vals = np.arange(K, dtype=np.intp).reshape(1, K)
+    idx = feature_index(K_aligned, Mp, 1, C2, k_vals + 1, m_vals + 1, 1).ravel()
+
+    # Convert data to target dtype and scatter
+    if dtype == 'float16':
+        data_fp16 = data.astype(np.float16).ravel()
+        npu_data[idx] = data_fp16
+    else:
+        npu_data[idx] = data.ravel()
+
+    return npu_data
+
+
+def pack_matmul_weights_b(data, dtype='float16'):
+    """Pack matmul weights B from row-major [K, N] to NPU weight layout.
+
+    Layout: tiles of 16 kernels x 32 channels.
+    K_aligned = align_up(K, 32)
+    N_aligned = align_up(N, 16)
+
+    Args:
+        data: numpy array with shape [K, N]
+        dtype: Data type ('float16' or 'float32')
+
+    Returns:
+        numpy array in NPU layout (size: K_aligned * N_aligned elements)
+    """
+    import numpy as np
+
+    K, N = data.shape
+    K_aligned = align_up(K, 32)
+    N_aligned = align_up(N, 16)
+
+    # Allocate buffer for NPU layout
+    buf_elems = K_aligned * N_aligned
+    npu_data = np.zeros(buf_elems, dtype=np.float16 if dtype == 'float16' else np.float32)
+
+    # Pack data to NPU weight layout
+    n_vals = np.arange(N, dtype=np.intp).reshape(N, 1)
+    k_vals = np.arange(K, dtype=np.intp).reshape(1, K)
+    dst_idx = weight_index_fp16(K_aligned, n_vals + 1, k_vals + 1)
+    src_idx = k_vals * N + n_vals
+
+    src_flat = data.astype(np.float16 if dtype == 'float16' else data.dtype).ravel()
+    npu_data[dst_idx.ravel()] = src_flat[src_idx.ravel()]
+
+    return npu_data
+
+
 def scatter_to_npu_layout(data, shape, dtype='float16'):
     """Scatter numpy array to NPU feature layout.
 
@@ -599,34 +702,52 @@ def scatter_to_npu_layout(data, shape, dtype='float16'):
     return npu_data
 
 
-def gather_from_npu_layout(npu_data, shape, dtype='float16'):
-    """Gather data from NPU feature layout back to numpy array.
+def gather_from_npu_layout(npu_data, shape, dtype='float16', op_type='elementwise'):
+    """Gather data from NPU layout back to numpy array.
 
     Args:
         npu_data: numpy array in NPU layout
-        shape: Original shape (H, C)
+        shape: Original shape (H, C) for elementwise or (M, N) for matmul
         dtype: Data type ('float16' or 'float32')
+        op_type: Operation type ('elementwise' or 'matmul')
 
     Returns:
-        numpy array with shape [H, C]
+        numpy array with original shape
     """
     import numpy as np
 
-    H, C = shape
-    H_aligned = align_up(H, 8)
-    C2 = 8  # FP16 channel group
+    if op_type == 'matmul':
+        # Matmul output: [N_aligned/C2, Mp, 1, C2] where C2=4 for FP32 output
+        M, N = shape
+        Mp = pad_m(M)
+        N_aligned = align_up(N, 16)
+        C2 = 4  # FP32 output channel group
 
-    # Compute indices
-    h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-    idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+        # Compute indices
+        m_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+        n_vals = np.arange(N, dtype=np.intp).reshape(1, N)
+        idx = feature_index(N_aligned, Mp, 1, C2, n_vals + 1, m_vals + 1, 1).ravel()
 
-    # Gather data
-    result = np.zeros((H, C), dtype=np.float32)
-    result_flat = npu_data[idx].reshape(H, C)
-    result[:] = result_flat.astype(np.float32)
+        # Gather data
+        result = npu_data[idx].reshape(M, N).astype(np.float32)
+        return result
+    else:
+        # Elementwise: [H_aligned/C2, 1, C, C2] transposed feature layout
+        H, C = shape
+        H_aligned = align_up(H, 8)
+        C2 = 8  # FP16 channel group
 
-    return result
+        # Compute indices
+        h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
+        c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
+        idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
+
+        # Gather data
+        result = np.zeros((H, C), dtype=np.float32)
+        result_flat = npu_data[idx].reshape(H, C)
+        result[:] = result_flat.astype(np.float32)
+
+        return result
 
 
 # =============================================================================
@@ -713,6 +834,27 @@ def execute_plan_compat(
             buf_size = buf_data[2]  # size is always at index 2
             # The mmap object is stored internally
 
+        # Build a mapping of tensor names to operation types
+        # We use task metadata and heuristic to determine operation type
+        tensor_op_type = {}  # tensor_name -> "matmul" or "elementwise"
+
+        for task_idx, task in enumerate(plan.tasks):
+            task_name = plan.metadata.get(f'task_{task_idx}', '')
+
+            # Determine operation type from task characteristics
+            # Matmul tasks have 112 regcmds, elementwise has 73
+            if len(task.regcmds) == 112:
+                op_type = "matmul"
+            elif len(task.regcmds) == 73:
+                op_type = "elementwise"
+            else:
+                op_type = "unknown"
+
+            # Map task name to operation type (for heuristics below)
+            # Matmul task names usually contain "matmul"
+            if "matmul" in task_name.lower():
+                op_type = "matmul"
+
         # Scatter input data to NPU layout and sync to device
         for input_info in plan.inputs:
             handle = buf_handles[input_info.name]
@@ -726,15 +868,50 @@ def execute_plan_compat(
             if mm is None:
                 raise RuntimeError(f"Buffer {handle} not mapped")
 
-            # Convert to numpy array in NPU layout
-            npu_data = scatter_to_npu_layout(data, input_info.shape, input_info.dtype)
+            # Determine operation type for this input
+            # Heuristic: Check task metadata and input characteristics
+            # Matmul inputs are typically named 'A' or have shapes suggesting matmul
+            op_type = tensor_op_type.get(input_info.name, "elementwise")
+
+            # Additional heuristics based on input name and shape
+            if len(plan.tasks) > 0:
+                # Check first task's regcmd count
+                if len(plan.tasks[0].regcmds) == 112:
+                    op_type = "matmul"
+
+            # Convert to numpy array in NPU layout based on operation type
+            if op_type == "matmul":
+                # Matmul input A: [M, K] -> feature layout
+                # Matmul input B: [K, N] -> weight layout
+                if len(input_info.shape) == 2:
+                    M, K_or_N = input_info.shape
+                    # Check if this looks like input A or weights B
+                    # Input A is typically first dimension small (batch), B is weight
+                    # Use heuristic: if name is 'A' or first dimension is small
+                    if input_info.name.upper() == 'A' or (data.shape[0] < data.shape[1] and data.shape[0] <= 256):
+                        npu_data = scatter_matmul_input_a(data, input_info.dtype)
+                        print(f"    Using matmul input A scatter (feature layout)")
+                    else:
+                        npu_data = pack_matmul_weights_b(data, input_info.dtype)
+                        print(f"    Using matmul input B scatter (weight layout)")
+                else:
+                    # Fallback to elementwise
+                    npu_data = scatter_to_npu_layout(data, input_info.shape, input_info.dtype)
+            else:
+                # Elementwise: use transposed feature layout
+                npu_data = scatter_to_npu_layout(data, input_info.shape, input_info.dtype)
 
             # Debug: show first few elements
             print(f"    NPU layout (first 16): {npu_data[:16]}")
 
-            # Write full NPU layout buffer to device (H_aligned * C elements)
-            # The scatter function creates an H_aligned buffer with padding zeros
+            # Write full NPU layout buffer to device
             npu_data_bytes = npu_data.tobytes()
+            if len(npu_data_bytes) > buf_size:
+                raise RuntimeError(
+                    f"NPU layout buffer ({len(npu_data_bytes)} bytes) exceeds "
+                    f"allocated buffer size ({buf_size} bytes) for tensor '{input_info.name}'. "
+                    f"shape={input_info.shape}, dtype={input_info.dtype}"
+                )
             mm[:len(npu_data_bytes)] = npu_data_bytes
 
             print(f"    -> DMA addr: 0x{dma_addr:x}, size: {buf_size}")
@@ -807,6 +984,19 @@ def execute_plan_compat(
             print(f"  Submitting task {i}: op_type={task.op_type}, core_mask=0x{core_mask:x}")
             elapsed = executor.submit(task_handle, i, 1, core_mask=core_mask)
 
+        # Determine operation type from first task (for output gathering)
+        # Matmul tasks have 112 regcmds, elementwise has 73
+        if len(plan.tasks) > 0:
+            first_task = plan.tasks[0]
+            if len(first_task.regcmds) == 112:
+                output_op_type = 'matmul'
+            elif len(first_task.regcmds) == 73:
+                output_op_type = 'elementwise'
+            else:
+                output_op_type = 'elementwise'  # Default
+        else:
+            output_op_type = 'elementwise'
+
         # Gather output data from NPU layout
         outputs = {}
         for output_info in plan.outputs:
@@ -823,8 +1013,8 @@ def execute_plan_compat(
 
             print(f"  Raw output buffer (first 32 elements): {npu_data[:32]}")
 
-            # Gather from NPU layout
-            output_data = gather_from_npu_layout(npu_data, output_info.shape, output_info.dtype)
+            # Gather from NPU layout using correct operation type
+            output_data = gather_from_npu_layout(npu_data, output_info.shape, output_info.dtype, op_type=output_op_type)
             outputs[output_info.name] = output_data
 
             print(f"  Output '{output_info.name}': DMA addr=0x{dma_addr:x}, shape={output_info.shape}")

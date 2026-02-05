@@ -111,6 +111,58 @@ class AbstractMatmulTask(AbstractTask):
             allow_fuse=self.allow_fuse,
         )
 
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for NPU layout alignment.
+
+        This must be called after TensorHandles are connected to the task.
+        Matmul uses special layouts:
+        - Input A (M×K): feature layout [K_aligned/8, Mp, 1, 8]
+        - Input B (K×N): weight layout [K_aligned/16, N_aligned/16, 16, 16]
+        - Output C (M×N): feature layout [N_aligned/4, Mp, 1, 4] (FP32 output)
+
+        Where:
+            Mp = pad_m(M) (M if M<=1, else next multiple of 4)
+            K_aligned = align_up(K, 32)
+            N_aligned = align_up(N, 16)
+        """
+        # Helper functions
+        def align_up(val, align):
+            return ((val + align - 1) // align) * align
+
+        def pad_m(M):
+            if M <= 1:
+                return M
+            return ((M + 3) // 4) * 4
+
+        # Aligned dimensions
+        Mp = pad_m(self.M)
+        K_aligned = align_up(self.K, 32)
+        N_aligned = align_up(self.N, 16)
+
+        # Dtype sizes
+        dtype_sizes = {"float32": 4, "float16": 2, "int32": 4, "int16": 2, "int8": 1, "uint8": 1}
+        dtype = "float16"  # Default
+        if self.inputs:
+            dtype = self.inputs[0].dtype
+        elif self.outputs:
+            dtype = self.outputs[0].dtype
+
+        # Fix input A size (M×K -> Mp×K_aligned)
+        if len(self.inputs) >= 1 and self.inputs[0].shape == (self.M, self.K):
+            dtype_size = dtype_sizes.get(self.inputs[0].dtype, 2)
+            self.inputs[0].size_bytes = Mp * K_aligned * dtype_size
+
+        # Fix input B size (K×N -> K_aligned×N_aligned)
+        if len(self.inputs) >= 2 and self.inputs[1].shape == (self.K, self.N):
+            dtype_size = dtype_sizes.get(self.inputs[1].dtype, 2)
+            self.inputs[1].size_bytes = K_aligned * N_aligned * dtype_size
+
+        # Fix output C size (M×N -> Mp×N_aligned)
+        if self.outputs and self.outputs[0].shape == (self.M, self.N):
+            # Matmul output is FP32
+            dtype_size = 4  # FP32
+            self.outputs[0].size_bytes = Mp * N_aligned * dtype_size
+
     @property
     def is_tiled(self) -> bool:
         """Whether this task has been tiled (M or N split)."""

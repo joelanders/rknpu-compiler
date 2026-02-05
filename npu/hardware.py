@@ -133,6 +133,27 @@ DPU_LUT_ACCESS_CFG       = 0x4100  # LUT access config
 DPU_LUT_ACCESS_DATA      = 0x4104  # LUT access data
 DPU_LUT_CFG              = 0x4108  # LUT config
 DPU_LUT_INFO             = 0x410C  # LUT info
+DPU_40C4                 = 0x40C4  # Unknown DPU register
+
+# DPU_RDMA registers (for elementwise operations)
+DPU_RDMA_S_POINTER       = 0x5004  # DPU_RDMA s_pointer
+DPU_RDMA_500C            = 0x500C  # cube width (add mode)
+DPU_RDMA_5010            = 0x5010  # cube height
+DPU_RDMA_5014            = 0x5014  # cube channel
+DPU_RDMA_SRC_A_ADDR      = 0x5018  # source A DMA address
+DPU_RDMA_501C            = 0x501C  # Unknown
+DPU_RDMA_5020            = 0x5020  # Unknown
+DPU_RDMA_5028            = 0x5028  # Unknown
+DPU_RDMA_502C            = 0x502C  # Unknown
+DPU_RDMA_5034            = 0x5034  # RDMA config / enable flags
+DPU_RDMA_EW_SRC_ADDR     = 0x5038  # EW operand (source B) DMA address
+DPU_RDMA_EW_SURF_STRIDE  = 0x5040  # EW surface stride
+DPU_RDMA_LINE_STRIDE     = 0x5044  # Line stride
+DPU_RDMA_SURF_STRIDE     = 0x5048  # Surface stride
+DPU_RDMA_504C            = 0x504C  # Unknown
+DPU_RDMA_5064            = 0x5064  # Unknown
+DPU_RDMA_BURST_CFG       = 0x5068  # Burst config
+DPU_RDMA_506C            = 0x506C  # Unknown
 
 # PPU (Post-Processing Unit) registers
 PPU_FEATURE_MODE_CFG     = 0x500C  # Feature mode config

@@ -492,6 +492,26 @@ DPU_LUT_LE_SLOPE_SHIFT = 0x4124
 DPU_LUT_LO_SLOPE_SCALE = 0x4128
 DPU_LUT_LO_SLOPE_SHIFT = 0x412C
 
+# DPU_RDMA registers (for elementwise operations)
+DPU_RDMA_S_POINTER = 0x5004
+DPU_RDMA_500C = 0x500C
+DPU_RDMA_5010 = 0x5010
+DPU_RDMA_5014 = 0x5014
+DPU_RDMA_SRC_A_ADDR = 0x5018
+DPU_RDMA_501C = 0x501C
+DPU_RDMA_5020 = 0x5020
+DPU_RDMA_5028 = 0x5028
+DPU_RDMA_502C = 0x502C
+DPU_RDMA_5034 = 0x5034
+DPU_RDMA_EW_SRC_ADDR = 0x5038
+DPU_RDMA_EW_SURF_STRIDE = 0x5040
+DPU_RDMA_LINE_STRIDE = 0x5044
+DPU_RDMA_SURF_STRIDE = 0x5048
+DPU_RDMA_504C = 0x504C
+DPU_RDMA_5064 = 0x5064
+DPU_RDMA_BURST_CFG = 0x5068
+DPU_RDMA_506C = 0x506C
+
 
 # =============================================================================
 # gen_cna_dpu_regcmds
@@ -694,11 +714,167 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
 
 
 # =============================================================================
+# EW (Elementwise) Operations
+# =============================================================================
+
+# EW operation configuration table (from codebook RE and RKNN-Lite probes)
+_EW_OP_TABLE = {
+    'add': {
+        'feature_mode_cfg': 0x000001E5,
+        'data_format': 0x48000002,
+        'ew_cfg': 0x108202C0,
+        'out_cvt_scale': 0x00010001,
+        'rdma_5034': 0x40000008,
+    },
+    'mul': {
+        'feature_mode_cfg': 0x000001E5,
+        'data_format': 0x48000002,
+        'ew_cfg': 0x108003C4,
+        'out_cvt_scale': 0x00010001,
+        'rdma_5034': 0x40000008,
+    },
+}
+
+# EW constants from hardware.py
+REGCMD_COUNT_EW = 73
+REGCFG_AMOUNT_EW = 69
+TASK_EW_ENABLE_MASK = 0x0018
+TASK_EW_INT_MASK = 0x0300
+TASK_EW_INT_CLEAR = 0x1FFFF
+PC_ENABLE_DPU_RDMA = 0x10
+
+
+def gen_ew_op(
+    ops: np.ndarray,
+    op: str,
+    cube_w: int,
+    cube_h: int,
+    cube_c: int,
+    src_a_dma: int,
+    src_b_dma: int,
+    dst_dma: int,
+    surf_stride: int,
+) -> None:
+    """Generate 73 register commands for DPU+DPU_RDMA elementwise operation.
+
+    Parameters
+    ----------
+    ops : numpy uint64 array of length REGCMD_COUNT_EW
+    op : str
+        'add' or 'mul'.
+    cube_w, cube_h, cube_c : int
+        0-based cube dimensions (value-1). E.g. width=C means cube_w=C-1.
+    src_a_dma, src_b_dma, dst_dma : int
+        DMA addresses for the two inputs and the output.
+    surf_stride : int
+        Bytes between channel surfaces.
+    """
+    if op not in _EW_OP_TABLE:
+        raise ValueError(f"Unknown op '{op}', expected 'add' or 'mul'")
+    cfg = _EW_OP_TABLE[op]
+
+    i = 0
+
+    # ---- S_POINTERs ----
+    ops[i] = npuop(OP_REG_DPU, 0x0E, DPU_S_POINTER); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER); i += 1
+
+    # ---- DPU configuration ----
+    ops[i] = npuop(OP_REG_DPU, cfg['feature_mode_cfg'], DPU_FEATURE_MODE_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, cfg['data_format'], DPU_DATA_FORMAT); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OFFSET_PEND); i += 1
+    ops[i] = npuop(OP_REG_DPU, dst_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD); i += 1
+    ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_DST_SURF_STRIDE); i += 1
+
+    # Cube dimensions (0-based)
+    ops[i] = npuop(OP_REG_DPU, cube_w & 0x1FFF, DPU_DATA_CUBE_WIDTH); i += 1
+    ops[i] = npuop(OP_REG_DPU, cube_h & 0x1FFF, DPU_DATA_CUBE_HEIGHT); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_DATA_CUBE_NOTCH); i += 1
+    cube_channel = ((cube_c & 0x1FFF) << 16) | (cube_c & 0x1FFF)
+    ops[i] = npuop(OP_REG_DPU, cube_channel, DPU_DATA_CUBE_CHANNEL); i += 1
+
+    # BS — bypassed
+    ops[i] = npuop(OP_REG_DPU, 0x53, DPU_BS_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_ALU_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_MUL_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_RELUX_CMP); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x02, DPU_BS_OW_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_OW_OP); i += 1
+
+    # WDMA size: size_0 = channels, size_1 = height<<16 | width
+    ops[i] = npuop(OP_REG_DPU, cube_c & 0xFFFF, DPU_WDMA_SIZE_0); i += 1
+    wdma_1 = ((cube_h & 0x1FFF) << 16) | (cube_w & 0x1FFF)
+    ops[i] = npuop(OP_REG_DPU, wdma_1, DPU_WDMA_SIZE_1); i += 1
+
+    # BN — bypassed
+    ops[i] = npuop(OP_REG_DPU, 0x53, DPU_BN_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_ALU_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_MUL_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP); i += 1
+
+    # EW — ACTIVE
+    ops[i] = npuop(OP_REG_DPU, cfg['ew_cfg'], DPU_EW_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP); i += 1
+
+    # Output conversion
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, cfg['out_cvt_scale'], DPU_OUT_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_SHIFT); i += 1
+
+    # EW operand values (all zero)
+    for reg in range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4):
+        ops[i] = npuop(OP_REG_DPU, 0, reg); i += 1
+
+    # Surface address
+    ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_SURFACE_ADD); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_40C4); i += 1
+
+    # LUT (unused)
+    lut_regs = [
+        DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_DATA, DPU_LUT_CFG, DPU_LUT_INFO,
+        DPU_LUT_LE_START, DPU_LUT_LE_END, DPU_LUT_LO_START, DPU_LUT_LO_END,
+        DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SHIFT,
+        DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SHIFT,
+    ]
+    for reg in lut_regs:
+        ops[i] = npuop(OP_REG_DPU, 0, reg); i += 1
+
+    # ---- DPU_RDMA configuration (17 registers) ----
+    ops[i] = npuop(OP_REG_DPU_RDMA, cube_w & 0x1FFF, DPU_RDMA_500C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, cube_h & 0x1FFF, DPU_RDMA_5010); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, cube_c & 0x1FFF, DPU_RDMA_5014); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, src_a_dma & 0xFFFFFFFF, DPU_RDMA_SRC_A_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_501C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5020); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, cfg['rdma_5034'], DPU_RDMA_5034); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, src_b_dma & 0xFFFFFFFF, DPU_RDMA_EW_SRC_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, surf_stride & 0xFFFFFFFF, DPU_RDMA_EW_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17849, DPU_RDMA_LINE_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
+
+    # ---- PC control tail (4 commands) ----
+    ops[i] = npuop(OP_NONE, 0, 0); i += 1
+    ops[i] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS); i += 1
+    ops[i] = npuop(OP_40, 0, 0); i += 1
+    ops[i] = npuop(OP_ENABLE, TASK_EW_ENABLE_MASK, PC_OPERATION_ENABLE); i += 1
+
+    assert i == REGCMD_COUNT_EW, f"Expected {REGCMD_COUNT_EW} commands, wrote {i}"
+
+
+# =============================================================================
 # RegCmdGenerator
 # =============================================================================
 
 from dataclasses import dataclass
-from .abstract import AbstractMatmulTask
+from .abstract import AbstractMatmulTask, AbstractElementwiseTask
 from ..hardware import RegCmd, Task, pack_regcmds
 
 
@@ -787,6 +963,97 @@ class RegCmdGenerator:
             enable_mask=TASK_ENABLE_MASK,
             int_mask=TASK_INT_MASK,
             int_clear=TASK_INT_CLEAR,
+        )
+
+        return hw_task
+
+    def generate_elementwise(
+        self,
+        task: 'AbstractElementwiseTask',
+        input_a: 'TensorHandle',
+        input_b: 'TensorHandle',
+        output: 'TensorHandle',
+    ) -> Task:
+        """Generate RegCmds for elementwise operation (e.g., Add, Mul).
+
+        Args:
+            task: AbstractElementwiseTask with operation type and shape
+            input_a: First input tensor
+            input_b: Second input tensor (for binary ops)
+            output: Output tensor
+
+        Returns:
+            Task with RegCmds programmed
+        """
+        # Get DMA addresses
+        src_a_dma = input_a.dma_addr
+        src_b_dma = input_b.dma_addr
+        dst_dma = output.dma_addr
+
+        # Compute cube dimensions from shape
+        # Elementwise uses [H_aligned/8, 1, C, 8] transposed layout
+        # where H becomes channels and C becomes width
+        shape = task.shape
+        if len(shape) == 2:
+            H, C = shape
+        elif len(shape) == 1:
+            H, C = 1, shape[0]
+        else:
+            raise ValueError(f"Elementwise expects 1D or 2D tensor, got shape {shape}")
+
+        # H must be aligned to 8
+        from ..hardware import NPU_MAX_DPU_DIM
+        H_aligned = ((H + 7) // 8) * 8
+        if H_aligned > NPU_MAX_DPU_DIM:
+            raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+
+        # Cube dimensions are 0-based (value - 1)
+        cube_w = C - 1      # width = C
+        cube_h = 0          # height = 1
+        cube_c = H_aligned - 1  # channels = H_aligned
+
+        # Surface stride: C * 8 (C2) * 2 (FP16 bytes) = C * 16
+        C2 = 8  # FP16 channel group
+        surf_stride = C * C2 * 2
+
+        # Map op_type to EW operation
+        op_type = task.op_type.lower()
+        if op_type not in ('add', 'mul'):
+            raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'Add' or 'Mul'")
+
+        # Generate register commands
+        ops = np.zeros(REGCMD_COUNT_EW, dtype=np.uint64)
+        gen_ew_op(ops, op_type, cube_w, cube_h, cube_c,
+                  src_a_dma, src_b_dma, dst_dma, surf_stride)
+
+        # Convert numpy array to list of RegCmd objects
+        regcmds = []
+        for i in range(REGCMD_COUNT_EW):
+            op_val = int(ops[i])
+            op = (op_val >> 48) & 0xFFFF
+            value = (op_val >> 16) & 0xFFFFFFFF
+            reg = op_val & 0xFFFF
+
+            from ..hardware import BlockType
+            if op == OP_REG_DPU:
+                block = BlockType.DPU
+            elif op == OP_REG_DPU_RDMA:
+                block = BlockType.DPU_RDMA
+            elif op == OP_REG_PC:
+                block = BlockType.PC
+            elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
+                block = op
+            else:
+                block = BlockType(op & 0xFF00)
+
+            regcmds.append(RegCmd(block, value, reg))
+
+        # Create Task
+        hw_task = Task(
+            regcmds=regcmds,
+            enable_mask=TASK_EW_ENABLE_MASK,
+            int_mask=TASK_EW_INT_MASK,
+            int_clear=TASK_EW_INT_CLEAR,
         )
 
         return hw_task

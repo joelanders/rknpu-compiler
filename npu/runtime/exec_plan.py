@@ -10,6 +10,28 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class TensorInfo:
+    """Information about a tensor in the execution plan.
+
+    Attributes:
+        name: Tensor name
+        shape: Tensor shape (e.g., [H, C] for elementwise)
+        dtype: Data type ('float16', 'float32', etc.)
+        dma_addr: DMA address (from allocator)
+        size_bytes: Total size in bytes
+        is_input: Whether this is an input tensor
+        is_output: Whether this is an output tensor
+    """
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    dma_addr: int
+    size_bytes: int
+    is_input: bool = False
+    is_output: bool = False
+
+
+@dataclass
 class ExecPlan:
     """Concrete execution plan with all DMA addresses resolved.
 
@@ -23,12 +45,18 @@ class ExecPlan:
         total_regcmds: Total number of RegCmds across all tasks
         base_addr: Base DMA address for allocations
         metadata: Execution metadata (task names, dependencies, etc.)
+        inputs: List of TensorInfo for input tensors
+        outputs: List of TensorInfo for output tensors
+        tensors: Dict mapping tensor name to TensorInfo
     """
     tasks: list['Task'] = field(default_factory=list)
     regcmd_buffer: bytes = b''
     total_regcmds: int = 0
     base_addr: int = 0x10000000
     metadata: dict = field(default_factory=dict)
+    inputs: list[TensorInfo] = field(default_factory=list)
+    outputs: list[TensorInfo] = field(default_factory=list)
+    tensors: dict[str, TensorInfo] = field(default_factory=dict)
 
     def add_task(self, task: 'Task', name: str = '') -> None:
         """Add a task to the execution plan.
@@ -42,6 +70,34 @@ class ExecPlan:
 
         if name:
             self.metadata[f'task_{len(self.tasks) - 1}'] = name
+
+    def _add_tensor(self, tensor_handle, is_input=False, is_output=False) -> None:
+        """Add tensor metadata to the execution plan.
+
+        Args:
+            tensor_handle: TensorHandle with allocation info
+            is_input: Whether this is an input tensor
+            is_output: Whether this is an output tensor
+        """
+        if tensor_handle.dma_addr is None:
+            raise ValueError(f"Tensor {tensor_handle.name} not allocated (no DMA address)")
+
+        info = TensorInfo(
+            name=tensor_handle.name,
+            shape=tensor_handle.shape,
+            dtype=tensor_handle.dtype,
+            dma_addr=tensor_handle.dma_addr,
+            size_bytes=tensor_handle.size_bytes,
+            is_input=is_input,
+            is_output=is_output,
+        )
+
+        self.tensors[tensor_handle.name] = info
+
+        if is_input:
+            self.inputs.append(info)
+        if is_output:
+            self.outputs.append(info)
 
     def pack_regcmds(self) -> None:
         """Pack all RegCmds into a buffer for DMA upload.
@@ -116,6 +172,15 @@ class ExecPlanBuilder:
         from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask
 
         plan = ExecPlan(base_addr=self.base_addr)
+
+        # Register tensor metadata from graph inputs/outputs
+        for tensor_name in npu_graph.inputs:
+            tensor_handle = npu_graph.tensors[tensor_name]
+            plan._add_tensor(tensor_handle, is_input=True)
+
+        for tensor_name in npu_graph.outputs:
+            tensor_handle = npu_graph.tensors[tensor_name]
+            plan._add_tensor(tensor_handle, is_output=True)
 
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):
@@ -196,9 +261,17 @@ class ExecPlanBuilder:
         output = abstract_task.outputs[0]
 
         # Generate hardware task with RegCmds
+        # Elementwise has 2 inputs for binary ops
+        if len(inputs) == 2:
+            input_a, input_b = inputs[0], inputs[1]
+        else:
+            # Unary op - duplicate input for now (will be fixed by proper lowering)
+            input_a = input_b = inputs[0]
+
         hw_task = regcmd_generator.generate_elementwise(
             abstract_task,
-            inputs,
+            input_a,
+            input_b,
             output,
         )
 

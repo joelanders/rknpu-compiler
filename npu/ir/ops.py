@@ -120,6 +120,20 @@ class MatmulOp(Op):
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
         """Lower to AbstractMatmulTask."""
         from npu.npu.abstract import AbstractMatmulTask
+
+        # Apply N-tiling if N > 16384 (RKLLM behavior)
+        N_tile = None
+        is_ntile = False
+        n_offset = 0
+
+        if self.N > 16384:
+            # Split N dimension into tiles of max 16384
+            N_tile = 16384
+            is_ntile = True
+            # Note: For multi-tile, we'd create multiple tasks here
+            # For now, just mark as tiled
+            n_offset = 0  # First tile
+
         return AbstractMatmulTask(
             op_name=self.name,
             M=self.M,
@@ -127,6 +141,9 @@ class MatmulOp(Op):
             N=self.N,
             precision=self.precision,
             relu=self.relu,
+            N_tile=N_tile,
+            is_ntile=is_ntile,
+            n_offset=n_offset,
         )
 
     def __repr__(self) -> str:

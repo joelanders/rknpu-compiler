@@ -366,7 +366,24 @@ class PatternMatcher:
         b_name = node.output[0]
 
         A = graph.get_tensor(a_name)
-        B = graph.get_tensor(b_name)
+
+        # Handle in-place operations (input name == output name)
+        # ONNX sometimes represents in-place ops like Relu(x) -> x as:
+        #   input: ['x'], output: ['x']
+        # But in our IR, we need separate input/output tensors
+        if a_name == b_name:
+            # Create a new output tensor with a unique name
+            # This preserves dataflow semantics: op consumes input, produces output
+            from npu.ir.tensors import Tensor
+            B = Tensor(
+                name=f"{b_name}_{node.name}",  # Unique name
+                shape=A.shape,
+                dtype=A.dtype,
+            )
+            # Add to graph tensor registry
+            graph.tensors[B.name] = B
+        else:
+            B = graph.get_tensor(b_name)
 
         return ElementwiseOp(
             name=node.name,

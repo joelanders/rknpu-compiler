@@ -84,6 +84,7 @@ class AbstractMatmulTask(AbstractTask):
         is_ntile: True if this task is a result of N-tiling
         m_offset: Offset in M dimension (for M-tiled tasks)
         n_offset: Offset in N dimension (for N-tiled tasks)
+        core_mask: Which NPU cores to use (0x1=core0, 0x3=cores0+1, 0x7=all)
     """
     op_name: str
     M: int
@@ -97,6 +98,7 @@ class AbstractMatmulTask(AbstractTask):
     is_ntile: bool = False
     m_offset: int = 0
     n_offset: int = 0
+    core_mask: int | None = None  # None = use executor default (0x1)
 
     # Allow fusion by default (can be disabled)
     allow_fuse: bool = True
@@ -246,11 +248,13 @@ class AbstractElementwiseTask(AbstractTask):
         op_type: Type of elementwise operation
         n_inputs: Number of inputs (1 for unary, 2 for binary)
         shape: Shape of input/output tensors
+        core_mask: Which NPU cores to use (0x1=core0, 0x3=cores0+1, 0x7=all)
     """
     op_name: str
     op_type: str  # e.g., "Add", "Mul", "Sigmoid", "Tanh", "ReLU"
     n_inputs: int
     shape: tuple[int, ...]
+    core_mask: int | None = None  # None = use executor default (0x1)
 
     # Elementwise ops can usually be fused
     allow_fuse: bool = True

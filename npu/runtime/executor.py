@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Executor: executes ExecPlans on the NPU using rknpu-py's Device."""
+"""Executor: executes ExecPlans on the NPU."""
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import time
 import numpy as np
 
-# Import rknpu-py's Device for real hardware execution
-import sys
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+# Import Device from our local copy (copied from rknpu-py)
+from .device import Device
 
 if TYPE_CHECKING:
     from .exec_plan import ExecPlan

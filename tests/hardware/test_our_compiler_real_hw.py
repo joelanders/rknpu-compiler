@@ -7,9 +7,8 @@ import numpy as np
 import struct
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 
-from rknpu import Device, MEM_TASK
+from npu.runtime.device import Device, MEM_TASK
 from npu.ir import Tensor, MatmulOp, Precision
 from npu.npu import AbstractMatmulTask, TensorHandle, RegCmdGenerator
 from npu.hardware import pack_regcmds

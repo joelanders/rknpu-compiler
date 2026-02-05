@@ -240,6 +240,9 @@ class ExecPlanBuilder:
             output_c,
         )
 
+        # Copy core_mask from abstract task
+        hw_task.core_mask = abstract_task.core_mask
+
         # Patch DMA addresses into RegCmds
         self._patch_dma_addresses(hw_task, [input_a, input_b, output_c])
 
@@ -274,6 +277,9 @@ class ExecPlanBuilder:
             input_b,
             output,
         )
+
+        # Copy core_mask from abstract task
+        hw_task.core_mask = abstract_task.core_mask
 
         # Patch DMA addresses into RegCmds
         all_tensors = list(inputs) + [output]

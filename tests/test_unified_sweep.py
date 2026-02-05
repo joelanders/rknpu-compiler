@@ -40,20 +40,12 @@ from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder, Executor
 
-# Optional hardware executor (import only if available)
-try:
-    sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-    from npu.runtime.hardware_executor import HardwareExecutor, execute_plan_compat
-    HARDWARE_AVAILABLE = True
-except ImportError:
-    HARDWARE_AVAILABLE = False
-
-
 # =============================================================================
 # Configuration
 # =============================================================================
 
-USE_REAL_HW = os.environ.get('RKNPU_DRY_RUN', '0') != '1' and HARDWARE_AVAILABLE
+# Hardware execution disabled (HardwareExecutor removed - use Executor instead)
+USE_REAL_HW = False
 ATOL = 1e-2  # Absolute tolerance for floating point comparison
 RTOL = 1e-3  # Relative tolerance for floating point comparison
 
@@ -153,22 +145,15 @@ def compile_and_execute(
         plan = builder.build(npu_graph, regcmd_gen)
 
         # Step 4: Execute
-        if use_real_hw:
-            hw_executor = HardwareExecutor()
-            result = execute_plan_compat(plan, hw_executor, inputs=inputs)
-            hw_executor.close()
-        else:
-            executor = Executor(use_real_hardware=False)
-            result = executor.execute(plan, synchronous=True)
+        executor = Executor(use_real_hardware=False)
+        result = executor.execute(plan, synchronous=True)
 
         if not result.success:
             return False, None, result.error
 
         # Step 5: Extract outputs
-        if use_real_hw:
-            outputs = result.output_data if hasattr(result, 'output_data') else None
-        else:
-            outputs = None  # Mock executor doesn't produce actual outputs
+        # Mock executor doesn't produce actual outputs
+        outputs = None
 
         return True, outputs, None
 

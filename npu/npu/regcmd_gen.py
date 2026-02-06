@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Real NPU register command generation ported from rknpu-py.
+"""NPU register command generation, ported from rknpu-py.
 
-This module contains the actual register generation logic that was reverse-
-engineered from the Rockchip NPU hardware. It replaces the placeholder
-implementation in regcmd_gen.py.
+This module contains the register generation logic for the Rockchip NPU.
+Hardware register offsets and constants are imported from hardware.py;
+this module defines the encoding functions and descriptor filling logic.
 
 Ported from: ~/code/rknpu-py/rknpu/regcmd.py
-Original author: Jasbir Matharu <jasjnuk@gmail.com>
 """
 
 import os
@@ -14,26 +13,62 @@ from dataclasses import dataclass
 import numpy as np
 from typing import TYPE_CHECKING
 
+from ..hardware import (
+    # Task constants
+    REGCMD_COUNT, REGCFG_AMOUNT,
+    TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
+    REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
+    TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
+    # Hardware limits
+    NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
+    NPU_MAX_DPU_DIM, NPU_MAX_CNA_DIM,
+    # PC registers
+    PC_OPERATION_ENABLE, PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
+    # CNA registers
+    CNA_CONV_CON1, CNA_CONV_CON2, CNA_CONV_CON3,
+    CNA_DATA_SIZE0, CNA_DATA_SIZE1, CNA_DATA_SIZE2, CNA_DATA_SIZE3,
+    CNA_WEIGHT_SIZE0, CNA_WEIGHT_SIZE1, CNA_WEIGHT_SIZE2,
+    CNA_CBUF_CON0, CNA_CBUF_CON1,
+    CNA_CVT_CON0, CNA_CVT_CON1, CNA_CVT_CON2, CNA_CVT_CON3, CNA_CVT_CON4, CNA_CVT_CON5,
+    CNA_FC_CON0, CNA_FC_CON1, CNA_FC_CON2,
+    CNA_PAD_CON0, CNA_PAD_CON1,
+    CNA_FEATURE_DATA_ADDR,
+    CNA_DMA_CON0, CNA_DMA_CON1, CNA_DMA_CON2,
+    CNA_FC_DATA_SIZE0, CNA_FC_DATA_SIZE1,
+    CNA_DCOMP_CTRL, CNA_DCOMP_REGNUM, CNA_DCOMP_ADDR0,
+    CNA_DCOMP_AMOUNT, CNA_DCOMP_AMOUNT15,
+    # CORE registers
+    CORE_MISC_CFG, CORE_DATAOUT_SIZE_0, CORE_DATAOUT_SIZE_1,
+    CORE_CLIP_TRUNCATE, CORE_3030,
+    # DPU registers
+    DPU_S_POINTER, DPU_FEATURE_MODE_CFG, DPU_DATA_FORMAT, DPU_OFFSET_PEND,
+    DPU_DST_BASE_ADD, DPU_DST_SURF_STRIDE,
+    DPU_DATA_CUBE_WIDTH, DPU_DATA_CUBE_HEIGHT, DPU_DATA_CUBE_NOTCH, DPU_DATA_CUBE_CHANNEL,
+    DPU_BS_CFG, DPU_BS_ALU_CFG, DPU_BS_MUL_CFG, DPU_BS_RELUX_CMP,
+    DPU_BS_OW_CFG, DPU_BS_OW_OP,
+    DPU_WDMA_SIZE_0, DPU_WDMA_SIZE_1,
+    DPU_BN_CFG, DPU_BN_ALU_CFG, DPU_BN_MUL_CFG, DPU_BN_RELUX_CMP,
+    DPU_EW_CFG, DPU_EW_CVT_OFFSET, DPU_EW_CVT_SCALE, DPU_EW_RELUX_CMP,
+    DPU_OUT_CVT_OFFSET, DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SHIFT,
+    DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7,
+    DPU_SURFACE_ADD, DPU_40C4,
+    DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_DATA, DPU_LUT_CFG, DPU_LUT_INFO,
+    DPU_LUT_LE_START, DPU_LUT_LE_END, DPU_LUT_LO_START, DPU_LUT_LO_END,
+    DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SHIFT,
+    DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SHIFT,
+    # DPU_RDMA registers
+    DPU_RDMA_S_POINTER, DPU_RDMA_500C, DPU_RDMA_5010, DPU_RDMA_5014,
+    DPU_RDMA_SRC_A_ADDR, DPU_RDMA_501C, DPU_RDMA_5020,
+    DPU_RDMA_5028, DPU_RDMA_502C, DPU_RDMA_5034,
+    DPU_RDMA_EW_SRC_ADDR, DPU_RDMA_EW_SURF_STRIDE,
+    DPU_RDMA_LINE_STRIDE, DPU_RDMA_SURF_STRIDE,
+    DPU_RDMA_504C, DPU_RDMA_5064, DPU_RDMA_BURST_CFG, DPU_RDMA_506C,
+    # Types
+    BlockType, RegCmd, Task, pack_regcmds,
+)
+
 if TYPE_CHECKING:
     from .handles import TensorHandle
-
-
-# =============================================================================
-# Task Constants
-# =============================================================================
-
-REGCMD_COUNT = 112          # 64-bit register commands per CNA+DPU task
-REGCFG_AMOUNT = 108         # data commands (kernel adds 4 extra)
-TASK_ENABLE_MASK = 0x000D   # CNA + DPU + PC
-TASK_INT_MASK = 0x0300      # DPU group 0+1
-TASK_INT_CLEAR = 0x1FFFF    # clear all
-
-# Hardware limits
-NPU_MAX_N_PER_SUBMIT = 8192  # Max output channels (N) per single task
-NPU_CBUF_BANK_SIZE = 32768   # 32 KB per CBUF bank
-NPU_CBUF_BANKS = 12          # 12 banks per core
-NPU_MAX_DPU_DIM = 8192       # 13-bit fields (0x1FFF): max dim-1
-NPU_MAX_CNA_DIM = 2048       # 11-bit CNA datain height/width (0x7FF)
 
 
 # =============================================================================
@@ -394,125 +429,6 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
     return cna, core, dpu
 
 
-# =============================================================================
-# Register Offsets (from hardware.py)
-# =============================================================================
-
-# PC registers
-PC_OPERATION_ENABLE = 0x0008
-PC_BASE_ADDRESS = 0x0010
-PC_REGISTER_AMOUNTS = 0x0014
-
-# CNA registers
-CNA_CBUF_CON0 = 0x1040
-CNA_DCOMP_REGNUM = 0x1104
-CNA_DCOMP_CTRL = 0x1100
-CNA_CONV_CON1 = 0x100C
-CNA_CONV_CON2 = 0x1010
-CNA_CONV_CON3 = 0x1014
-CNA_DATA_SIZE0 = 0x1020
-CNA_DATA_SIZE1 = 0x1024
-CNA_DATA_SIZE2 = 0x1028
-CNA_DATA_SIZE3 = 0x102C
-CNA_WEIGHT_SIZE0 = 0x1030
-CNA_WEIGHT_SIZE1 = 0x1034
-CNA_WEIGHT_SIZE2 = 0x1038
-CNA_CBUF_CON1 = 0x1044
-CNA_CVT_CON0 = 0x104C
-CNA_CVT_CON1 = 0x1050
-CNA_CVT_CON2 = 0x1054
-CNA_CVT_CON3 = 0x1058
-CNA_CVT_CON4 = 0x105C
-CNA_FC_CON0 = 0x1060
-CNA_FC_CON1 = 0x1064
-CNA_PAD_CON0 = 0x1068
-CNA_FEATURE_DATA_ADDR = 0x1070
-CNA_FC_CON2 = 0x1074
-CNA_DMA_CON0 = 0x1078
-CNA_DMA_CON1 = 0x107C
-CNA_DMA_CON2 = 0x1080
-CNA_FC_DATA_SIZE0 = 0x1084
-CNA_FC_DATA_SIZE1 = 0x1088
-CNA_DCOMP_ADDR0 = 0x1110
-CNA_DCOMP_AMOUNT = 0x1140
-CNA_DCOMP_AMOUNT15 = 0x117C
-CNA_CVT_CON5 = 0x1180
-CNA_PAD_CON1 = 0x1184
-
-# CORE registers
-CORE_MISC_CFG = 0x3010
-CORE_DATAOUT_SIZE_0 = 0x3014
-CORE_DATAOUT_SIZE_1 = 0x3018
-CORE_CLIP_TRUNCATE = 0x301C
-CORE_3030 = 0x3030
-
-# DPU registers
-DPU_S_POINTER = 0x4004
-DPU_FEATURE_MODE_CFG = 0x400C
-DPU_DATA_FORMAT = 0x4010
-DPU_OFFSET_PEND = 0x4014
-DPU_DST_BASE_ADD = 0x4020
-DPU_DST_SURF_STRIDE = 0x4024
-DPU_DATA_CUBE_WIDTH = 0x4030
-DPU_DATA_CUBE_HEIGHT = 0x4034
-DPU_DATA_CUBE_NOTCH = 0x4038
-DPU_DATA_CUBE_CHANNEL = 0x403C
-DPU_BS_CFG = 0x4040
-DPU_BS_ALU_CFG = 0x4044
-DPU_BS_MUL_CFG = 0x4048
-DPU_BS_RELUX_CMP = 0x404C
-DPU_BS_OW_CFG = 0x4050
-DPU_BS_OW_OP = 0x4054
-DPU_WDMA_SIZE_0 = 0x4058
-DPU_WDMA_SIZE_1 = 0x405C
-DPU_BN_CFG = 0x4060
-DPU_BN_ALU_CFG = 0x4064
-DPU_BN_MUL_CFG = 0x4068
-DPU_BN_RELUX_CMP = 0x406C
-DPU_EW_CFG = 0x4070
-DPU_EW_CVT_OFFSET = 0x4074
-DPU_EW_CVT_SCALE = 0x4078
-DPU_EW_RELUX_CMP = 0x407C
-DPU_OUT_CVT_OFFSET = 0x4080
-DPU_OUT_CVT_SCALE = 0x4084
-DPU_OUT_CVT_SHIFT = 0x4088
-DPU_EW_OP_VALUE_0 = 0x4090
-DPU_EW_OP_VALUE_7 = 0x40AC
-DPU_SURFACE_ADD = 0x40C0
-DPU_40C4 = 0x40C4
-DPU_LUT_ACCESS_CFG = 0x4100
-DPU_LUT_ACCESS_DATA = 0x4104
-DPU_LUT_CFG = 0x4108
-DPU_LUT_INFO = 0x410C
-DPU_LUT_LE_START = 0x4110
-DPU_LUT_LE_END = 0x4114
-DPU_LUT_LO_START = 0x4118
-DPU_LUT_LO_END = 0x411C
-DPU_LUT_LE_SLOPE_SCALE = 0x4120
-DPU_LUT_LE_SLOPE_SHIFT = 0x4124
-DPU_LUT_LO_SLOPE_SCALE = 0x4128
-DPU_LUT_LO_SLOPE_SHIFT = 0x412C
-
-# DPU_RDMA registers (for elementwise operations)
-DPU_RDMA_S_POINTER = 0x5004
-DPU_RDMA_500C = 0x500C
-DPU_RDMA_5010 = 0x5010
-DPU_RDMA_5014 = 0x5014
-DPU_RDMA_SRC_A_ADDR = 0x5018
-DPU_RDMA_501C = 0x501C
-DPU_RDMA_5020 = 0x5020
-DPU_RDMA_5028 = 0x5028
-DPU_RDMA_502C = 0x502C
-DPU_RDMA_5034 = 0x5034
-DPU_RDMA_EW_SRC_ADDR = 0x5038
-DPU_RDMA_EW_SURF_STRIDE = 0x5040
-DPU_RDMA_LINE_STRIDE = 0x5044
-DPU_RDMA_SURF_STRIDE = 0x5048
-DPU_RDMA_504C = 0x504C
-DPU_RDMA_5064 = 0x5064
-DPU_RDMA_BURST_CFG = 0x5068
-DPU_RDMA_506C = 0x506C
-
 
 # =============================================================================
 # gen_cna_dpu_regcmds
@@ -839,12 +755,7 @@ _EW_OP_TABLE = {
     },
 }
 
-# EW constants from hardware.py
-REGCMD_COUNT_EW = 73
-REGCFG_AMOUNT_EW = 69
-TASK_EW_ENABLE_MASK = 0x0018
-TASK_EW_INT_MASK = 0x0300
-TASK_EW_INT_CLEAR = 0x1FFFF
+# PC enable flag for elementwise (DPU_RDMA block)
 PC_ENABLE_DPU_RDMA = 0x10
 
 
@@ -977,9 +888,7 @@ def gen_ew_op(
 # RegCmdGenerator
 # =============================================================================
 
-from dataclasses import dataclass
 from .abstract import AbstractMatmulTask, AbstractElementwiseTask
-from ..hardware import RegCmd, Task, pack_regcmds
 
 
 @dataclass
@@ -1083,7 +992,6 @@ class RegCmdGenerator:
             reg = op_val & 0xFFFF
 
             # Map op code to BlockType
-            from ..hardware import BlockType
             if op == OP_REG_CNA:
                 block = BlockType.CNA
             elif op == OP_REG_CORE:
@@ -1146,7 +1054,6 @@ class RegCmdGenerator:
             raise ValueError(f"Elementwise expects 1D or 2D tensor, got shape {shape}")
 
         # H must be aligned to 8
-        from ..hardware import NPU_MAX_DPU_DIM
         H_aligned = ((H + 7) // 8) * 8
         if H_aligned > NPU_MAX_DPU_DIM:
             raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
@@ -1178,7 +1085,6 @@ class RegCmdGenerator:
             value = (op_val >> 16) & 0xFFFFFFFF
             reg = op_val & 0xFFFF
 
-            from ..hardware import BlockType
             if op == OP_REG_DPU:
                 block = BlockType.DPU
             elif op == OP_REG_DPU_RDMA:

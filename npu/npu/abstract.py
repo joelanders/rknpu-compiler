@@ -156,10 +156,12 @@ class AbstractMatmulTask(AbstractTask):
             dtype_size = dtype_sizes.get(self.inputs[0].dtype, 2)
             self.inputs[0].size_bytes = Mp * K_aligned * dtype_size
 
-        # Fix input B size (K×N -> K_aligned×N_aligned)
+        # Fix input B size (K×N -> K_aligned×N_full_aligned)
+        # Weight buffer holds ALL N-tiles' weights, so always use full N
         if len(self.inputs) >= 2 and self.inputs[1].shape == (self.K, self.N):
             dtype_size = dtype_sizes.get(self.inputs[1].dtype, 2)
-            self.inputs[1].size_bytes = K_aligned * N_aligned * dtype_size
+            N_full_aligned = align_up(self.N, 16)
+            self.inputs[1].size_bytes = K_aligned * N_full_aligned * dtype_size
 
         # Fix output C size (M×N -> Mp×N_aligned)
         if self.outputs and self.outputs[0].shape == (self.M, self.N):

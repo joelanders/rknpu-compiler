@@ -86,6 +86,7 @@ CNA_DCOMP_CTRL        = 0x1100  # Decompression control
 CNA_DCOMP_REGNUM      = 0x1104  # Decompression register num
 CNA_DCOMP_ADDR0       = 0x1110  # Decompression address 0
 CNA_DCOMP_AMOUNT      = 0x1140  # Decompression amount
+CNA_DCOMP_AMOUNT15    = 0x117C  # Decompression amount (last of 16)
 CNA_CVT_CON5          = 0x1180  # Conversion config 5
 CNA_PAD_CON1          = 0x1184  # Padding config 1
 
@@ -128,12 +129,21 @@ DPU_OUT_CVT_OFFSET       = 0x4080  # Output conversion offset
 DPU_OUT_CVT_SCALE        = 0x4084  # Output conversion scale
 DPU_OUT_CVT_SHIFT        = 0x4088  # Output conversion shift
 DPU_EW_OP_VALUE_0        = 0x4090  # Elementwise operation value 0
+DPU_EW_OP_VALUE_7        = 0x40AC  # Elementwise operation value 7
 DPU_SURFACE_ADD          = 0x40C0  # Surface address
+DPU_40C4                 = 0x40C4  # Unknown DPU register
 DPU_LUT_ACCESS_CFG       = 0x4100  # LUT access config
 DPU_LUT_ACCESS_DATA      = 0x4104  # LUT access data
 DPU_LUT_CFG              = 0x4108  # LUT config
 DPU_LUT_INFO             = 0x410C  # LUT info
-DPU_40C4                 = 0x40C4  # Unknown DPU register
+DPU_LUT_LE_START         = 0x4110  # LUT linear/exponent start
+DPU_LUT_LE_END           = 0x4114  # LUT linear/exponent end
+DPU_LUT_LO_START         = 0x4118  # LUT log start
+DPU_LUT_LO_END           = 0x411C  # LUT log end
+DPU_LUT_LE_SLOPE_SCALE   = 0x4120  # LUT LE slope scale
+DPU_LUT_LE_SLOPE_SHIFT   = 0x4124  # LUT LE slope shift
+DPU_LUT_LO_SLOPE_SCALE   = 0x4128  # LUT LO slope scale
+DPU_LUT_LO_SLOPE_SHIFT   = 0x412C  # LUT LO slope shift
 
 # DPU_RDMA registers (for elementwise operations)
 DPU_RDMA_S_POINTER       = 0x5004  # DPU_RDMA s_pointer

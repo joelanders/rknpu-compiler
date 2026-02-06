@@ -17,6 +17,52 @@ if TYPE_CHECKING:
     from .exec_plan import ExecPlan
 
 
+def _build_addr_ranges(addr_map, tensor_sizes):
+    """Build range-based address map for DMA patching.
+
+    RegCmds may contain addresses like alloc_base + offset (e.g. weight
+    addresses with N-tile offsets baked in by RegCmdGenerator).  An exact
+    match against addr_map won't find these.  Instead we build a list of
+    (alloc_start, alloc_end, real_dma_base) ranges so we can do range
+    lookups.
+
+    Args:
+        addr_map: {allocator_addr: real_dma_addr}
+        tensor_sizes: {allocator_addr: size_in_bytes}
+
+    Returns:
+        List of (alloc_start, alloc_end, real_dma_base) tuples sorted by
+        alloc_start.
+    """
+    ranges = []
+    for alloc_addr, real_dma in addr_map.items():
+        size = tensor_sizes.get(alloc_addr, 0)
+        if size > 0:
+            ranges.append((alloc_addr, alloc_addr + size, real_dma))
+    ranges.sort(key=lambda r: r[0])
+    return ranges
+
+
+def _patch_regcmd_value(raw, addr_ranges):
+    """Patch a single 64-bit regcmd if its value falls in any address range.
+
+    Args:
+        raw: 64-bit packed regcmd
+        addr_ranges: list from _build_addr_ranges()
+
+    Returns:
+        Patched 64-bit regcmd (or original if no match).
+    """
+    value = (raw >> 16) & 0xFFFFFFFF
+    for start, end, real_base in addr_ranges:
+        if start <= value < end:
+            new_value = real_base + (value - start)
+            block_id = (raw >> 48) & 0xFFFF
+            offset = raw & 0xFFFF
+            return (block_id << 48) | ((new_value & 0xFFFFFFFF) << 16) | offset
+    return raw
+
+
 @dataclass
 class Executor:
     """Executes an ExecPlan on the NPU.
@@ -112,13 +158,8 @@ class Executor:
             from rknpu.layout import feature_index
             from rknpu.compute import _scatter_to_feature, _gather_from_feature, pack_weights_fp16
 
-            # Detect operation type from RegCmds
-            op_type = 'matmul'
-            num_regcmds = len(plan.regcmd_buffer) // 8
-            if num_regcmds == 73:
-                op_type = 'elementwise'
-            elif num_regcmds == 112:
-                op_type = 'matmul'
+            # Detect operation type from first task's enable_mask
+            op_type = plan.tasks[0].op_type if plan.tasks else 'matmul'
 
             # Alignment helpers
             def align_up(val, align):
@@ -238,9 +279,15 @@ class Executor:
 
             # Build address map for DMA patching
             addr_map = {}
+            tensor_sizes = {}
             for name, tensor_info in plan.tensors.items():
                 if tensor_info.dma_addr is not None and name in buffers:
                     addr_map[tensor_info.dma_addr] = buffers[name].dma_addr
+                    tensor_sizes[tensor_info.dma_addr] = buffers[name].size
+
+            # Build range-based address map for patching regcmds that
+            # contain alloc_base + offset (e.g. N-tiled weight addresses)
+            addr_ranges = _build_addr_ranges(addr_map, tensor_sizes)
 
             # Check if any task is N-tiled (requires separate submissions)
             has_ntile = any(
@@ -252,13 +299,13 @@ class Executor:
                 # N-tiling: submit each task separately (like Rockchip/rknpu-py does)
                 print(f"[Executor] N-TILING detected: using {len(plan.tasks)} separate submissions")
                 outputs = self._execute_ntiling_separately(
-                    plan, buffers, regcmd_buf, task_buf, addr_map,
+                    plan, buffers, regcmd_buf, task_buf, addr_ranges,
                     op_type, Mp, N_aligned, C2_out
                 )
             else:
                 # Normal execution: single submission with PC chaining
                 outputs = self._execute_single_submission(
-                    plan, buffers, regcmd_buf, task_buf, addr_map,
+                    plan, buffers, regcmd_buf, task_buf, addr_ranges,
                     op_type, Mp, N_aligned, C2_out
                 )
 
@@ -290,23 +337,17 @@ class Executor:
             )
 
     def _execute_single_submission(self, plan, buffers, regcmd_buf, task_buf,
-                                    addr_map, op_type, Mp, N_aligned, C2_out):
+                                    addr_ranges, op_type, Mp, N_aligned, C2_out):
         """Execute with single submission (current behavior for non-tiled ops)."""
         # Import needed functions
         from rknpu.compute import _gather_from_feature
         from rknpu.layout import feature_index
-        # Patch RegCmds with actual DMA addresses
+
+        # Patch RegCmds with actual DMA addresses (range-based)
         regcmds = []
         for i in range(0, len(plan.regcmd_buffer), 8):
             raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
-            value = (raw >> 16) & 0xFFFFFFFF
-
-            if value in addr_map:
-                new_value = addr_map[value]
-                block_id = (raw >> 48) & 0xFFFF
-                offset = raw & 0xFFFF
-                raw = (block_id << 48) | ((new_value & 0xFFFFFFFF) << 16) | offset
-
+            raw = _patch_regcmd_value(raw, addr_ranges)
             regcmds.append(raw)
 
         # Write RegCmds to buffer
@@ -314,12 +355,13 @@ class Executor:
         regcmd_array[:] = regcmds
         self.device.sync_to_device(regcmd_buf)
 
-        # Fill task struct
+        # Fill task struct using per-task constants
+        hw_task = plan.tasks[0]
         task = RknpuTask()
-        task.enable_mask = 0x000D
-        task.int_mask = 0x0300
-        task.int_clear = 0x1FFFF
-        task.regcfg_amount = 108
+        task.enable_mask = hw_task.enable_mask
+        task.int_mask = hw_task.int_mask
+        task.int_clear = hw_task.int_clear
+        task.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
         task.regcmd_addr = regcmd_buf.dma_addr
 
         task_buf.write_bytes(bytes(task))
@@ -366,12 +408,15 @@ class Executor:
         return outputs
 
     def _execute_ntiling_separately(self, plan, buffers, regcmd_buf, task_buf,
-                                     addr_map, op_type, Mp, N_aligned, C2_out):
-        """Execute N-tiled tasks with separate submissions (like Rockchip does)."""
-        from rknpu.compute import _gather_from_feature
-        from rknpu.layout import feature_index
+                                     addr_ranges, op_type, Mp, N_aligned, C2_out):
+        """Execute N-tiled tasks with separate submissions (like rknpu-py).
 
-        # Initialize output accumulation buffer
+        Each tile writes to the SAME output buffer base (no output offset).
+        After each submission we read back the tile, gather it, and place it
+        into the correct slice of the CPU-side result array.
+        """
+        from rknpu.compute import _gather_from_feature
+
         if not plan.outputs:
             return {}
 
@@ -379,122 +424,72 @@ class Executor:
         output_name = output_info.name
         M, N = output_info.shape
 
-        # Initialize result accumulator
+        # Initialize CPU-side result accumulator
         result = np.zeros((M, N), dtype=np.float32)
 
-        # Get task metadata to extract tile information
-        task_metas = []
-        for i in range(len(plan.tasks)):
-            meta = plan.metadata.get(f'task_{i}', {})
-            task_metas.append(meta)
+        def align_up(val, align):
+            return ((val + align - 1) // align) * align
 
-        # Submit each task separately and accumulate results
-        for task_idx, (task, meta) in enumerate(zip(plan.tasks, task_metas)):
-            print(f"[Executor] N-Tile {task_idx}: submitting...")
+        mp = M if M <= 1 else ((M + 3) // 4) * 4
 
-            # Get tile dimensions from metadata
-            is_ntile = meta.get('is_ntile', False)
+        for task_idx, hw_task in enumerate(plan.tasks):
+            meta = plan.metadata.get(f'task_{task_idx}', {})
             n_offset = meta.get('n_offset', 0)
             n_tile = meta.get('n_tile', N)
             m_tile = meta.get('m_tile', M)
-
-            # Calculate aligned dimensions for this tile
-            def align_up(val, align):
-                return ((val + align - 1) // align) * align
-
             n_tile_aligned = align_up(n_tile, 16)
-            mp_tile = M if M <= 1 else ((M + 3) // 4) * 4
 
-            # Build RegCmd buffer for this task only
+            print(f"[Executor] N-Tile {task_idx}: n_offset={n_offset}, n_tile={n_tile}, n_tile_aligned={n_tile_aligned}")
+
+            # 1. Extract this task's regcmds from the plan buffer
+            regcmd_offset = meta.get('regcmd_offset', 0)
+            start_byte = regcmd_offset * 8
+            end_byte = start_byte + len(hw_task.regcmds) * 8
+
             task_regcmds = []
-            start_offset = meta.get('regcmd_offset', 0) * 8  # Convert to byte offset
-            end_offset = start_offset + (len(task.regcmds) * 8)
-
-            # For N-tiling, add output offset to addr_map
-            # addr_map maps allocator addresses to device DMA addresses
-            tile_addr_map = addr_map.copy()
-            if is_ntile and output_name in buffers:
-                # Get the output buffer's DMA address
-                output_buf = buffers[output_name]
-                output_device_addr = output_buf.dma_addr
-
-                # Find the allocator address that maps to this device address
-                output_allocator_addr = None
-                for alloc_addr, dev_addr in addr_map.items():
-                    if dev_addr == output_device_addr:
-                        output_allocator_addr = alloc_addr
-                        break
-
-                if output_allocator_addr is not None:
-                    # Output offset = n_offset * M * dtype_size (FP16 = 2 bytes)
-                    output_offset = n_offset * M * 2
-                    tile_addr_map[output_allocator_addr] = output_device_addr + output_offset
-                    print(f"[Executor] N-Tile {task_idx}: output_addr 0x{output_device_addr:x} -> 0x{tile_addr_map[output_allocator_addr]:x} (offset={output_offset}, allocator=0x{output_allocator_addr:x})")
-                else:
-                    print(f"[Executor] N-Tile {task_idx}: WARNING - output allocator address not found for {output_name}!")
-
-
-
-            for i in range(start_offset, end_offset, 8):
+            for i in range(start_byte, end_byte, 8):
                 raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
-                value = (raw >> 16) & 0xFFFFFFFF
-
-                if value in tile_addr_map:
-                    new_value = tile_addr_map[value]
-                    block_id = (raw >> 48) & 0xFFFF
-                    offset = raw & 0xFFFF
-                    raw = (block_id << 48) | ((new_value & 0xFFFFFFFF) << 16) | offset
-
+                raw = _patch_regcmd_value(raw, addr_ranges)
                 task_regcmds.append(raw)
 
-            # Write this task's RegCmds
+            # 2. Write regcmds to DMA buffer
             regcmd_array = regcmd_buf.as_np(np.uint64, count=len(task_regcmds))
             regcmd_array[:] = task_regcmds
             self.device.sync_to_device(regcmd_buf)
 
-            # Fill task struct
+            # 3. Fill task struct with per-task constants
             task_struct = RknpuTask()
-            task_struct.enable_mask = 0x000D
-            task_struct.int_mask = 0x0300
-            task_struct.int_clear = 0x1FFFF
-            task_struct.regcfg_amount = 108
+            task_struct.enable_mask = hw_task.enable_mask
+            task_struct.int_mask = hw_task.int_mask
+            task_struct.int_clear = hw_task.int_clear
+            task_struct.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
             task_struct.regcmd_addr = regcmd_buf.dma_addr
 
             task_buf.write_bytes(bytes(task_struct))
             self.device.sync_to_device(task_buf)
 
-            # Zero output buffer for this tile
+            # 4. Zero output buffer before each tile submission
             if output_name in buffers:
-                buffers[output_name].zero()
-                self.device.sync_to_device(buffers[output_name])
+                output_buf = buffers[output_name]
+                output_buf.zero(mp * n_tile_aligned * 4)
+                self.device.sync_to_device(output_buf)
 
-            # Submit this task
+            # 5. Submit this single task
             elapsed = self.device.submit(task_buf, core_mask=self.core_mask, num_tasks=1, task_start=0)
             print(f"[Executor] N-Tile {task_idx}: completed in {elapsed}ms")
 
-            # Read back this tile's output
+            # 6. Read back and gather this tile's output
             if output_name in buffers:
-                buf = buffers[output_name]
-                self.device.sync_from_device(buf)
+                output_buf = buffers[output_name]
+                self.device.sync_from_device(output_buf)
 
-                # Gather this tile's contribution
-                if op_type == 'matmul' and len(output_info.shape) == 2:
-                    tile_out = buf.as_np(np.float32, count=mp_tile * n_tile_aligned)
-                    tile_gathered = _gather_from_feature(
-                        tile_out, m_tile, n_tile, n_tile_aligned, mp_tile, C2_out
-                    )
+                tile_out = output_buf.as_np(np.float32, count=mp * n_tile_aligned)
+                tile_gathered = _gather_from_feature(
+                    tile_out, m_tile, n_tile, n_tile_aligned, mp, C2_out
+                )
 
-                    # Accumulate into result
-                    if is_ntile:
-                        # N-tiled: accumulate in N dimension
-                        result[:, n_offset:n_offset + n_tile] = tile_gathered
-                    elif meta.get('is_mtile', False):
-                        # M-tiled: accumulate in M dimension
-                        m_offset = meta.get('m_offset', 0)
-                        result[m_offset:m_offset + m_tile, :] = tile_gathered
-                    else:
-                        # No tiling
-                        result = tile_gathered
+                # 7. Place into result at correct N-slice
+                result[:m_tile, n_offset:n_offset + n_tile] = tile_gathered
 
         return {output_name: result}
 

@@ -183,13 +183,23 @@ class ExecPlanBuilder:
         plan = ExecPlan(base_addr=self.base_addr)
 
         # Register tensor metadata from graph inputs/outputs
+        registered = set()
         for tensor_name in npu_graph.inputs:
             tensor_handle = npu_graph.tensors[tensor_name]
             plan._add_tensor(tensor_handle, is_input=True)
+            registered.add(tensor_name)
 
         for tensor_name in npu_graph.outputs:
             tensor_handle = npu_graph.tensors[tensor_name]
             plan._add_tensor(tensor_handle, is_output=True)
+            registered.add(tensor_name)
+
+        # Register intermediate tensors (used by tasks but not graph I/O)
+        for abstract_task in npu_graph.tasks:
+            for handle in list(abstract_task.inputs) + list(abstract_task.outputs):
+                if handle.name not in registered and handle.dma_addr is not None:
+                    plan._add_tensor(handle, is_input=False, is_output=False)
+                    registered.add(handle.name)
 
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):

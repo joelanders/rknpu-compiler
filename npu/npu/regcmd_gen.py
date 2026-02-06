@@ -1042,14 +1042,15 @@ class RegCmdGenerator:
             # Get packed index of weight [k=0, n=n_offset] (first row, first column of this tile)
             # This gives us the byte offset into the packed weight buffer
             weight_offset_idx = weight_index_fp16(K_aligned, task.n_offset + 1, 1)
+
+            print(f"[DEBUG N-TILING] task={task.op_name}, n_offset={task.n_offset}")
+            print(f"[DEBUG N-TILING] K_aligned={K_aligned}, weight_offset_idx={weight_offset_idx}")
+            print(f"[DEBUG N-TILING] weights_dma before: 0x{weights_dma:x}")
+            print(f"[DEBUG N-TILING] adding offset: {weight_offset_idx * 2} bytes")
+
             weights_dma = weights_dma + weight_offset_idx * 2  # Convert index to bytes
 
-        # Fill descriptors with ALIGNED dimensions (critical for hardware correctness)
-        cna, core, dpu = fill_matmul_descriptors(
-            M_actual, K_aligned, N_aligned,
-            input_dma, weights_dma, output_dma,
-            task.relu, pc
-        )
+            print(f"[DEBUG N-TILING] weights_dma after: 0x{weights_dma:x}")
 
         # Fill descriptors with ALIGNED dimensions (critical for hardware correctness)
         cna, core, dpu = fill_matmul_descriptors(
@@ -1057,6 +1058,16 @@ class RegCmdGenerator:
             input_dma, weights_dma, output_dma,
             task.relu, pc
         )
+
+        # Debug: Print key descriptor fields for N-tiled tasks
+        if task.is_ntile:
+            print(f"[DEBUG] Tile {task.op_name}:")
+            print(f"  M_actual={M_actual}, K_aligned={K_aligned}, N_aligned={N_aligned}")
+            print(f"  CNA: weight_kernels={cna.weight_kernels}, weight_bytes={cna.weight_bytes}")
+            print(f"       weight_bytes_per_kernel={cna.weight_bytes_per_kernel}")
+            print(f"       decompress_addr=0x{cna.decompress_addr0:x}")
+            print(f"  CORE: dataout_channel={core.dataout_channel}")
+            print(f"  DPU: channel={dpu.channel}, dst_base_addr=0x{dpu.dst_base_addr:x}")
 
         # Generate register commands into numpy array
         ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)

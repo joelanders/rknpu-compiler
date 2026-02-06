@@ -164,6 +164,7 @@ class Executor:
                             size = Mp * K_aligned * 2
                         elif op_type == 'matmul' and name in ['B', 'W']:
                             size = K_aligned * N_aligned * 2
+                            print(f"[Executor] Allocating weight buffer '{name}': K={K_aligned}, N={N_aligned}, size={size} bytes")
                         elif op_type == 'elementwise':
                             H, C = tensor_info.shape
                             size = H_aligned * C * 2
@@ -181,6 +182,7 @@ class Executor:
                         if op_type == 'matmul':
                             M, N = tensor_info.shape
                             size = Mp * N_aligned * 4
+                            print(f"[Executor] Allocating output buffer '{name}': M={M}, N={N}, Mp={Mp}, N_aligned={N_aligned}, size={size} bytes")
                         elif op_type == 'elementwise':
                             H, C = tensor_info.shape
                             size = H_aligned * C * 2
@@ -408,12 +410,37 @@ class Executor:
             start_offset = meta.get('regcmd_offset', 0) * 8  # Convert to byte offset
             end_offset = start_offset + (len(task.regcmds) * 8)
 
+            # For N-tiling, add output offset to addr_map
+            # addr_map maps allocator addresses to device DMA addresses
+            tile_addr_map = addr_map.copy()
+            if is_ntile and output_name in buffers:
+                # Get the output buffer's DMA address
+                output_buf = buffers[output_name]
+                output_device_addr = output_buf.dma_addr
+
+                # Find the allocator address that maps to this device address
+                output_allocator_addr = None
+                for alloc_addr, dev_addr in addr_map.items():
+                    if dev_addr == output_device_addr:
+                        output_allocator_addr = alloc_addr
+                        break
+
+                if output_allocator_addr is not None:
+                    # Output offset = n_offset * M * dtype_size (FP16 = 2 bytes)
+                    output_offset = n_offset * M * 2
+                    tile_addr_map[output_allocator_addr] = output_device_addr + output_offset
+                    print(f"[Executor] N-Tile {task_idx}: output_addr 0x{output_device_addr:x} -> 0x{tile_addr_map[output_allocator_addr]:x} (offset={output_offset}, allocator=0x{output_allocator_addr:x})")
+                else:
+                    print(f"[Executor] N-Tile {task_idx}: WARNING - output allocator address not found for {output_name}!")
+
+
+
             for i in range(start_offset, end_offset, 8):
                 raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
                 value = (raw >> 16) & 0xFFFFFFFF
 
-                if value in addr_map:
-                    new_value = addr_map[value]
+                if value in tile_addr_map:
+                    new_value = tile_addr_map[value]
                     block_id = (raw >> 48) & 0xFFFF
                     offset = raw & 0xFFFF
                     raw = (block_id << 48) | ((new_value & 0xFFFFFFFF) << 16) | offset

@@ -148,23 +148,6 @@ class Allocator:
         self.current_addr += aligned_size
         return addr
 
-    def _free_dead_buffers(self, task: 'AbstractTask') -> None:
-        """Free buffers that are dead before this task.
-
-        Args:
-            task: Current task
-        """
-        # Find handles whose last_use is before this task
-        to_free = []
-        for handle_id, (handle, addr, size) in self.allocated.items():
-            if handle.last_use is not None and self._is_before(handle.last_use, task):
-                to_free.append(handle_id)
-
-        # Move to free_list
-        for handle_id in to_free:
-            handle, addr, size = self.allocated.pop(handle_id)
-            self.free_list.append((addr, size))
-
     def _free_dead_buffers_before_task(self, task_index: int, tasks: list['AbstractTask']) -> None:
         """Free buffers whose last_use is before the given task index.
 
@@ -191,19 +174,6 @@ class Allocator:
             handle, addr, size = self.allocated.pop(handle_id)
             self.free_list.append((addr, size))
 
-    def _is_before(self, task1: 'AbstractTask', task2: 'AbstractTask') -> bool:
-        """Check if task1 comes before task2 in execution order.
-
-        Args:
-            task1: First task
-            task2: Second task
-
-        Returns:
-            True if task1 executes before task2
-        """
-        # Simple check: compare object IDs (assumes tasks are in list order)
-        # In practice, we'd pass the task list and use indices
-        return id(task1) < id(task2)
 
 
 @dataclass

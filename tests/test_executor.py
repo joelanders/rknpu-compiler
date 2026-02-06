@@ -140,7 +140,7 @@ class TestExecPlanBuilder:
         assert len(plan.tasks) == 1
         assert plan.total_regcmds == 112  # CNA + DPU
         assert len(plan.regcmd_buffer) == 112 * 8
-        assert plan.metadata['task_0'] == "matmul1"
+        assert plan.metadata['task_0']['name'] == "matmul1"
 
     def test_build_elementwise_plan(self):
         """Test building execution plan for elementwise."""
@@ -172,8 +172,8 @@ class TestExecPlanBuilder:
 
         # Verify
         assert len(plan.tasks) == 1
-        assert plan.total_regcmds == 73  # PPU
-        assert plan.metadata['task_0'] == "add1"
+        assert plan.total_regcmds == 73  # EW (DPU + DPU_RDMA)
+        assert plan.metadata['task_0']['name'] == "add1"
 
     def test_build_multi_task_plan(self):
         """Test building plan with multiple tasks."""
@@ -212,9 +212,9 @@ class TestExecPlanBuilder:
 
         # Verify
         assert len(plan.tasks) == 2
-        assert plan.total_regcmds == 73 + 73  # 2 PPU tasks
-        assert plan.metadata['task_0'] == "add1"
-        assert plan.metadata['task_1'] == "add2"
+        assert plan.total_regcmds == 73 + 73  # 2 EW tasks
+        assert plan.metadata['task_0']['name'] == "add1"
+        assert plan.metadata['task_1']['name'] == "add2"
 
 
 class TestExecutor:

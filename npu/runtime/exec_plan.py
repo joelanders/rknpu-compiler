@@ -266,9 +266,6 @@ class ExecPlanBuilder:
         # Copy core_mask from abstract task
         hw_task.core_mask = abstract_task.core_mask
 
-        # Patch DMA addresses into RegCmds
-        self._patch_dma_addresses(hw_task, [input_a, input_b, output_c])
-
         return hw_task
 
     def _build_elementwise_task(self, abstract_task, npu_graph, regcmd_generator):
@@ -304,23 +301,4 @@ class ExecPlanBuilder:
         # Copy core_mask from abstract task
         hw_task.core_mask = abstract_task.core_mask
 
-        # Patch DMA addresses into RegCmds
-        all_tensors = list(inputs) + [output]
-        self._patch_dma_addresses(hw_task, all_tensors)
-
         return hw_task
-
-    def _patch_dma_addresses(self, hw_task, tensor_handles):
-        """Patch DMA addresses into Task's RegCmds.
-
-        Currently a no-op since RegCmdGenerator already uses addresses
-        from TensorHandles. This method exists for future enhancements
-        where addresses might be patched later.
-
-        Args:
-            hw_task: Hardware Task
-            tensor_handles: List of TensorHandles with DMA addresses
-        """
-        # DMA addresses are already embedded in RegCmds by RegCmdGenerator
-        # This is a placeholder for potential future optimizations
-        pass

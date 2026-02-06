@@ -10,19 +10,10 @@ from abc import ABC
 from typing import TYPE_CHECKING
 import numpy as np
 
+from ..ir.ops import Precision
+
 if TYPE_CHECKING:
     from .handles import TensorHandle
-
-
-# =============================================================================
-# Precision Enum
-# =============================================================================
-
-class Precision:
-    """Data type precision for NPU operations."""
-    FP32 = "float32"
-    FP16 = "float16"
-    INT8 = "int8"
 
 
 # =============================================================================

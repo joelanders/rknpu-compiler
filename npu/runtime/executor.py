@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Executor: executes ExecPlans on the NPU."""
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import time
@@ -9,6 +8,7 @@ import numpy as np
 import struct
 import ctypes
 import sys
+import os
 
 # Import Device from our local copy (copied from rknpu-py)
 from .device import Device, MEM_TASK, RknpuTask
@@ -81,10 +81,13 @@ class Executor:
     timeout_ms: int = 5000  # 5 second default timeout
     core_mask: int = 0x1  # Use core 0 by default
     use_real_hardware: bool = True  # SAFETY: Default to mock mode
+    trace: bool = False  # Set True or RKNPU_TRACE=1 for execution trace
 
     def __post_init__(self):
         """Initialize the NPU device."""
         self.device = None
+        if not self.trace:
+            self.trace = os.environ.get('RKNPU_TRACE', '0') == '1'
         if self.use_real_hardware:
             try:
                 # Import from our local Device class (copied from rknpu-py)
@@ -102,6 +105,42 @@ class Executor:
                 self.device.close()
             except:
                 pass
+
+    def _trace(self, tag, msg=''):
+        """Emit a trace line when tracing is enabled."""
+        if not self.trace:
+            return
+        if tag:
+            print(f"[trace] {tag:<8s} {msg}")
+        else:
+            print(f"[trace] {msg}")
+
+    def _trace_plan(self, plan):
+        """Trace the execution plan summary."""
+        n_in = len(plan.inputs)
+        n_out = len(plan.outputs)
+        n_mid = len(plan.tensors) - n_in - n_out
+        self._trace('', '─' * 60)
+        self._trace('PLAN', f"{len(plan.tasks)} tasks, {len(plan.tensors)} tensors "
+                    f"({n_in} in, {n_out} out, {n_mid} intermediate)")
+        for name, t in plan.tensors.items():
+            if t.is_input:
+                role = 'input'
+            elif t.is_output:
+                role = 'output'
+            else:
+                role = 'intermediate'
+            self._trace('TENSOR', f"'{name}'  {role:<13s}  shape={t.shape}  {t.dtype}  "
+                        f"alloc@0x{t.dma_addr:x}  {t.size_bytes}B")
+        for i, task in enumerate(plan.tasks):
+            meta = plan.metadata.get(f'task_{i}', {})
+            if isinstance(meta, dict):
+                task_name = meta.get('name', f'task_{i}')
+            else:
+                task_name = str(meta)
+            op = getattr(task, 'op_type', '?')
+            self._trace('TASK', f"task_{i}  '{task_name}'  {len(task.regcmds)} regcmds  op={op}")
+        self._trace('', '─' * 60)
 
     def execute(self, plan: 'ExecPlan', synchronous: bool = True, inputs: dict[str, np.ndarray] | None = None) -> 'ExecResult':
         """Execute an ExecPlan.
@@ -134,6 +173,7 @@ class Executor:
         if self.device is None:
             # Fallback: simulate execution
             print(f"[Executor] MOCK EXECUTION: {len(plan.tasks)} tasks")
+            self._trace_plan(plan)
             for i, task in enumerate(plan.tasks):
                 task_name = plan.metadata.get(f'task_{i}', f'task_{i}')
                 print(f"[Executor] Task {i}: {task_name} ({len(task.regcmds)} RegCmds)")
@@ -151,6 +191,7 @@ class Executor:
             inputs = {}
 
         print(f"[Executor] REAL HARDWARE EXECUTION: {len(plan.tasks)} tasks")
+        self._trace_plan(plan)
 
         try:
             # Import rknpu-py layout functions
@@ -217,6 +258,7 @@ class Executor:
                         size = tensor_info.size_bytes
                     buf = self.device.alloc(size)
                     buffers[name] = buf
+                    self._trace('ALLOC', f"'{name}'  input  {size}B  dma@0x{buf.dma_addr:x}")
 
                 elif tensor_info.is_output:
                     if len(tensor_info.shape) == 2:
@@ -235,6 +277,14 @@ class Executor:
                         size = tensor_info.size_bytes
                     buf = self.device.alloc(size)
                     buffers[name] = buf
+                    self._trace('ALLOC', f"'{name}'  output  {size}B  dma@0x{buf.dma_addr:x}")
+
+                else:
+                    # Intermediate tensor — allocated on device, no CPU transfer needed
+                    size = tensor_info.size_bytes
+                    buf = self.device.alloc(size)
+                    buffers[name] = buf
+                    self._trace('ALLOC', f"'{name}'  intermediate  {size}B  dma@0x{buf.dma_addr:x}")
 
             # Allocate RegCmd and task buffers
             regcmd_size = len(plan.regcmd_buffer)
@@ -242,6 +292,8 @@ class Executor:
 
             regcmd_buf = self.device.alloc(regcmd_size)
             task_buf = self.device.alloc(task_size, flags=MEM_TASK)
+            self._trace('ALLOC', f"regcmds  {regcmd_size}B  dma@0x{regcmd_buf.dma_addr:x}")
+            self._trace('ALLOC', f"task_struct  {task_size}B  dma@0x{task_buf.dma_addr:x}")
 
             # Prepare and scatter input data
             C2_in = 8
@@ -260,9 +312,11 @@ class Executor:
                         M, K = data.shape
                         inp = buf.as_np(np.float16, count=Mp * K_aligned)
                         _scatter_to_feature(inp, data, M, K, K_aligned, Mp, C2_in)
+                        self._trace('DMA →', f"'{name}'  scatter {M}×{K} FP16")
                     elif name in ['B', 'W', 'weight']:
                         K_weights, N_weights = data.shape
                         pack_weights_fp16(buf, data, K_weights, N_weights)
+                        self._trace('DMA →', f"'{name}'  pack_weights {K_weights}×{N_weights} FP16")
 
                 elif op_type == 'elementwise':
                     H, C = data.shape
@@ -274,6 +328,7 @@ class Executor:
                     c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
                     idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
                     inp[idx] = data.ravel()
+                    self._trace('DMA →', f"'{name}'  scatter {H}×{C} FP16 (elementwise)")
 
                 self.device.sync_to_device(buf)
 
@@ -288,6 +343,7 @@ class Executor:
             # Build range-based address map for patching regcmds that
             # contain alloc_base + offset (e.g. N-tiled weight addresses)
             addr_ranges = _build_addr_ranges(addr_map, tensor_sizes)
+            self._trace('PATCH', f"{len(addr_map)} tensors mapped, {len(addr_ranges)} address ranges")
 
             # Check if any task is N-tiled (requires separate submissions)
             has_ntile = any(
@@ -310,10 +366,12 @@ class Executor:
                 )
 
             # Cleanup
+            self._trace('FREE', f"{len(buffers) + 2} buffers")
             for buf in buffers.values():
                 self.device.free(buf)
             self.device.free(regcmd_buf)
             self.device.free(task_buf)
+            self._trace('', '─' * 60)
 
             elapsed_ms = int((time.time() - start_time) * 1000)
 
@@ -354,6 +412,7 @@ class Executor:
         regcmd_array = regcmd_buf.as_np(np.uint64, count=len(regcmds))
         regcmd_array[:] = regcmds
         self.device.sync_to_device(regcmd_buf)
+        self._trace('PATCH', f"{len(regcmds)} regcmds patched + uploaded")
 
         # Fill task struct using per-task constants
         hw_task = plan.tasks[0]
@@ -372,10 +431,18 @@ class Executor:
             if output_info.name in buffers:
                 buffers[output_info.name].zero()
                 self.device.sync_to_device(buffers[output_info.name])
+                self._trace('ZERO', f"'{output_info.name}'  zeroed + synced  {buffers[output_info.name].size}B")
 
         # Submit to NPU
+        self._trace('SUBMIT', f"tasks 0..{len(plan.tasks)-1}  single submission  core_mask=0x{self.core_mask:x}")
         elapsed = self.device.submit(task_buf, core_mask=self.core_mask, num_tasks=1, task_start=0)
         print(f"[Executor] Completed in {elapsed}ms")
+        self._trace('', f"         elapsed={elapsed}ms")
+
+        # Trace intermediates that stayed on NPU
+        for name, t in plan.tensors.items():
+            if not t.is_input and not t.is_output:
+                self._trace(' ····', f"'{name}'  intermediate — stayed on NPU")
 
         # Gather output data
         outputs = {}
@@ -386,6 +453,7 @@ class Executor:
 
             buf = buffers[name]
             self.device.sync_from_device(buf)
+            self._trace('DMA ←', f"'{name}'  gather {output_info.shape} from device  {buf.size}B")
 
             if op_type == 'matmul' and len(output_info.shape) == 2:
                 M, N = output_info.shape
@@ -473,10 +541,13 @@ class Executor:
                 output_buf = buffers[output_name]
                 output_buf.zero(mp * n_tile_aligned * 4)
                 self.device.sync_to_device(output_buf)
+                self._trace('ZERO', f"'{output_name}'  zeroed tile output  {mp * n_tile_aligned * 4}B")
 
             # 5. Submit this single task
+            self._trace('SUBMIT', f"task_{task_idx}  N-tile  n_offset={n_offset}  n_tile={n_tile}  core_mask=0x{self.core_mask:x}")
             elapsed = self.device.submit(task_buf, core_mask=self.core_mask, num_tasks=1, task_start=0)
             print(f"[Executor] N-Tile {task_idx}: completed in {elapsed}ms")
+            self._trace('', f"         elapsed={elapsed}ms")
 
             # 6. Read back and gather this tile's output
             if output_name in buffers:
@@ -487,6 +558,8 @@ class Executor:
                 tile_gathered = _gather_from_feature(
                     tile_out, m_tile, n_tile, n_tile_aligned, mp, C2_out
                 )
+
+                self._trace('DMA ←', f"'{output_name}'  gather tile {task_idx}  {m_tile}×{n_tile} → result[:, {n_offset}:{n_offset+n_tile}]")
 
                 # 7. Place into result at correct N-slice
                 result[:m_tile, n_offset:n_offset + n_tile] = tile_gathered

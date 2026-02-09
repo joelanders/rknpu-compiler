@@ -90,6 +90,7 @@ class AbstractMatmulTask(AbstractTask):
     m_offset: int = 0
     n_offset: int = 0
     core_mask: int | None = None  # None = use executor default (0x1)
+    output_fp16: bool = False  # Enable DPU fp32→fp16 conversion for intermediate outputs
 
     # Allow fusion by default (can be disabled)
     allow_fuse: bool = True
@@ -152,9 +153,11 @@ class AbstractMatmulTask(AbstractTask):
             dtype = self.outputs[0].dtype
 
         # Fix input A size (M×K -> Mp×K_aligned)
+        # Use max() to never shrink a buffer that was already sized by another task
         if len(self.inputs) >= 1 and self.inputs[0].shape == (self.M, self.K):
             dtype_size = dtype_sizes.get(self.inputs[0].dtype, 2)
-            self.inputs[0].size_bytes = Mp * K_aligned * dtype_size
+            needed = Mp * K_aligned * dtype_size
+            self.inputs[0].size_bytes = max(self.inputs[0].size_bytes, needed)
 
         # Fix input B size (K×N -> K_aligned×N_full_aligned)
         # Weight buffer holds ALL N-tiles' weights, so always use full N
@@ -164,10 +167,11 @@ class AbstractMatmulTask(AbstractTask):
             self.inputs[1].size_bytes = K_aligned * N_full_aligned * dtype_size
 
         # Fix output C size (M×N -> Mp×N_aligned)
+        # Use max() to never shrink a buffer that was already sized by another tile
         if self.outputs and self.outputs[0].shape == (self.M, self.N):
-            # Matmul output is FP32
-            dtype_size = 4  # FP32
-            self.outputs[0].size_bytes = Mp * N_aligned * dtype_size
+            dtype_size = 4  # FP32 accumulation output
+            needed = Mp * N_aligned * dtype_size
+            self.outputs[0].size_bytes = max(self.outputs[0].size_bytes, needed)
 
     def compute_m_tile_size(self) -> int:
         """Compute optimal M tile size based on CBUF constraints.

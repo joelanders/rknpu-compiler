@@ -208,92 +208,32 @@ class Executor:
             def pad_m(M):
                 return M if M <= 1 else ((M + 3) // 4) * 4
 
-            # Determine sizes from tensor shapes
-            max_m, max_k, max_n, max_h, max_c = 1, 1, 1, 1, 1
+            # Tensor role classification
+            weight_tensors = plan.metadata.get('weight_tensors', set())
 
-            if op_type == 'elementwise':
-                for name, tensor_info in plan.tensors.items():
-                    if len(tensor_info.shape) == 2:
-                        H, C = tensor_info.shape
-                        max_h = max(max_h, H)
-                        max_c = max(max_c, C)
-            else:
-                for name, tensor_info in plan.tensors.items():
-                    if len(tensor_info.shape) == 2:
-                        M, K_or_N = tensor_info.shape
-                        if name in ['A', 'input']:
-                            max_m = max(max_m, M)
-                            max_k = max(max_k, K_or_N)
-                        elif name in ['B', 'W', 'weight']:
-                            max_k = max(max_k, M)
-                            max_n = max(max_n, K_or_N)
-                        elif name in ['C', 'output']:
-                            max_m = max(max_m, M)
-                            max_n = max(max_n, K_or_N)
-
-            K_aligned = align_up(max_k, 32)
-            Mp = pad_m(max_m)
-            N_aligned = align_up(max_n, 16)
-            H_aligned = align_up(max_h, 8)
-            C_aligned = align_up(max_c, 8)
-
-            # Allocate buffers
+            # Allocate buffers using tensor_info.size_bytes (computed by fix_tensor_sizes)
             buffers = {}
             for name, tensor_info in plan.tensors.items():
+                size = tensor_info.size_bytes
+                buf = self.device.alloc(size)
+                buffers[name] = buf
                 if tensor_info.is_input:
-                    if len(tensor_info.shape) == 2:
-                        if op_type == 'matmul' and name in ['A', 'input']:
-                            size = Mp * K_aligned * 2
-                        elif op_type == 'matmul' and name in ['B', 'W']:
-                            size = K_aligned * N_aligned * 2
-                            print(f"[Executor] Allocating weight buffer '{name}': K={K_aligned}, N={N_aligned}, size={size} bytes")
-                        elif op_type == 'elementwise':
-                            H, C = tensor_info.shape
-                            size = H_aligned * C * 2
-                        else:
-                            size = tensor_info.size_bytes
-                    elif len(tensor_info.shape) == 1:
-                        size = tensor_info.size_bytes
-                    else:
-                        size = tensor_info.size_bytes
-                    buf = self.device.alloc(size)
-                    buffers[name] = buf
-                    self._trace('ALLOC', f"'{name}'  input  {size}B  dma@0x{buf.dma_addr:x}")
-
+                    role = 'input'
                 elif tensor_info.is_output:
-                    if len(tensor_info.shape) == 2:
-                        if op_type == 'matmul':
-                            M, N = tensor_info.shape
-                            size = Mp * N_aligned * 4
-                            print(f"[Executor] Allocating output buffer '{name}': M={M}, N={N}, Mp={Mp}, N_aligned={N_aligned}, size={size} bytes")
-                        elif op_type == 'elementwise':
-                            H, C = tensor_info.shape
-                            size = H_aligned * C * 2
-                        else:
-                            size = tensor_info.size_bytes
-                    elif len(tensor_info.shape) == 1:
-                        size = tensor_info.size_bytes * 2
-                    else:
-                        size = tensor_info.size_bytes
-                    buf = self.device.alloc(size)
-                    buffers[name] = buf
-                    self._trace('ALLOC', f"'{name}'  output  {size}B  dma@0x{buf.dma_addr:x}")
-
+                    role = 'output'
                 else:
-                    # Intermediate tensor — allocated on device, no CPU transfer needed
-                    size = tensor_info.size_bytes
-                    buf = self.device.alloc(size)
-                    buffers[name] = buf
-                    self._trace('ALLOC', f"'{name}'  intermediate  {size}B  dma@0x{buf.dma_addr:x}")
+                    role = 'intermediate'
+                self._trace('ALLOC', f"'{name}'  {role}  {size}B  dma@0x{buf.dma_addr:x}")
 
             # Allocate RegCmd and task buffers
             regcmd_size = len(plan.regcmd_buffer)
             task_size = ctypes.sizeof(RknpuTask)
+            num_tasks = len(plan.tasks)
 
             regcmd_buf = self.device.alloc(regcmd_size)
-            task_buf = self.device.alloc(task_size, flags=MEM_TASK)
+            task_buf = self.device.alloc(num_tasks * task_size, flags=MEM_TASK)
             self._trace('ALLOC', f"regcmds  {regcmd_size}B  dma@0x{regcmd_buf.dma_addr:x}")
-            self._trace('ALLOC', f"task_struct  {task_size}B  dma@0x{task_buf.dma_addr:x}")
+            self._trace('ALLOC', f"task_structs  {num_tasks}×{task_size}B  dma@0x{task_buf.dma_addr:x}")
 
             # Prepare and scatter input data
             C2_in = 8
@@ -307,28 +247,32 @@ class Executor:
                 data = inputs[name].astype(np.float16)
                 buf = buffers[name]
 
-                if op_type == 'matmul' and len(data.shape) == 2:
-                    if name in ['A', 'input']:
-                        M, K = data.shape
-                        inp = buf.as_np(np.float16, count=Mp * K_aligned)
-                        _scatter_to_feature(inp, data, M, K, K_aligned, Mp, C2_in)
-                        self._trace('DMA →', f"'{name}'  scatter {M}×{K} FP16")
-                    elif name in ['B', 'W', 'weight']:
-                        K_weights, N_weights = data.shape
-                        pack_weights_fp16(buf, data, K_weights, N_weights)
-                        self._trace('DMA →', f"'{name}'  pack_weights {K_weights}×{N_weights} FP16")
-
-                elif op_type == 'elementwise':
+                if name in weight_tensors:
+                    # Weight tensor — pack using weight layout
+                    K_weights, N_weights = data.shape
+                    pack_weights_fp16(buf, data, K_weights, N_weights)
+                    self._trace('DMA →', f"'{name}'  pack_weights {K_weights}×{N_weights} FP16")
+                elif op_type == 'elementwise' or input_info.dtype == 'elementwise':
+                    # Elementwise input — scatter using feature_index
                     H, C = data.shape
+                    H_aligned = align_up(H, 8)
+                    C_aligned = C
                     C2 = 8
                     inp = buf.as_np(np.float16, count=H_aligned * C_aligned)
                     inp[:] = 0
-
                     h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
                     c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
                     idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
                     inp[idx] = data.ravel()
                     self._trace('DMA →', f"'{name}'  scatter {H}×{C} FP16 (elementwise)")
+                elif len(data.shape) == 2:
+                    # Matmul feature input — scatter using feature layout
+                    M, K = data.shape
+                    K_al = align_up(K, 32)
+                    Mp_local = pad_m(M)
+                    inp = buf.as_np(np.float16, count=Mp_local * K_al)
+                    _scatter_to_feature(inp, data, M, K, K_al, Mp_local, C2_in)
+                    self._trace('DMA →', f"'{name}'  scatter {M}×{K} FP16")
 
                 self.device.sync_to_device(buf)
 
@@ -351,6 +295,15 @@ class Executor:
                 for i in range(len(plan.tasks))
             )
 
+            # Legacy compat: compute global dimensions for N-tiling and single-task paths
+            max_m, max_n = 1, 1
+            for name, t in plan.tensors.items():
+                if t.is_output and len(t.shape) == 2:
+                    max_m = max(max_m, t.shape[0])
+                    max_n = max(max_n, t.shape[1])
+            Mp = pad_m(max_m)
+            N_aligned = align_up(max_n, 16)
+
             if has_ntile and len(plan.tasks) > 1:
                 # N-tiling: submit each task separately (like Rockchip/rknpu-py does)
                 print(f"[Executor] N-TILING detected: using {len(plan.tasks)} separate submissions")
@@ -358,8 +311,14 @@ class Executor:
                     plan, buffers, regcmd_buf, task_buf, addr_ranges,
                     op_type, Mp, N_aligned, C2_out
                 )
+            elif num_tasks > 1:
+                # Multi-task: single submission with PC chaining
+                print(f"[Executor] MULTI-TASK: {num_tasks} tasks in single submission")
+                outputs = self._execute_multi_task(
+                    plan, buffers, regcmd_buf, task_buf, addr_ranges
+                )
             else:
-                # Normal execution: single submission with PC chaining
+                # Single task submission
                 outputs = self._execute_single_submission(
                     plan, buffers, regcmd_buf, task_buf, addr_ranges,
                     op_type, Mp, N_aligned, C2_out
@@ -470,6 +429,138 @@ class Executor:
                 idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
                 gathered = npu_data[idx].reshape(H, C).astype(np.float32)
                 outputs[name] = gathered
+            else:
+                outputs[name] = buf.as_np(dtype=np.float32)
+
+        return outputs
+
+    def _execute_multi_task(self, plan, buffers, regcmd_buf, task_buf, addr_ranges):
+        """Execute multiple tasks in a single submission with PC chaining.
+
+        This is the multi-task path used for multi-op graphs (e.g., MLP).
+        All tasks share one regcmd buffer, PC chain links consecutive tasks,
+        and a single SUBMIT dispatches all tasks to the NPU.
+        """
+        from rknpu.compute import _gather_from_feature, _scatter_to_feature
+        from rknpu.layout import feature_index
+
+        def align_up(val, align):
+            return ((val + align - 1) // align) * align
+        def pad_m(M):
+            return M if M <= 1 else ((M + 3) // 4) * 4
+
+        num_tasks = len(plan.tasks)
+        task_size = ctypes.sizeof(RknpuTask)
+
+        # 1. Patch RegCmds with actual DMA addresses
+        regcmds = []
+        for i in range(0, len(plan.regcmd_buffer), 8):
+            raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
+            raw = _patch_regcmd_value(raw, addr_ranges)
+            regcmds.append(raw)
+        self._trace('PATCH', f"{len(regcmds)} regcmds patched")
+
+        # 2. Write all patched regcmds to device
+        regcmd_array = regcmd_buf.as_np(np.uint64, count=len(regcmds))
+        regcmd_array[:] = regcmds
+        self.device.sync_to_device(regcmd_buf)
+        self._trace('PATCH', f"{len(regcmds)} regcmds patched + uploaded")
+
+        # 3. Zero output and intermediate buffers
+        for name, t in plan.tensors.items():
+            if not t.is_input and name in buffers:
+                buffers[name].zero()
+                self.device.sync_to_device(buffers[name])
+                self._trace('ZERO', f"'{name}'  zeroed + synced  {buffers[name].size}B")
+
+        # 4. Submit tasks one at a time (sequential single submissions)
+        # Each task gets its own submission — the driver manages sequencing.
+        # After tasks with intermediate FP32 outputs, do CPU-side FP32→FP16 conversion.
+        intermediate_fp32 = plan.metadata.get('intermediate_fp32_outputs', {})
+        C2_out = 4  # FP32 output channel group size
+        C2_in = 8   # FP16 input channel group size
+
+        for i, hw_task in enumerate(plan.tasks):
+            meta = plan.metadata.get(f'task_{i}', {})
+            offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
+
+            task_struct = RknpuTask()
+            task_struct.enable_mask = hw_task.enable_mask
+            task_struct.int_mask = hw_task.int_mask
+            task_struct.int_clear = hw_task.int_clear
+            task_struct.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
+            task_struct.regcmd_addr = regcmd_buf.dma_addr + offset * 8
+
+            task_buf.write_bytes(bytes(task_struct), offset=0)  # reuse slot 0
+            self.device.sync_to_device(task_buf)
+
+            self._trace('SUBMIT', f"task_{i}  enable=0x{hw_task.enable_mask:04x}  "
+                        f"regcmds={len(hw_task.regcmds)}  regcmd_addr=0x{task_struct.regcmd_addr:x}")
+            elapsed = self.device.submit(task_buf, core_mask=self.core_mask,
+                                         num_tasks=1, task_start=0)
+            self._trace('', f"         task_{i} elapsed={elapsed}ms")
+            print(f"[Executor] Task {i} completed in {elapsed}ms")
+
+            # CPU-side FP32→FP16 conversion for intermediate outputs
+            if i in intermediate_fp32:
+                tensor_name = intermediate_fp32[i]
+                tensor_info = plan.tensors[tensor_name]
+                buf = buffers[tensor_name]
+                M_inter, N_inter = tensor_info.shape
+                Mp_inter = pad_m(M_inter)
+                N_al_inter = align_up(N_inter, 16)
+
+                # Read back FP32 output
+                self.device.sync_from_device(buf)
+                fp32_data = buf.as_np(np.float32, count=Mp_inter * N_al_inter)
+                gathered = _gather_from_feature(fp32_data, M_inter, N_inter,
+                                                 N_al_inter, Mp_inter, C2_out)
+
+                # Convert to FP16 and scatter in FP16 feature layout
+                fp16_data = gathered.astype(np.float16)
+                inp = buf.as_np(np.float16, count=Mp_inter * align_up(N_inter, 32))
+                inp[:] = 0
+                _scatter_to_feature(inp, fp16_data, M_inter, N_inter,
+                                    align_up(N_inter, 32), Mp_inter, C2_in)
+                self.device.sync_to_device(buf)
+                self._trace('CVT', f"'{tensor_name}'  FP32→FP16  {M_inter}×{N_inter}")
+
+        # Trace intermediates
+        for name, t in plan.tensors.items():
+            if not t.is_input and not t.is_output:
+                self._trace(' ····', f"'{name}'  intermediate — converted on CPU")
+
+        # 7. Gather output data (only graph outputs, not intermediates)
+        matmul_outputs = plan.metadata.get('matmul_outputs', set())
+        outputs = {}
+        for output_info in plan.outputs:
+            name = output_info.name
+            if name not in buffers:
+                continue
+
+            buf = buffers[name]
+            self.device.sync_from_device(buf)
+
+            if len(output_info.shape) == 2:
+                M, N = output_info.shape
+                Mp_local = pad_m(M)
+                N_al = align_up(N, 16)
+
+                if name in matmul_outputs:
+                    # Matmul output: FP32 accumulation in C2=4 layout
+                    out = buf.as_np(np.float32, count=Mp_local * N_al)
+                    outputs[name] = _gather_from_feature(out, M, N, N_al, Mp_local, C2_out)
+                else:
+                    # Elementwise output: FP16 in C2=8 layout
+                    C2 = 8
+                    H_al = align_up(M, 8)
+                    npu_data = buf.as_np(np.float16, count=H_al * N)
+                    h_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
+                    c_vals = np.arange(N, dtype=np.intp).reshape(1, N)
+                    idx = feature_index(H_al, 1, N, C2, h_vals + 1, 1, c_vals + 1).ravel()
+                    outputs[name] = npu_data[idx].reshape(M, N).astype(np.float32)
+
+                self._trace('DMA ←', f"'{name}'  gather {output_info.shape}  {buf.size}B")
             else:
                 outputs[name] = buf.as_np(dtype=np.float32)
 

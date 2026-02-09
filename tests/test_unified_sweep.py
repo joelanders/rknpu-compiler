@@ -283,7 +283,6 @@ class TestElementwise:
 class TestCombined:
     """Multi-operation graphs on real hardware."""
 
-    @pytest.mark.xfail(reason="intermediate FP32→FP16 conversion not yet implemented", strict=False)
     def test_mlp_2layer(self):
         """matmul+relu -> matmul"""
         M, K1, K2, N = 4, 64, 128, 32

@@ -182,6 +182,24 @@ class ExecPlanBuilder:
 
         plan = ExecPlan(base_addr=self.base_addr)
 
+        # Mark intermediate matmul outputs for fp32→fp16 conversion
+        # and collect weight tensor names
+        weight_tensors = set()
+        intermediate_fp32_outputs = {}  # task_index → output_tensor_name
+        for task_idx, abstract_task in enumerate(npu_graph.tasks):
+            if isinstance(abstract_task, AbstractMatmulTask):
+                # Second input is always the weight tensor
+                if len(abstract_task.inputs) >= 2:
+                    weight_tensors.add(abstract_task.inputs[1].name)
+                # If output is not a graph output, it's intermediate
+                if abstract_task.outputs:
+                    out_name = abstract_task.outputs[0].name
+                    if out_name not in npu_graph.outputs:
+                        abstract_task.output_fp16 = True
+                        intermediate_fp32_outputs[task_idx] = out_name
+        plan.metadata['weight_tensors'] = weight_tensors
+        plan.metadata['intermediate_fp32_outputs'] = intermediate_fp32_outputs
+
         # Register tensor metadata from graph inputs/outputs
         registered = set()
         for tensor_name in npu_graph.inputs:
@@ -200,6 +218,14 @@ class ExecPlanBuilder:
                 if handle.name not in registered and handle.dma_addr is not None:
                     plan._add_tensor(handle, is_input=False, is_output=False)
                     registered.add(handle.name)
+
+        # Track which output tensors come from matmul (FP32) vs elementwise (FP16)
+        matmul_outputs = set()
+        for abstract_task in npu_graph.tasks:
+            if isinstance(abstract_task, AbstractMatmulTask):
+                for out_handle in abstract_task.outputs:
+                    matmul_outputs.add(out_handle.name)
+        plan.metadata['matmul_outputs'] = matmul_outputs
 
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):

@@ -310,7 +310,8 @@ def pad_m(M: int) -> int:
 
 def fill_matmul_descriptors(M: int, K: int, N: int,
                             input_dma: int, weights_dma: int, output_dma: int,
-                            relu: bool, pc: PrecisionConfig):
+                            relu: bool, pc: PrecisionConfig,
+                            output_fp16: bool = False):
     """Compute CNA/CORE/DPU descriptors for a matmul task.
 
     Returns (cna, core, dpu) or raises ValueError on CBUF overflow.
@@ -418,13 +419,17 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
     dpu.bs_relu_bypass = 0 if relu else 1
     dpu.out_cvt_scale = 1
 
+    # NOTE: output_fp16 flag is tracked but not applied in hardware registers.
+    # Hardware fp32tofp16 (size_e=1, fp32tofp16_en=1) causes timeout on FP16
+    # FC/matmul for unknown reasons. Software FP32→FP16 conversion is done in
+    # the executor between tasks instead.
     dpu.size_e_2 = pc.size_e
     dpu.size_e_1 = pc.size_e
     dpu.size_e_0 = pc.size_e
+    dpu.surf_add = dpu.dst_surf_stride * pc.surf_multiplier
     dpu.width_wdma = core.dataout_width
     dpu.height_wdma = core.dataout_height
     dpu.channel_wdma = core.dataout_channel
-    dpu.surf_add = dpu.dst_surf_stride * pc.surf_multiplier
 
     return cna, core, dpu
 
@@ -965,7 +970,8 @@ class RegCmdGenerator:
         cna, core, dpu = fill_matmul_descriptors(
             M_actual, K_aligned, N_aligned,
             input_dma, weights_dma, output_dma,
-            task.relu, pc
+            task.relu, pc,
+            output_fp16=getattr(task, 'output_fp16', False),
         )
 
         # Debug: Print key descriptor fields for N-tiled tasks

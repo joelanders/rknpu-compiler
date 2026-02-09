@@ -329,5 +329,368 @@ class TestAllocator:
         assert C.is_allocated
 
 
+class TestIntermediateBuffers:
+    """Tests for intermediate tensor handling in multi-task pipelines.
+
+    When task 0's output feeds into task 1's input, the shared tensor is
+    an "intermediate" — it must be allocated on device but never transferred
+    to/from the CPU.  The allocator must:
+      - keep it alive between the producer and consumer tasks
+      - not let its buffer overlap with anything else that's live
+      - recycle its buffer once it's dead
+    """
+
+    @staticmethod
+    def _ranges_overlap(addr1, size1, addr2, size2):
+        """Check if two (addr, size) ranges overlap."""
+        return addr1 < addr2 + size2 and addr2 < addr1 + size1
+
+    # -- MLP pipeline (matmul → matmul) ------------------------------------
+
+    def test_mlp_intermediate_allocated_and_live(self):
+        """matmul(input, W1) → hidden → matmul(hidden, W2) → output.
+
+        'hidden' is the intermediate.  Verify it gets allocated and its
+        liveness spans both tasks.
+        """
+        graph = NpuGraph()
+
+        inp = TensorHandle(name="input", shape=(4, 64), dtype="float16", size_bytes=512)
+        W1  = TensorHandle(name="W1", shape=(64, 128), dtype="float16", size_bytes=16384)
+        hid = TensorHandle(name="hidden", shape=(4, 128), dtype="float32", size_bytes=2048)
+        W2  = TensorHandle(name="W2", shape=(128, 32), dtype="float16", size_bytes=8192)
+        out = TensorHandle(name="output", shape=(4, 32), dtype="float32", size_bytes=512)
+
+        for t in [inp, W1, hid, W2, out]:
+            graph.add_tensor(t)
+
+        task0 = AbstractMatmulTask(op_name="layer1", M=4, K=64, N=128)
+        task0.inputs = [inp, W1]
+        task0.outputs = [hid]
+
+        task1 = AbstractMatmulTask(op_name="layer2", M=4, K=128, N=32)
+        task1.inputs = [hid, W2]
+        task1.outputs = [out]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        allocator = Allocator(base_addr=0x10000000)
+        allocator.allocate(graph)
+
+        # hidden must be allocated
+        assert hid.is_allocated
+
+        # hidden lives from task0 (producer) through task1 (consumer)
+        assert hid.first_use == task0
+        assert hid.last_use == task1
+
+    def test_mlp_intermediate_no_overlap(self):
+        """In the MLP pipeline, hidden must not overlap any buffer that's
+        live at the same time.
+
+        During task0: inp, W1, hidden are all live.
+        During task1: hidden, W2, output are all live.
+        """
+        graph = NpuGraph()
+
+        inp = TensorHandle(name="input", shape=(4, 64), dtype="float16", size_bytes=512)
+        W1  = TensorHandle(name="W1", shape=(64, 128), dtype="float16", size_bytes=16384)
+        hid = TensorHandle(name="hidden", shape=(4, 128), dtype="float32", size_bytes=2048)
+        W2  = TensorHandle(name="W2", shape=(128, 32), dtype="float16", size_bytes=8192)
+        out = TensorHandle(name="output", shape=(4, 32), dtype="float32", size_bytes=512)
+
+        for t in [inp, W1, hid, W2, out]:
+            graph.add_tensor(t)
+
+        task0 = AbstractMatmulTask(op_name="layer1", M=4, K=64, N=128)
+        task0.inputs = [inp, W1]
+        task0.outputs = [hid]
+
+        task1 = AbstractMatmulTask(op_name="layer2", M=4, K=128, N=32)
+        task1.inputs = [hid, W2]
+        task1.outputs = [out]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        allocator = Allocator(base_addr=0x10000000)
+        allocator.allocate(graph)
+
+        # Buffers live during task0: inp, W1, hidden
+        for a, b in [(inp, W1), (inp, hid), (W1, hid)]:
+            assert not self._ranges_overlap(
+                a.dma_addr, a.size_bytes, b.dma_addr, b.size_bytes
+            ), f"overlap: {a.name} and {b.name}"
+
+        # Buffers live during task1: hidden, W2, output
+        for a, b in [(hid, W2), (hid, out), (W2, out)]:
+            assert not self._ranges_overlap(
+                a.dma_addr, a.size_bytes, b.dma_addr, b.size_bytes
+            ), f"overlap: {a.name} and {b.name}"
+
+    def test_mlp_dead_inputs_reused(self):
+        """After task0, inp and W1 are dead.  W2 and output should
+        reuse their buffers to save memory."""
+        graph = NpuGraph()
+
+        inp = TensorHandle(name="input", shape=(4, 64), dtype="float16", size_bytes=512)
+        W1  = TensorHandle(name="W1", shape=(64, 128), dtype="float16", size_bytes=16384)
+        hid = TensorHandle(name="hidden", shape=(4, 128), dtype="float32", size_bytes=2048)
+        W2  = TensorHandle(name="W2", shape=(128, 32), dtype="float16", size_bytes=8192)
+        out = TensorHandle(name="output", shape=(4, 32), dtype="float32", size_bytes=512)
+
+        for t in [inp, W1, hid, W2, out]:
+            graph.add_tensor(t)
+
+        task0 = AbstractMatmulTask(op_name="layer1", M=4, K=64, N=128)
+        task0.inputs = [inp, W1]
+        task0.outputs = [hid]
+
+        task1 = AbstractMatmulTask(op_name="layer2", M=4, K=128, N=32)
+        task1.inputs = [hid, W2]
+        task1.outputs = [out]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        allocator = Allocator(base_addr=0x10000000)
+        allocator.allocate(graph)
+
+        # Peak memory should be inp + W1 + hidden (the task0 working set),
+        # NOT inp + W1 + hidden + W2 + output (everything at once).
+        peak = allocator.current_addr - allocator.base_addr
+        no_reuse_total = 512 + 16384 + 2048 + 8192 + 512
+        assert peak < no_reuse_total, (
+            f"expected buffer reuse: peak={peak} should be < {no_reuse_total}"
+        )
+
+    # -- Three-stage pipeline ----------------------------------------------
+
+    def test_three_stage_pipeline(self):
+        """A → task0 → B → task1 → C → task2 → D.
+
+        B and C are both intermediates.  After B dies (task1), its buffer
+        should be recyclable for D.
+        """
+        graph = NpuGraph()
+
+        A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
+        B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
+        C = TensorHandle(name="C", shape=(1, 64), dtype="float16", size_bytes=128)
+        D = TensorHandle(name="D", shape=(1, 64), dtype="float16", size_bytes=128)
+
+        for t in [A, B, C, D]:
+            graph.add_tensor(t)
+
+        task0 = AbstractElementwiseTask(op_name="op0", op_type="Add", n_inputs=2, shape=(1, 64))
+        task0.inputs = [A, A]
+        task0.outputs = [B]
+
+        task1 = AbstractElementwiseTask(op_name="op1", op_type="Add", n_inputs=2, shape=(1, 64))
+        task1.inputs = [B, B]
+        task1.outputs = [C]
+
+        task2 = AbstractElementwiseTask(op_name="op2", op_type="Add", n_inputs=2, shape=(1, 64))
+        task2.inputs = [C, C]
+        task2.outputs = [D]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+        graph.add_task(task2)
+
+        allocator = Allocator(base_addr=0x10000000)
+        allocator.allocate(graph)
+
+        # Liveness
+        assert B.first_use == task0 and B.last_use == task1  # intermediate
+        assert C.first_use == task1 and C.last_use == task2  # intermediate
+
+        # D should reuse B's buffer (B is dead after task1)
+        assert D.dma_addr == B.dma_addr, (
+            f"D should reuse B's buffer: D@0x{D.dma_addr:x} != B@0x{B.dma_addr:x}"
+        )
+
+        # Only 2 buffers worth of space needed (not 4)
+        peak = allocator.current_addr - allocator.base_addr
+        assert peak == 256  # A + B, then C reuses A, D reuses B
+
+    # -- Shared handle identity --------------------------------------------
+
+    def test_same_handle_not_double_allocated(self):
+        """The same TensorHandle object appears as output of task0 and
+        input of task1.  The allocator must allocate it exactly once."""
+        graph = NpuGraph()
+
+        A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
+        B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
+        C = TensorHandle(name="C", shape=(1, 64), dtype="float16", size_bytes=128)
+
+        for t in [A, B, C]:
+            graph.add_tensor(t)
+
+        task0 = AbstractElementwiseTask(op_name="op0", op_type="Sigmoid", n_inputs=1, shape=(1, 64))
+        task0.inputs = [A]
+        task0.outputs = [B]
+
+        task1 = AbstractElementwiseTask(op_name="op1", op_type="Tanh", n_inputs=1, shape=(1, 64))
+        task1.inputs = [B]   # same B object
+        task1.outputs = [C]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        allocator = Allocator(base_addr=0x10000000)
+        allocator.allocate(graph)
+
+        # B is allocated once.  It must have a single address.
+        assert B.is_allocated
+        assert B.dma_addr is not None
+
+        # B must not share with A (both live during task0)
+        assert B.dma_addr != A.dma_addr
+
+        # Peak is A + B (128 + 128), since C reuses A
+        peak = allocator.current_addr - allocator.base_addr
+        assert peak == 256
+
+
+class TestExecPlanIntermediateRegistration:
+    """Tests that ExecPlanBuilder correctly registers intermediate tensors."""
+
+    def test_intermediate_marked_correctly(self):
+        """In a two-task pipeline, the shared tensor should be registered
+        in the ExecPlan as neither input nor output."""
+        from npu.npu import Allocator, RegCmdGenerator
+        from npu.runtime import ExecPlanBuilder
+
+        graph = NpuGraph()
+
+        A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
+        X = TensorHandle(name="X", shape=(1, 64), dtype="float16", size_bytes=128)
+        B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
+        C = TensorHandle(name="C", shape=(1, 64), dtype="float16", size_bytes=128)
+
+        for t in [A, X, B, C]:
+            graph.add_tensor(t)
+        graph.set_inputs(["A", "X"])
+        graph.set_outputs(["C"])
+
+        task0 = AbstractElementwiseTask(op_name="op0", op_type="Add", n_inputs=2, shape=(1, 64))
+        task0.inputs = [A, X]
+        task0.outputs = [B]
+
+        task1 = AbstractElementwiseTask(op_name="op1", op_type="Add", n_inputs=2, shape=(1, 64))
+        task1.inputs = [B, X]
+        task1.outputs = [C]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        Allocator().allocate(graph)
+        plan = ExecPlanBuilder().build(graph, RegCmdGenerator())
+
+        # A and X are graph inputs
+        assert plan.tensors["A"].is_input is True
+        assert plan.tensors["X"].is_input is True
+
+        # C is a graph output
+        assert plan.tensors["C"].is_output is True
+
+        # B is intermediate — neither input nor output
+        assert "B" in plan.tensors, "intermediate 'B' must be registered in the plan"
+        assert plan.tensors["B"].is_input is False
+        assert plan.tensors["B"].is_output is False
+
+    def test_mlp_intermediate_in_plan(self):
+        """MLP pipeline: hidden must appear in the exec plan as intermediate."""
+        from npu.npu import Allocator, RegCmdGenerator
+        from npu.runtime import ExecPlanBuilder
+
+        graph = NpuGraph()
+
+        inp = TensorHandle(name="input", shape=(4, 64), dtype="float16", size_bytes=512)
+        W1  = TensorHandle(name="W1", shape=(64, 128), dtype="float16", size_bytes=16384)
+        hid = TensorHandle(name="hidden", shape=(4, 128), dtype="float32", size_bytes=2048)
+        W2  = TensorHandle(name="W2", shape=(128, 32), dtype="float16", size_bytes=8192)
+        out = TensorHandle(name="output", shape=(4, 32), dtype="float32", size_bytes=512)
+
+        for t in [inp, W1, hid, W2, out]:
+            graph.add_tensor(t)
+        graph.set_inputs(["input", "W1", "W2"])
+        graph.set_outputs(["output"])
+
+        task0 = AbstractMatmulTask(op_name="layer1", M=4, K=64, N=128)
+        task0.inputs = [inp, W1]
+        task0.outputs = [hid]
+
+        task1 = AbstractMatmulTask(op_name="layer2", M=4, K=128, N=32)
+        task1.inputs = [hid, W2]
+        task1.outputs = [out]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        Allocator().allocate(graph)
+        plan = ExecPlanBuilder().build(graph, RegCmdGenerator())
+
+        # Graph inputs
+        assert plan.tensors["input"].is_input is True
+        assert plan.tensors["W1"].is_input is True
+        assert plan.tensors["W2"].is_input is True
+
+        # Graph output
+        assert plan.tensors["output"].is_output is True
+
+        # Intermediate
+        assert "hidden" in plan.tensors
+        assert plan.tensors["hidden"].is_input is False
+        assert plan.tensors["hidden"].is_output is False
+
+        # hidden has a valid DMA address from the allocator
+        assert plan.tensors["hidden"].dma_addr is not None
+
+    def test_intermediate_has_addr_for_patching(self):
+        """The intermediate's allocator address must be present in the plan
+        so the executor can include it in the DMA address map for regcmd
+        patching.  Without this, regcmds referencing the intermediate
+        would contain stale allocator addresses."""
+        from npu.npu import Allocator, RegCmdGenerator
+        from npu.runtime import ExecPlanBuilder
+
+        graph = NpuGraph()
+
+        A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
+        X = TensorHandle(name="X", shape=(1, 64), dtype="float16", size_bytes=128)
+        B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=128)
+        C = TensorHandle(name="C", shape=(1, 64), dtype="float16", size_bytes=128)
+
+        for t in [A, X, B, C]:
+            graph.add_tensor(t)
+        graph.set_inputs(["A", "X"])
+        graph.set_outputs(["C"])
+
+        task0 = AbstractElementwiseTask(op_name="op0", op_type="Add", n_inputs=2, shape=(1, 64))
+        task0.inputs = [A, X]
+        task0.outputs = [B]
+
+        task1 = AbstractElementwiseTask(op_name="op1", op_type="Add", n_inputs=2, shape=(1, 64))
+        task1.inputs = [B, X]
+        task1.outputs = [C]
+
+        graph.add_task(task0)
+        graph.add_task(task1)
+
+        Allocator().allocate(graph)
+        plan = ExecPlanBuilder().build(graph, RegCmdGenerator())
+
+        # Every tensor in the plan (including intermediates) must have a
+        # dma_addr so the executor can build the address map
+        for name, tensor_info in plan.tensors.items():
+            assert tensor_info.dma_addr is not None, (
+                f"tensor '{name}' has no dma_addr — regcmd patching will miss it"
+            )
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

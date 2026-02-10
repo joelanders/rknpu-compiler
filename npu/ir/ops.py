@@ -98,10 +98,13 @@ class MatmulOp(Op):
     C: Tensor
     relu: bool = False
     precision: str = Precision.FP16
+    bias: Tensor | None = None
 
     def __post_init__(self):
-        # Call parent init with our attributes
-        Op.__init__(self, self.name, [self.A, self.B], [self.C])
+        inputs = [self.A, self.B]
+        if self.bias is not None:
+            inputs.append(self.bias)
+        Op.__init__(self, self.name, inputs, [self.C])
 
     @property
     def M(self) -> int:
@@ -122,16 +125,16 @@ class MatmulOp(Op):
         """Lower to AbstractMatmulTask(s).
 
         Returns a single task for N <= 8192, or multiple tasks for N > 8192
-        (N-tiling required).
+        (N-tiling required). When bias is set, appends an EW Add task.
         """
-        from npu.npu.abstract import AbstractMatmulTask
+        from npu.npu.abstract import AbstractMatmulTask, AbstractElementwiseTask
 
         # NPU_MAX_N_PER_SUBMIT = 8192 (from rknpu-py hardware limits)
         MAX_N_PER_TILE = 8192
 
         # Single task case: N <= 8192
         if self.N <= MAX_N_PER_TILE:
-            return AbstractMatmulTask(
+            compute_task = AbstractMatmulTask(
                 op_name=self.name,
                 M=self.M,
                 K=self.K,
@@ -142,35 +145,51 @@ class MatmulOp(Op):
                 is_ntile=False,
                 n_offset=0,
             )
+            tasks = [compute_task]
+        else:
+            # N-tiling case: N > 8192 - create multiple tasks
+            tasks = []
+            n_offset = 0
+            tile_idx = 0
 
-        # N-tiling case: N > 8192 - create multiple tasks
-        tasks = []
-        n_offset = 0
-        tile_idx = 0
+            while n_offset < self.N:
+                # Calculate tile size (max 8192)
+                N_tile = min(self.N - n_offset, MAX_N_PER_TILE)
 
-        while n_offset < self.N:
-            # Calculate tile size (max 8192)
-            N_tile = min(self.N - n_offset, MAX_N_PER_TILE)
+                # Create task for this tile
+                task = AbstractMatmulTask(
+                    op_name=f"{self.name}_tile{tile_idx}",
+                    M=self.M,
+                    K=self.K,
+                    N=self.N,  # Original full N
+                    precision=self.precision,
+                    relu=self.relu,
+                    N_tile=N_tile,
+                    is_ntile=True,
+                    n_offset=n_offset,
+                )
+                tasks.append(task)
 
-            # Create task for this tile
-            task = AbstractMatmulTask(
-                op_name=f"{self.name}_tile{tile_idx}",
-                M=self.M,
-                K=self.K,
-                N=self.N,  # Original full N
-                precision=self.precision,
-                relu=self.relu,
-                N_tile=N_tile,
-                is_ntile=True,
-                n_offset=n_offset,
+                # Move to next tile
+                n_offset += N_tile
+                tile_idx += 1
+
+        # Bias addition task (EW Add in-place)
+        if self.bias is not None:
+            bias_task = AbstractElementwiseTask(
+                op_name=f"{self.name}_bias",
+                op_type="Add",
+                n_inputs=2,
+                shape=self.C.shape,
             )
-            tasks.append(task)
+            # Annotate with per-task tensor connections for the lowering pass.
+            # The bias EW task reads from the compute output and the bias vector,
+            # and writes back to the compute output (in-place).
+            bias_task._ir_inputs = [self.C, self.bias]
+            bias_task._ir_outputs = [self.C]
+            tasks.append(bias_task)
 
-            # Move to next tile
-            n_offset += N_tile
-            tile_idx += 1
-
-        return tasks
+        return tasks if len(tasks) > 1 else tasks[0]
 
     def __repr__(self) -> str:
         """String representation with dimensions."""
@@ -392,13 +411,17 @@ class Conv2DOp(Op):
     strides: tuple[int, int]
     padding: str
     relu: bool = False
+    bias: Tensor | None = None
 
     def __post_init__(self):
-        Op.__init__(self, self.name, [self.input, self.weight], [self.output])
+        inputs = [self.input, self.weight]
+        if self.bias is not None:
+            inputs.append(self.bias)
+        Op.__init__(self, self.name, inputs, [self.output])
 
-    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        """Lower to AbstractConv2DTask."""
-        from npu.npu.abstract import AbstractConv2DTask
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        """Lower to AbstractConv2DTask, optionally followed by bias EW task."""
+        from npu.npu.abstract import AbstractConv2DTask, AbstractElementwiseTask
 
         # Extract dimensions from tensor shapes
         # Input: [H, W, C]
@@ -412,7 +435,7 @@ class Conv2DOp(Op):
         kH, kW = self.kernel_size
         stride = self.strides[0]  # must be equal
 
-        return AbstractConv2DTask(
+        compute_task = AbstractConv2DTask(
             op_name=self.name,
             C=C,
             H=H,
@@ -424,6 +447,21 @@ class Conv2DOp(Op):
             padding=0,
             relu=self.relu,
         )
+
+        if self.bias is None:
+            return compute_task
+
+        # Bias addition task (EW Add in-place)
+        bias_task = AbstractElementwiseTask(
+            op_name=f"{self.name}_bias",
+            op_type="Add",
+            n_inputs=2,
+            shape=self.output.shape,
+        )
+        # Per-task tensor connections for the lowering pass
+        bias_task._ir_inputs = [self.output, self.bias]
+        bias_task._ir_outputs = [self.output]
+        return [compute_task, bias_task]
 
 
 # =============================================================================

@@ -31,8 +31,13 @@ class LoweringPass:
         Returns:
             NpuGraph with AbstractTasks
         """
+        from npu.ir.fusion import FusionPass
+
         if config is None:
             config = {}
+
+        # Run fusion pass before lowering
+        FusionPass().run(op_graph)
 
         # Create empty NPU graph
         npu_graph = NpuGraph()
@@ -56,8 +61,14 @@ class LoweringPass:
 
             # Connect TensorHandles and add each task to graph
             for task in tasks:
-                # Connect TensorHandles to task
-                self._connect_tensor_handles(op, task, ctx)
+                # Tasks with _ir_inputs/_ir_outputs use per-task tensor connections
+                # (e.g., bias EW tasks need different tensors than the compute task)
+                if hasattr(task, '_ir_inputs'):
+                    self._connect_tensor_handles_explicit(
+                        task, task._ir_inputs, task._ir_outputs, ctx,
+                    )
+                else:
+                    self._connect_tensor_handles(op, task, ctx)
 
                 # Add task to graph
                 ctx.add_task(task)
@@ -66,6 +77,33 @@ class LoweringPass:
         self._mark_inputs_outputs(op_graph, npu_graph, ctx)
 
         return npu_graph
+
+    def _connect_tensor_handles_explicit(
+        self,
+        task,
+        ir_inputs: list,
+        ir_outputs: list,
+        ctx: LoweringContext,
+    ) -> None:
+        """Connect specific IR tensors to a task's handles.
+
+        Used when a task carries its own tensor lists (e.g., bias EW tasks).
+        """
+        from npu.npu.abstract import AbstractElementwiseTask, AbstractMatmulTask, AbstractConv2DTask
+
+        for tensor in ir_inputs:
+            handle = ctx.get_or_create_handle(tensor)
+            task.inputs.append(handle)
+        for tensor in ir_outputs:
+            handle = ctx.get_or_create_handle(tensor)
+            task.outputs.append(handle)
+
+        if isinstance(task, AbstractElementwiseTask):
+            task.fix_tensor_sizes()
+        elif isinstance(task, AbstractMatmulTask):
+            task.fix_tensor_sizes()
+        elif isinstance(task, AbstractConv2DTask):
+            task.fix_tensor_sizes()
 
     def _connect_tensor_handles(
         self,

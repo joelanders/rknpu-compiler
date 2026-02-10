@@ -371,6 +371,11 @@ class AbstractConv2DTask(AbstractTask):
     inputs: list['TensorHandle'] = None
     outputs: list['TensorHandle'] = None
 
+    # M-tiling (spatial tiling along H)
+    is_mtile: bool = False
+    m_offset: int = 0               # offset in linearized M dimension (= h_start * W_out)
+    H_tile_out: int | None = None   # output rows for this tile (None = use full H_out)
+
     def __post_init__(self):
         AbstractTask.__init__(
             self,
@@ -392,6 +397,29 @@ class AbstractConv2DTask(AbstractTask):
     def M(self) -> int:
         """Output spatial size: H_out * W_out."""
         return self.H_out * self.W_out
+
+    @property
+    def H_out_effective(self) -> int:
+        """H_out for this tile (or full H_out if not tiled)."""
+        return self.H_tile_out if self.H_tile_out is not None else self.H_out
+
+    @property
+    def M_effective(self) -> int:
+        """M for this tile."""
+        return self.H_out_effective * self.W_out
+
+    @property
+    def M_padded_effective(self) -> int:
+        """M_padded for this tile."""
+        M = self.M_effective
+        return M if M <= 1 else ((M + 3) // 4) * 4
+
+    @property
+    def M_tile(self) -> int | None:
+        """M tile size for compatibility with exec_plan metadata extraction."""
+        if self.H_tile_out is not None:
+            return self.H_tile_out * self.W_out
+        return None
 
     @property
     def C_aligned(self) -> int:

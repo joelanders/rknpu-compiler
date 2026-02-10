@@ -443,11 +443,9 @@ _MOBILENET_LAYERS = [
     # (layer_idx, onnx_name, H, W, C, N, num_tasks)
     # Layers 3 & 6 need spatial (M) tiling: M=H*W exceeds 1023 CBUF limit
     pytest.param(3,  "Conv_5",  112, 112,  16,   96, 7,
-                 id="mnet_L03_Conv5_C16_N96_112x112",
-                 marks=pytest.mark.xfail(reason="needs M-tiling: M=12544 > 1023")),
+                 id="mnet_L03_Conv5_C16_N96_112x112"),
     pytest.param(6,  "Conv_10",  56,  56,  24,  144, 4,
-                 id="mnet_L06_Conv10_C24_N144_56x56",
-                 marks=pytest.mark.xfail(reason="needs M-tiling: M=3136 > 1023")),
+                 id="mnet_L06_Conv10_C24_N144_56x56"),
     pytest.param(12, "Conv_21",  28,  28,  32,  192, 3, id="mnet_L12_Conv21_C32_N192_28x28"),
     pytest.param(21, "Conv_38",  14,  14,  64,  384, 3, id="mnet_L21_Conv38_C64_N384_14x14"),
     pytest.param(33, "Conv_61",  14,  14,  96,  576, 3, id="mnet_L33_Conv61_C96_N576_14x14"),
@@ -554,6 +552,41 @@ class TestMobileNetV2Layers:
         assert not mismatches, (
             f"{onnx_name} bias register mismatches vs official trace:\n"
             + "\n".join(mismatches))
+
+
+# ===================================================================
+# Phase 7: M-tiling (spatial tiling along H)
+# ===================================================================
+
+@pytest.mark.hw
+class TestConvMode0MTiling:
+    """M-tiling tests for large spatial dimensions."""
+
+    def test_mtile_baseline_28x28(self):
+        """28x28 (M=784, no tiling needed) — baseline."""
+        npu_out, ref = compile_and_run_bias(
+            H=28, W=28, C=32, N=192, kH=1, kW=1, stride=1, relu=True)
+        _assert_close(npu_out, ref, "mtile_28x28", atol=_conv2d_atol(32, 1, 1))
+
+    def test_mtile_56x56(self):
+        """56x56 (M=3136, requires M-tiling)."""
+        npu_out, ref = compile_and_run_bias(
+            H=56, W=56, C=24, N=144, kH=1, kW=1, stride=1, relu=True)
+        _assert_close(npu_out, ref, "mtile_56x56", atol=_conv2d_atol(24, 1, 1))
+
+    def test_mtile_112x112(self):
+        """112x112 (M=12544, requires M-tiling)."""
+        npu_out, ref = compile_and_run_bias(
+            H=112, W=112, C=16, N=96, kH=1, kW=1, stride=1, relu=True)
+        _assert_close(npu_out, ref, "mtile_112x112", atol=_conv2d_atol(16, 1, 1))
+
+    def test_mtile_no_bias(self):
+        """56x56 M-tiling without bias."""
+        npu_out, ref = compile_and_run(
+            H=56, W=56, C=24, N=144, kH=1, kW=1, stride=1, relu=False)
+        # Large spatial (3136 outputs × 144 channels) — wider tolerance for
+        # statistical tail of FP16 accumulation across many output positions
+        _assert_close(npu_out, ref, "mtile_no_bias", atol=_conv2d_atol(24, 1, 1) * 1.5)
 
 
 if __name__ == '__main__':

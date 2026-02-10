@@ -458,6 +458,8 @@ def fill_conv_mode0_descriptors(
     relu: bool = False, clip_max: float = 0.0,
     has_bias: bool = False, bias_dma: int = 0,
     groups: int = 1,
+    H_tile_out: int | None = None,
+    m_offset: int = 0,
 ):
     """Compute CNA/CORE/DPU descriptors for Mode 0 convolution.
 
@@ -478,7 +480,12 @@ def fill_conv_mode0_descriptors(
     # Output spatial dimensions (with padding)
     H_out = (H + pad_top + pad_bottom - kH) // stride + 1
     W_out = (W + pad_left + pad_right - kW) // stride + 1
-    M = H_out * W_out
+    M_full = H_out * W_out
+    M_padded_full = pad_m(M_full)
+
+    # M-tiling: use tile dimensions for this submission
+    H_out_eff = H_tile_out if H_tile_out is not None else H_out
+    M = H_out_eff * W_out
     Mp = pad_m(M)
 
     # Effective K dimension for weight packing
@@ -500,14 +507,16 @@ def fill_conv_mode0_descriptors(
     cna.proc_precision = pc.cna_precision
 
     # Spatial input dimensions (differs from matmul which uses width=1, height=Mp)
+    # For M-tiling with 1x1 conv, CNA reads only tile rows of input
+    H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
     cna.datain_width = W
-    cna.datain_height = H
+    cna.datain_height = H_in_eff
     cna.datain_channel = C_aligned  # Must be aligned to 32 (CNA processes in 32-channel groups)
 
-    # Spatial output dimensions
+    # Spatial output dimensions (use tile dimensions)
     cna.dataout_width = W_out
-    cna.dataout_height = H_out
-    cna.dataout_atomics = H_out * W_out
+    cna.dataout_height = H_out_eff
+    cna.dataout_atomics = M
 
     # Kernel/weight configuration
     cna.weight_width = kW
@@ -580,8 +589,8 @@ def fill_conv_mode0_descriptors(
     cna.cvt_scale3 = 1
     cna.fc_skip_en = 0
 
-    # Input DMA address
-    cna.feature_base_addr = input_dma
+    # Input DMA address (offset for M-tiling)
+    cna.feature_base_addr = input_dma + m_offset * C2 * elem_size
 
     # DMA burst lengths
     cna.weight_burst_len = 0xF
@@ -599,7 +608,7 @@ def fill_conv_mode0_descriptors(
 
     # DMA dimensions (match datain dimensions)
     cna.dma_width = W
-    cna.dma_height = H
+    cna.dma_height = H_in_eff
     cna.dma_channel = C_aligned
 
     # Weight address (decompress channel used as weight DMA)
@@ -609,7 +618,7 @@ def fill_conv_mode0_descriptors(
     core = CoreDesc()
     core.proc_precision = pc.cna_precision
     core.qd_en = pc.core_qd_en
-    core.dataout_height = H_out - 1
+    core.dataout_height = H_out_eff - 1
     core.dataout_width = W_out - 1
     core.dataout_channel = N_aligned - 1
 
@@ -624,12 +633,14 @@ def fill_conv_mode0_descriptors(
     dpu.proc_precision = pc.cna_precision
     dpu.fp32tofp16_en = 1
 
-    dpu.dst_base_addr = output_dma
-    dpu.dst_surf_stride = H_out * W_out  # spatial output stride
+    # Output DMA address (offset for M-tiling)
+    dpu.dst_base_addr = output_dma + m_offset * C2 * elem_size
+    # surf_stride uses FULL M so output N-groups are spaced correctly in shared buffer
+    dpu.dst_surf_stride = M_padded_full
 
-    # DPU data cube dimensions (0-based)
+    # DPU data cube dimensions (0-based, use tile height)
     dpu.width = W_out - 1
-    dpu.height = H_out - 1
+    dpu.height = H_out_eff - 1
     dpu.channel = N_aligned - 1
 
     # FP16 output element size code
@@ -637,12 +648,12 @@ def fill_conv_mode0_descriptors(
     dpu.size_e_1 = 1
     dpu.size_e_0 = 1
 
-    # Surface stride (FP16 multiplier = 2)
-    dpu.surf_add = dpu.dst_surf_stride * 2
+    # Surface stride (FP16 multiplier = 2) — uses FULL M_padded
+    dpu.surf_add = M_padded_full * 2
 
     dpu.out_cvt_scale = 1
 
-    # WDMA dimensions
+    # WDMA dimensions (use tile height)
     dpu.width_wdma = core.dataout_width
     dpu.height_wdma = core.dataout_height
     dpu.channel_wdma = core.dataout_channel
@@ -1430,6 +1441,8 @@ class RegCmdGenerator:
             has_bias=task.has_bias,
             bias_dma=bias_dma,
             groups=task.groups,
+            H_tile_out=task.H_tile_out if task.is_mtile else None,
+            m_offset=task.m_offset if task.is_mtile else 0,
         )
 
         if task.has_bias and bias_handle:
@@ -1447,10 +1460,10 @@ class RegCmdGenerator:
             ops[6:109] = temp_ops[5:108]   # remaining CNA + CORE + DPU (103 regs)
 
             # DPU_RDMA block at [109..125]
-            H_out = task.H_out
+            H_out_eff = task.H_tile_out if task.is_mtile and task.H_tile_out else task.H_out
             W_out = task.W_out
             N_aligned = ((task.N + 15) // 16) * 16
-            gen_bias_rdma_block(ops, 109, W_out, H_out, N_aligned, bias_dma)
+            gen_bias_rdma_block(ops, 109, W_out, H_out_eff, N_aligned, bias_dma)
 
             # PC tail at [126..129]
             ops[126] = npuop(OP_NONE, 0, 0)

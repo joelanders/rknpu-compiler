@@ -481,6 +481,45 @@ class Conv2DOp(Op):
                 has_bias=self.bias is not None,
                 clip_max=6.0 if self.relu else 0.0,
             )
+
+            # Check if M-tiling needed (feature_grains 10-bit limit)
+            M = compute_task.H_out * compute_task.W_out
+            Mp = ((M + 3) // 4) * 4 if M > 1 else M
+            max_m = 1020  # largest multiple of 4 where Mp + 1 <= 1023
+
+            if Mp + 1 > 1023:
+                # Split along H_out rows
+                W_out = compute_task.W_out
+                H_out = compute_task.H_out
+                H_tile_max = max_m // W_out
+                if H_tile_max < 1:
+                    raise ValueError(f"Single row W_out={W_out} exceeds max M={max_m}")
+
+                tasks = []
+                h = 0
+                while h < H_out:
+                    h_tile = min(H_tile_max, H_out - h)
+                    tile = AbstractConv2DTask(
+                        op_name=f"{self.name}_mtile{len(tasks)}",
+                        C=C, H=H, W=W, N=N,
+                        kH=kH, kW=kW, stride=stride, mode=0,
+                        pad_top=pad_top, pad_bottom=pad_bottom,
+                        pad_left=pad_left, pad_right=pad_right,
+                        relu=self.relu,
+                        has_bias=self.bias is not None,
+                        clip_max=6.0 if self.relu else 0.0,
+                        is_mtile=True,
+                        m_offset=h * W_out,
+                        H_tile_out=h_tile,
+                    )
+                    tile._ir_inputs = [self.input, self.weight]
+                    if self.bias is not None:
+                        tile._ir_inputs.append(self.bias)
+                    tile._ir_outputs = [self.output]
+                    tasks.append(tile)
+                    h += h_tile
+                return tasks
+
             # Mode 0 handles bias in DPU pipeline — no separate EW task
             return compute_task
         else:

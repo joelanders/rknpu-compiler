@@ -134,6 +134,7 @@ class CompiledModel:
         self._conv2d_weight_meta = plan.metadata.get('conv2d_weight_meta', {})
         self._conv2d_input_meta = plan.metadata.get('conv2d_input_meta', {})
         self._conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
+        self._conv2d_bias_meta = plan.metadata.get('conv2d_bias_meta', {})
 
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
@@ -278,6 +279,13 @@ class CompiledModel:
                     # Mode 6: legacy layout
                     pack_conv2d_weights_mode6_fp16(buf_view, wdata_fp16, C_in, kH, kW, N_conv)
                     self._trace_log('PACK', f"'{wname}'  conv2d mode6 C={C_in} k={kH}x{kW} N={N_conv}")
+            elif wname in self._conv2d_bias_meta:
+                # Bias tensor: FP32 per-channel, zero-padded to N_aligned
+                N_conv, N_al = self._conv2d_bias_meta[wname]
+                bias_fp32 = np.zeros(N_al, dtype=np.float32)
+                bias_fp32[:N_conv] = wdata.flatten()[:N_conv].astype(np.float32)
+                buf_view[:N_al * 4] = bias_fp32.tobytes()
+                self._trace_log('PACK', f"'{wname}'  bias N={N_conv} N_al={N_al} FP32")
             elif len(info.shape) == 2:
                 # Matmul weight tensor: K×N shape
                 K_w, N_w = info.shape

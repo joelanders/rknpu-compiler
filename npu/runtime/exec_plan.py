@@ -202,6 +202,9 @@ class ExecPlanBuilder:
                 # Conv2d weight tensor is the second input
                 if len(abstract_task.inputs) >= 2:
                     weight_tensors.add(abstract_task.inputs[1].name)
+                # Bias tensor is also a weight (pre-packed, not runtime input)
+                if abstract_task.has_bias and len(abstract_task.inputs) >= 3:
+                    weight_tensors.add(abstract_task.inputs[2].name)
                 conv2d_tasks.add(task_idx)
         plan.metadata['weight_tensors'] = weight_tensors
         plan.metadata['intermediate_fp32_outputs'] = intermediate_fp32_outputs
@@ -211,6 +214,7 @@ class ExecPlanBuilder:
         conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N, mode)
         conv2d_input_meta = {}   # input_name → (C, H, W, C_aligned)
         conv2d_output_meta = {}  # output_name → (N, H_out, W_out, N_aligned, M_padded, mode)
+        conv2d_bias_meta = {}    # bias_name → (N, N_aligned)
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
             if isinstance(abstract_task, AbstractConv2DTask):
                 t = abstract_task
@@ -221,9 +225,12 @@ class ExecPlanBuilder:
                 if t.outputs:
                     conv2d_output_meta[t.outputs[0].name] = (
                         t.N, t.H_out, t.W_out, t.N_aligned, t.M_padded, t.mode)
+                if t.has_bias and len(t.inputs) >= 3:
+                    conv2d_bias_meta[t.inputs[2].name] = (t.N, t.N_aligned)
         plan.metadata['conv2d_weight_meta'] = conv2d_weight_meta
         plan.metadata['conv2d_input_meta'] = conv2d_input_meta
         plan.metadata['conv2d_output_meta'] = conv2d_output_meta
+        plan.metadata['conv2d_bias_meta'] = conv2d_bias_meta
 
         # Register tensor metadata from graph inputs/outputs
         registered = set()

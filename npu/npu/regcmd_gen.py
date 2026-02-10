@@ -664,12 +664,21 @@ def fill_conv_mode0_descriptors(
         dpu.bn_mul_bypass = 1
         dpu.bn_alu_bypass = 1
 
-    # BS stage: bypassed for now (bias support is Phase 5)
-    # When bias is added, bs_bypass=0, bs_alu_bypass=0
-    dpu.bs_bypass = 1
-    dpu.bs_alu_bypass = 1
-    dpu.bs_mul_bypass = 1
-    dpu.bs_relu_bypass = 1
+    # BS stage: ALU performs per-channel bias addition when bias is present
+    if has_bias:
+        dpu.bs_bypass = 0
+        dpu.bs_alu_bypass = 0      # ALU does bias addition
+        dpu.bs_mul_bypass = 1      # MUL bypassed
+        dpu.bs_relu_bypass = 1     # ReLU not in BS stage
+        # FP32 element size for BS pipeline (size_e=3 instead of 1)
+        dpu.size_e_0 = 3
+        dpu.size_e_1 = 3
+        dpu.size_e_2 = 3
+    else:
+        dpu.bs_bypass = 1
+        dpu.bs_alu_bypass = 1
+        dpu.bs_mul_bypass = 1
+        dpu.bs_relu_bypass = 1
 
     return cna, core, dpu
 
@@ -801,8 +810,10 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     v = ((dpu.channel & 0x1FFF) << 16) | (dpu.channel & 0x1FFF)
     ops[66] = npuop(OP_REG_DPU, v, DPU_DATA_CUBE_CHANNEL)
 
-    # BS (Batch Scale) — configurable for ReLU fusion
+    # BS (Batch Scale) — configurable for bias addition
     v = ((dpu.bs_relu_bypass & 0x1) << 6) | ((dpu.bs_mul_bypass & 0x1) << 4) | ((dpu.bs_alu_bypass & 0x1) << 1) | (dpu.bs_bypass & 0x1)
+    if not dpu.bs_bypass:
+        v |= (1 << 8) | (1 << 17)  # per-element data type + per-channel mode
     ops[67] = npuop(OP_REG_DPU, v, DPU_BS_CFG)
     ops[68] = npuop(OP_REG_DPU, 0, DPU_BS_ALU_CFG)
     ops[69] = npuop(OP_REG_DPU, 0, DPU_BS_MUL_CFG)
@@ -1345,6 +1356,33 @@ def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
     return regcmds
 
 
+def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned, bias_dma):
+    """Write 17 DPU_RDMA registers for per-channel bias reading.
+
+    Configures the DPU_RDMA block to read FP32 bias data (one value per channel)
+    and feed it to the BS ALU for per-channel bias addition.
+    """
+    i = start_idx
+    ops[i] = npuop(OP_REG_DPU_RDMA, W_out - 1, DPU_RDMA_500C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, H_out - 1, DPU_RDMA_5010); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, N_aligned - 1, DPU_RDMA_5014); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SRC_A_ADDR); i += 1       # no EW operand
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x02, DPU_RDMA_501C); i += 1           # enable BS ALU reading
+    ops[i] = npuop(OP_REG_DPU_RDMA, bias_dma, DPU_RDMA_5020); i += 1       # bias DMA address
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1              # BS line stride
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1              # BS surf stride
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01, DPU_RDMA_5034); i += 1           # RDMA enable
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SRC_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17849, DPU_RDMA_LINE_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
+    return i
+
+
 @dataclass
 class RegCmdGenerator:
     """Generate RegCmds for AbstractTasks using real NPU register format.
@@ -1396,18 +1434,51 @@ class RegCmdGenerator:
             groups=task.groups,
         )
 
-        # Generate 112 register commands (same template as matmul)
-        ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
-        gen_cna_dpu_regcmds(ops, cna, core, dpu)
+        if task.has_bias and bias_handle:
+            # Generate 112-regcmd template first
+            temp_ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
+            gen_cna_dpu_regcmds(temp_ops, cna, core, dpu)
 
-        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
+            # Build 130-regcmd array: 108 data + 1 pad + 17 DPU_RDMA + 4 PC tail
+            ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
+            ops[0:108] = temp_ops[0:108]  # CNA+CORE+DPU (skip old PC tail)
 
-        return Task(
-            regcmds=regcmds,
-            enable_mask=TASK_ENABLE_MASK,
-            int_mask=TASK_INT_MASK,
-            int_clear=TASK_INT_CLEAR,
-        )
+            # Padding register at [108] (duplicate last DPU reg, mirrors Mode 6)
+            ops[108] = temp_ops[107]
+
+            # DPU_RDMA block at [109..125]
+            H_out = task.H_out
+            W_out = task.W_out
+            N_aligned = ((task.N + 15) // 16) * 16
+            gen_bias_rdma_block(ops, 109, W_out, H_out, N_aligned, bias_dma)
+
+            # PC tail at [126..129]
+            ops[126] = npuop(OP_NONE, 0, 0)
+            ops[127] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS)
+            ops[128] = npuop(OP_40, 0, 0)
+            ops[129] = npuop(OP_ENABLE, TASK_ENABLE_MASK_MODE6, PC_OPERATION_ENABLE)
+
+            regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
+
+            return Task(
+                regcmds=regcmds,
+                enable_mask=TASK_ENABLE_MASK_MODE6,
+                int_mask=TASK_INT_MASK_MODE6,
+                int_clear=TASK_INT_CLEAR_MODE6,
+            )
+        else:
+            # No bias: existing 112-regcmd path
+            ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
+            gen_cna_dpu_regcmds(ops, cna, core, dpu)
+
+            regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
+
+            return Task(
+                regcmds=regcmds,
+                enable_mask=TASK_ENABLE_MASK,
+                int_mask=TASK_INT_MASK,
+                int_clear=TASK_INT_CLEAR,
+            )
 
     def generate_matmul(
         self,

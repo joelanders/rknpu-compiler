@@ -313,6 +313,129 @@ class AbstractElementwiseTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract Conv2D Task
+# =============================================================================
+
+@dataclass
+class AbstractConv2DTask(AbstractTask):
+    """Abstract 2D convolution task (Mode 6 — direct spatial convolution).
+
+    Represents a spatial convolution where the CNA reads input in
+    [C/8, H, W, 8] layout and performs convolution internally.
+    Output is FP16 in [N/8, M_padded, 1, 8] layout.
+
+    Limitations: C <= 32, no padding, single core.
+
+    Attributes:
+        op_name: Operation name
+        C: Input channels
+        H: Input height
+        W: Input width
+        N: Output channels (filters)
+        kH: Kernel height
+        kW: Kernel width
+        stride: Stride (H and W, must be equal)
+        padding: Padding (0 for now — Mode 6 doesn't support padding yet)
+        relu: Whether to apply ReLU activation
+        core_mask: Which NPU cores to use
+    """
+    op_name: str
+    C: int
+    H: int
+    W: int
+    N: int
+    kH: int
+    kW: int
+    stride: int
+    padding: int = 0
+    relu: bool = False
+    core_mask: int | None = None
+    allow_fuse: bool = True
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=self.allow_fuse,
+        )
+
+    @property
+    def H_out(self) -> int:
+        return (self.H - self.kH) // self.stride + 1
+
+    @property
+    def W_out(self) -> int:
+        return (self.W - self.kW) // self.stride + 1
+
+    @property
+    def M(self) -> int:
+        """Output spatial size: H_out * W_out."""
+        return self.H_out * self.W_out
+
+    @property
+    def C_aligned(self) -> int:
+        """C aligned up to 32 (for register formulas)."""
+        return ((self.C + 31) // 32) * 32
+
+    @property
+    def C_aligned8(self) -> int:
+        """C aligned up to 8 (for weight layout)."""
+        return ((self.C + 7) // 8) * 8
+
+    @property
+    def N_aligned(self) -> int:
+        return ((self.N + 15) // 16) * 16
+
+    @property
+    def K_eff(self) -> int:
+        """Effective K dimension: C_aligned * kH * kW."""
+        return self.C_aligned * self.kH * self.kW
+
+    @property
+    def M_padded(self) -> int:
+        M = self.M
+        if M <= 1:
+            return M
+        return ((M + 3) // 4) * 4
+
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for NPU Mode 6 layout alignment.
+
+        - Input: C_aligned * H * W * 2 bytes (spatial FP16 [C/8, H, W, 8])
+        - Weight: kH * kW * N_aligned * C_aligned8 * 2 bytes (mode 6 layout)
+        - Output: N_aligned * M_padded * 2 bytes (FP16 [N/8, M_padded, 1, 8])
+        """
+        C_al8 = self.C_aligned8
+        N_al = self.N_aligned
+        Mp = self.M_padded
+
+        # Input: spatial layout [C_aligned/8, H, W, 8], FP16
+        input_size = self.C_aligned * self.H * self.W * 2
+        if len(self.inputs) >= 1:
+            self.inputs[0].size_bytes = max(self.inputs[0].size_bytes, input_size)
+
+        # Weight: mode 6 layout [kpos, N_aligned, C_aligned8], FP16
+        weight_size = self.kH * self.kW * N_al * C_al8 * 2
+        if len(self.inputs) >= 2:
+            self.inputs[1].size_bytes = weight_size
+
+        # Output: FP16 feature layout [N_aligned/8, M_padded, 1, 8]
+        output_size = N_al * Mp * 2
+        if self.outputs:
+            self.outputs[0].size_bytes = max(self.outputs[0].size_bytes, output_size)
+
+    def __repr__(self) -> str:
+        act = "ReLU" if self.relu else "linear"
+        return (f"AbstractConv2DTask({self.op_name}, C={self.C}, "
+                f"{self.H}×{self.W}, N={self.N}, k={self.kH}×{self.kW}, "
+                f"s={self.stride}, {act})")
+
+
+# =============================================================================
 # Abstract ReduceMean Task
 # ==============================================================================
 
@@ -449,6 +572,7 @@ __all__ = [
     'Precision',
     'AbstractTask',
     'AbstractMatmulTask',
+    'AbstractConv2DTask',
     'AbstractElementwiseTask',
     'AbstractReduceMeanTask',
     'AbstractLayerNormTask',

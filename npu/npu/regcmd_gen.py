@@ -19,6 +19,8 @@ from ..hardware import (
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     REGCMD_COUNT_EW, REGCFG_AMOUNT_EW,
     TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
+    REGCMD_COUNT_MODE6, REGCFG_AMOUNT_MODE6,
+    TASK_ENABLE_MASK_MODE6, TASK_INT_MASK_MODE6, TASK_INT_CLEAR_MODE6,
     # Hardware limits
     NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     NPU_MAX_DPU_DIM, NPU_MAX_CNA_DIM,
@@ -897,10 +899,189 @@ def gen_ew_op(
 
 
 # =============================================================================
+# Conv2D Mode 6 (Direct Spatial Convolution)
+# =============================================================================
+
+def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
+                        kH, kW, stride, H_out, W_out, H_in=32, W_in=32,
+                        rdma_dma=None, relu=False):
+    """Generate 130 register commands for FP16 conv using RKNN's mode 6.
+
+    Mode 6 is the direct spatial convolution path used by RKNN.  Register
+    formulas were decoded by comparing 5 conv traces with varying kH, kW,
+    N, and stride (all with C=3, H_in=W_in=32).
+
+    Parameters
+    ----------
+    M : int — H_out * W_out
+    K : int — C_aligned * kH * kW (aligned to 32)
+    N : int — output channels
+    input_dma, weights_dma, output_dma : int — DMA addresses
+    kH, kW : int — kernel size
+    stride : int — stride (both H and W)
+    H_out, W_out : int — output spatial dims
+    H_in, W_in : int — input spatial dims
+    rdma_dma : int | None — DPU_RDMA source address (defaults to output_dma)
+    relu : bool — whether to apply ReLU
+    """
+    import math
+    N_aligned = ((N + 15) // 16) * 16
+    M_padded = pad_m(M)
+
+    # Decoded formulas (verified against 5 RKNN traces)
+    conv_con2 = 0x200 | (math.ceil(kH / stride) << 4)
+    conv_con3 = 9 * stride
+    data_size0 = (H_in << 16) | (H_in - stride + 1 if stride > 1 else H_in)
+    cbuf_con1 = W_in * (W_in - stride + 1)
+
+    # CNA registers
+    ops[0] = npuop(OP_REG_CNA, 0x000000b1, 0x1040)           # CBUF_CON0
+    ops[1] = npuop(OP_REG_CNA, 0x00000000, 0x1104)           # DCOMP_REGNUM
+    ops[2] = npuop(OP_REG_CNA, 0x00000000, 0x1100)           # DCOMP_CTRL
+    ops[3] = npuop(OP_REG_CNA, 0x6000a120, 0x100c)           # CONV_CON1 (constant for C_aligned=32)
+    ops[4] = npuop(OP_REG_DPU, 0x0000000e, 0x4004)           # DPU S_POINTER
+    ops[5] = npuop(OP_REG_DPU_RDMA, 0x0000000e, 0x5004)      # DPU_RDMA S_POINTER
+    ops[6] = npuop(OP_REG_CNA, 0x6000a120, 0x100c)           # CONV_CON1 repeat
+    ops[7] = npuop(OP_REG_CNA, conv_con2, 0x1010)            # CONV_CON2
+    ops[8] = npuop(OP_REG_CNA, conv_con3, 0x1014)            # CONV_CON3
+    ops[9] = npuop(OP_REG_CNA, data_size0, 0x1020)           # DATA_SIZE0
+    ops[10] = npuop(OP_REG_CNA, 0x00020008, 0x1024)          # DATA_SIZE1 (constant for C_aligned=32)
+    ops[11] = npuop(OP_REG_CNA, H_out, 0x1028)               # DATA_SIZE2
+    ops[12] = npuop(OP_REG_CNA, M, 0x102c)                   # DATA_SIZE3
+    ops[13] = npuop(OP_REG_CNA, N * K // 2, 0x1030)          # WEIGHT_SIZE0
+    ops[14] = npuop(OP_REG_CNA, K // 2, 0x1034)              # WEIGHT_SIZE1
+    ops[15] = npuop(OP_REG_CNA, (kH << 24) | (kW << 16) | N, 0x1038)  # WEIGHT_SIZE2
+    ops[16] = npuop(OP_REG_CNA, 0x000000b1, 0x1040)          # CBUF_CON0 repeat
+    ops[17] = npuop(OP_REG_CNA, cbuf_con1, 0x1044)           # CBUF_CON1
+    ops[18] = npuop(OP_REG_CNA, 0x0000000b, 0x104c)          # CVT_CON0
+    ops[19] = npuop(OP_REG_CNA, 0x00010000, 0x1050)
+    ops[20] = npuop(OP_REG_CNA, 0x00010000, 0x1054)
+    ops[21] = npuop(OP_REG_CNA, 0x00010000, 0x1058)
+    ops[22] = npuop(OP_REG_CNA, 0x00010000, 0x105c)
+    ops[23] = npuop(OP_REG_CNA, 0x00000000, 0x1060)
+    ops[24] = npuop(OP_REG_CNA, 0x00000000, 0x1064)
+    ops[25] = npuop(OP_REG_CNA, 0x00000000, 0x1068)
+    ops[26] = npuop(OP_REG_CNA, input_dma & 0xFFFFFFFF, 0x1070)   # FEATURE_DATA_ADDR
+    ops[27] = npuop(OP_REG_CNA, 0x00000000, 0x1074)
+    ops[28] = npuop(OP_REG_CNA, 0x000f000f, 0x1078)
+    ops[29] = npuop(OP_REG_CNA, 0x00000020, 0x107c)
+    ops[30] = npuop(OP_REG_CNA, 0x000003e0, 0x1080)
+    ops[31] = npuop(OP_REG_CNA, data_size0, 0x1084)          # mirrors DATA_SIZE0
+    ops[32] = npuop(OP_REG_CNA, 0x00000008, 0x1088)
+    ops[33] = npuop(OP_REG_CNA, 0x00000000, 0x1100)          # DCOMP_CTRL repeat
+    ops[34] = npuop(OP_REG_CNA, 0x00000000, 0x1104)          # DCOMP_REGNUM repeat
+    ops[35] = npuop(OP_REG_CNA, weights_dma & 0xFFFFFFFF, 0x1110)  # WEIGHT_ADDR
+    for i in range(36, 52):
+        ops[i] = npuop(OP_REG_CNA, 0x00000000, 0x1140 + (i - 36) * 4)
+    ops[52] = npuop(OP_REG_CNA, 0x00000000, 0x1180)
+    ops[53] = npuop(OP_REG_CNA, 0x00000000, 0x1184)
+
+    # CORE registers
+    ops[54] = npuop(OP_REG_CORE, 0x00000200, 0x3010)
+    ops[55] = npuop(OP_REG_CORE, ((H_out - 1) << 16) | (H_out - 1), 0x3014)
+    ops[56] = npuop(OP_REG_CORE, N_aligned - 1, 0x3018)
+    ops[57] = npuop(OP_REG_CORE, 0x00000000, 0x301c)
+    ops[58] = npuop(OP_REG_CORE, 0x00000000, 0x3030)
+
+    # DPU registers
+    ops[59] = npuop(OP_REG_DPU, 0x000001e4, 0x400c)
+    ops[60] = npuop(OP_REG_DPU, 0x48000002, 0x4010)
+    ops[61] = npuop(OP_REG_DPU, 0x00000000, 0x4014)
+    ops[62] = npuop(OP_REG_DPU, output_dma & 0xFFFFFFFF, 0x4020)  # DPU_DST_BASE_ADD
+    ops[63] = npuop(OP_REG_DPU, M_padded * 16, 0x4024)       # DPU output stride
+    ops[64] = npuop(OP_REG_DPU, W_out - 1, 0x4030)           # COL_O_THD
+    ops[65] = npuop(OP_REG_DPU, H_out - 1, 0x4034)           # ROW_O_THD
+    ops[66] = npuop(OP_REG_DPU, 0x00000000, 0x4038)
+    ops[67] = npuop(OP_REG_DPU, ((N - 1) << 16) | (N_aligned - 1), 0x403c)
+
+    # BS config — ReLU fusion
+    if relu:
+        ops[68] = npuop(OP_REG_DPU, 0x00020110, 0x4040)     # BS active, ReLU enabled
+    else:
+        ops[68] = npuop(OP_REG_DPU, 0x00020150, 0x4040)     # BS bypassed
+
+    ops[69] = npuop(OP_REG_DPU, 0x00000000, 0x4044)
+    ops[70] = npuop(OP_REG_DPU, 0x00000000, 0x4048)
+    ops[71] = npuop(OP_REG_DPU, 0x00000000, 0x404c)
+    ops[72] = npuop(OP_REG_DPU, 0x00000126, 0x4050)
+    ops[73] = npuop(OP_REG_DPU, 0x00000000, 0x4054)
+    ops[74] = npuop(OP_REG_DPU, N_aligned - 1, 0x4058)
+    ops[75] = npuop(OP_REG_DPU, ((H_out - 1) << 16) | (H_out - 1), 0x405c)
+    ops[76] = npuop(OP_REG_DPU, 0x00000053, 0x4060)
+    ops[77] = npuop(OP_REG_DPU, 0x00000000, 0x4064)
+    ops[78] = npuop(OP_REG_DPU, 0x00000000, 0x4068)
+    ops[79] = npuop(OP_REG_DPU, 0x00000000, 0x406c)
+    ops[80] = npuop(OP_REG_DPU, 0x00000383, 0x4070)
+    ops[81] = npuop(OP_REG_DPU, 0x00000000, 0x4074)
+    ops[82] = npuop(OP_REG_DPU, 0x00000001, 0x4078)
+    ops[83] = npuop(OP_REG_DPU, 0x00000000, 0x407c)
+    ops[84] = npuop(OP_REG_DPU, 0x00000000, 0x4080)
+    ops[85] = npuop(OP_REG_DPU, 0x00010001, 0x4084)          # fp32tofp16_en=1, scale=1
+    ops[86] = npuop(OP_REG_DPU, 0x00000000, 0x4088)
+    ops[87] = npuop(OP_REG_DPU, 0x00000000, 0x4090)
+    ops[88] = npuop(OP_REG_DPU, 0x00000000, 0x4094)
+    ops[89] = npuop(OP_REG_DPU, 0x00000000, 0x4098)
+    ops[90] = npuop(OP_REG_DPU, 0x00000000, 0x409c)
+    ops[91] = npuop(OP_REG_DPU, 0x00000000, 0x40a0)
+    ops[92] = npuop(OP_REG_DPU, 0x00000000, 0x40a4)
+    ops[93] = npuop(OP_REG_DPU, 0x00000000, 0x40a8)
+    ops[94] = npuop(OP_REG_DPU, 0x00000000, 0x40ac)
+    ops[95] = npuop(OP_REG_DPU, M_padded * 32, 0x40c0)      # C_aligned=32
+    ops[96] = npuop(OP_REG_DPU, 0x00000000, 0x40c4)
+    ops[97] = npuop(OP_REG_DPU, 0x00000000, 0x4100)
+    ops[98] = npuop(OP_REG_DPU, 0x00000000, 0x4104)
+    ops[99] = npuop(OP_REG_DPU, 0x00000000, 0x4108)
+    ops[100] = npuop(OP_REG_DPU, 0x00000000, 0x410c)
+    ops[101] = npuop(OP_REG_DPU, 0x00000000, 0x4110)
+    ops[102] = npuop(OP_REG_DPU, 0x00000000, 0x4114)
+    ops[103] = npuop(OP_REG_DPU, 0x00000000, 0x4118)
+    ops[104] = npuop(OP_REG_DPU, 0x00000000, 0x411c)
+    ops[105] = npuop(OP_REG_DPU, 0x00000000, 0x4120)
+    ops[106] = npuop(OP_REG_DPU, 0x00000000, 0x4124)
+    ops[107] = npuop(OP_REG_DPU, 0x00000000, 0x4128)
+    ops[108] = npuop(OP_REG_DPU, 0x00000000, 0x412c)
+
+    # DPU_RDMA registers
+    ops[109] = npuop(OP_REG_DPU_RDMA, W_out - 1, 0x500c)
+    ops[110] = npuop(OP_REG_DPU_RDMA, H_out - 1, 0x5010)
+    ops[111] = npuop(OP_REG_DPU_RDMA, N_aligned - 1, 0x5014)
+    ops[112] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5018)
+    ops[113] = npuop(OP_REG_DPU_RDMA, 0x00000002, 0x501c)
+    _rdma = (rdma_dma if rdma_dma is not None else output_dma) & 0xFFFFFFFF
+    ops[114] = npuop(OP_REG_DPU_RDMA, _rdma, 0x5020)
+    ops[115] = npuop(OP_REG_DPU_RDMA, M_padded * 16, 0x5028)    # line stride
+    ops[116] = npuop(OP_REG_DPU_RDMA, M_padded * 16, 0x502c)    # surf stride
+    ops[117] = npuop(OP_REG_DPU_RDMA, 0x00000001, 0x5034)
+    ops[118] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5038)
+    ops[119] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5040)
+    ops[120] = npuop(OP_REG_DPU_RDMA, 0x00017850, 0x5044)
+    ops[121] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5048)
+    ops[122] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x504c)
+    ops[123] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5064)
+    ops[124] = npuop(OP_REG_DPU_RDMA, 0x01010101, 0x5068)
+    ops[125] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x506c)
+
+    # PC control tail
+    ops[126] = npuop(OP_NONE, 0x00000000, 0x0000)
+    ops[127] = npuop(OP_REG_PC, 0x00000000, 0x0014)          # PC_REGISTER_AMOUNTS
+    ops[128] = npuop(OP_40, 0x00000000, 0x0000)
+    ops[129] = npuop(OP_ENABLE, TASK_ENABLE_MASK_MODE6, PC_OPERATION_ENABLE)
+
+
+def patch_pc_chain_mode6(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = REGCMD_COUNT_MODE6) -> None:
+    """Patch PC tail of a Mode 6 task to chain to the next task.
+
+    Mode 6 tasks have 130 regcmds with PC tail at ops[126..129].
+    """
+    ops[126] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[127] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
+# =============================================================================
 # RegCmdGenerator
 # =============================================================================
 
-from .abstract import AbstractMatmulTask, AbstractElementwiseTask
+from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
 
 
 @dataclass
@@ -1117,6 +1298,89 @@ class RegCmdGenerator:
             enable_mask=TASK_EW_ENABLE_MASK,
             int_mask=TASK_EW_INT_MASK,
             int_clear=TASK_EW_INT_CLEAR,
+        )
+
+        return hw_task
+
+    def generate_conv2d(
+        self,
+        task: AbstractConv2DTask,
+        input_handle: 'TensorHandle',
+        weight_handle: 'TensorHandle',
+        output_handle: 'TensorHandle',
+    ) -> Task:
+        """Generate RegCmds for conv2d Mode 6 (direct spatial convolution).
+
+        Args:
+            task: AbstractConv2DTask with convolution dimensions
+            input_handle: Input tensor (shape: [H, W, C])
+            weight_handle: Weight tensor (shape: [N, C, kH, kW])
+            output_handle: Output tensor (shape: [H_out, W_out, N])
+
+        Returns:
+            Task with 130 RegCmds programmed
+        """
+        input_dma = input_handle.dma_addr
+        weights_dma = weight_handle.dma_addr
+        output_dma = output_handle.dma_addr
+
+        # Compute aligned dimensions
+        C_aligned = task.C_aligned     # align_up(C, 32)
+        K_eff = task.K_eff             # C_aligned * kH * kW
+        N_aligned = task.N_aligned     # align_up(N, 16)
+        M = task.M                     # H_out * W_out
+        M_padded = task.M_padded
+
+        # Generate 130 register commands
+        ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
+        gen_conv_fp16_mode6(
+            ops,
+            M=M,
+            K=K_eff,
+            N=task.N,
+            input_dma=input_dma,
+            weights_dma=weights_dma,
+            output_dma=output_dma,
+            kH=task.kH,
+            kW=task.kW,
+            stride=task.stride,
+            H_out=task.H_out,
+            W_out=task.W_out,
+            H_in=task.H,
+            W_in=task.W,
+            relu=task.relu,
+        )
+
+        # Convert numpy array to list of RegCmd objects
+        regcmds = []
+        for i in range(REGCMD_COUNT_MODE6):
+            op_val = int(ops[i])
+            op = (op_val >> 48) & 0xFFFF
+            value = (op_val >> 16) & 0xFFFFFFFF
+            reg = op_val & 0xFFFF
+
+            if op == OP_REG_CNA:
+                block = BlockType.CNA
+            elif op == OP_REG_CORE:
+                block = BlockType.CORE
+            elif op == OP_REG_DPU:
+                block = BlockType.DPU
+            elif op == OP_REG_DPU_RDMA:
+                block = BlockType.DPU_RDMA
+            elif op == OP_REG_PC:
+                block = BlockType.PC
+            elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
+                block = op
+            else:
+                block = BlockType(op & 0xFF00)
+
+            regcmds.append(RegCmd(block, value, reg))
+
+        hw_task = Task(
+            regcmds=regcmds,
+            enable_mask=TASK_ENABLE_MASK_MODE6,
+            int_mask=TASK_INT_MASK_MODE6,
+            int_clear=TASK_INT_CLEAR_MODE6,
         )
 
         return hw_task

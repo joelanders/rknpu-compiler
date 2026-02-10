@@ -197,7 +197,9 @@ class Executor:
             # Import rknpu-py layout functions
             sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
             from rknpu.layout import feature_index
-            from rknpu.compute import _scatter_to_feature, _gather_from_feature, pack_weights_fp16
+            from rknpu.compute import (_scatter_to_feature, _gather_from_feature,
+                                       pack_weights_fp16,
+                                       pack_conv2d_weights_mode6_fp16)
 
             # Detect operation type from first task's enable_mask
             op_type = plan.tasks[0].op_type if plan.tasks else 'matmul'
@@ -210,6 +212,9 @@ class Executor:
 
             # Tensor role classification
             weight_tensors = plan.metadata.get('weight_tensors', set())
+            conv2d_weight_meta = plan.metadata.get('conv2d_weight_meta', {})
+            conv2d_input_meta = plan.metadata.get('conv2d_input_meta', {})
+            conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
 
             # Allocate buffers using tensor_info.size_bytes (computed by fix_tensor_sizes)
             buffers = {}
@@ -247,8 +252,27 @@ class Executor:
                 data = inputs[name].astype(np.float16)
                 buf = buffers[name]
 
-                if name in weight_tensors:
-                    # Weight tensor — pack using weight layout
+                if name in conv2d_weight_meta:
+                    # Conv2d weight tensor — pack using mode 6 layout
+                    C_in, kH, kW, N_conv = conv2d_weight_meta[name]
+                    pack_conv2d_weights_mode6_fp16(buf, data, C_in, kH, kW, N_conv)
+                    self._trace('DMA →', f"'{name}'  pack_conv2d_weights C={C_in} k={kH}x{kW} N={N_conv}")
+                elif name in conv2d_input_meta:
+                    # Conv2d feature input — spatial layout [C_aligned/8, H, W, 8]
+                    C_in, H_in, W_in, C_al = conv2d_input_meta[name]
+                    C2 = 8
+                    total = C_al * H_in * W_in
+                    inp = buf.as_np(np.float16, count=total)
+                    inp[:] = 0
+                    # data is [H, W, C] — scatter to [C_aligned/8, H, W, 8]
+                    for h in range(H_in):
+                        for w in range(W_in):
+                            for c in range(C_in):
+                                idx = feature_index(C_al, H_in, W_in, C2, c + 1, h + 1, w + 1)
+                                inp[idx] = data[h, w, c]
+                    self._trace('DMA →', f"'{name}'  scatter conv2d {H_in}×{W_in}×{C_in} FP16")
+                elif name in weight_tensors:
+                    # Matmul weight tensor — pack using weight layout
                     K_weights, N_weights = data.shape
                     pack_weights_fp16(buf, data, K_weights, N_weights)
                     self._trace('DMA →', f"'{name}'  pack_weights {K_weights}×{N_weights} FP16")
@@ -414,7 +438,21 @@ class Executor:
             self.device.sync_from_device(buf)
             self._trace('DMA ←', f"'{name}'  gather {output_info.shape} from device  {buf.size}B")
 
-            if op_type == 'matmul' and len(output_info.shape) == 2:
+            conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
+            if name in conv2d_output_meta:
+                # Conv2d output: FP16 in [N_aligned/8, M_padded, 1, 8]
+                N_conv, H_out, W_out, N_al, M_pad = conv2d_output_meta[name]
+                C2 = 8
+                npu_data = buf.as_np(np.float16, count=N_al * M_pad)
+                result = np.zeros((H_out, W_out, N_conv), dtype=np.float32)
+                for h in range(H_out):
+                    for w in range(W_out):
+                        m = h * W_out + w
+                        for n in range(N_conv):
+                            idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
+                            result[h, w, n] = float(npu_data[idx])
+                outputs[name] = result
+            elif op_type == 'matmul' and len(output_info.shape) == 2:
                 M, N = output_info.shape
                 out = buf.as_np(np.float32, count=Mp * N_aligned)
                 outputs[name] = _gather_from_feature(out, M, N, N_aligned, Mp, C2_out)
@@ -446,7 +484,8 @@ class Executor:
         """
         from rknpu.compute import _gather_from_feature
         from rknpu.layout import feature_index
-        from ..npu.regcmd_gen import patch_pc_chain
+        from ..npu.regcmd_gen import patch_pc_chain, patch_pc_chain_mode6
+        from ..hardware import TASK_ENABLE_MASK_MODE6
 
         def align_up(val, align):
             return ((val + align - 1) // align) * align
@@ -479,7 +518,10 @@ class Executor:
             next_dma = regcmd_buf.dma_addr + offset_next * 8
             next_n_cmds = len(plan.tasks[i + 1].regcmds)
 
-            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+            if plan.tasks[i].enable_mask == TASK_ENABLE_MASK_MODE6:
+                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain(task_ops, next_dma, next_n_cmds)
             self._trace('CHAIN', f"task_{i} → task_{i+1}  "
                         f"next_dma=0x{next_dma:x}  next_cmds={next_n_cmds}")
 

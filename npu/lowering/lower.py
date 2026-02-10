@@ -91,10 +91,12 @@ class LoweringPass:
             task.outputs.append(handle)
 
         # Fix tensor sizes for NPU layout alignment
-        from npu.npu.abstract import AbstractElementwiseTask, AbstractMatmulTask
+        from npu.npu.abstract import AbstractElementwiseTask, AbstractMatmulTask, AbstractConv2DTask
         if isinstance(task, AbstractElementwiseTask):
             task.fix_tensor_sizes()
         elif isinstance(task, AbstractMatmulTask):
+            task.fix_tensor_sizes()
+        elif isinstance(task, AbstractConv2DTask):
             task.fix_tensor_sizes()
 
     def _mark_inputs_outputs(

@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from npu.ir import Tensor, MatmulOp, ElementwiseOp, OpGraph, Precision
+from npu.ir import Tensor, MatmulOp, ElementwiseOp, Conv2DOp, OpGraph, Precision
 from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder, Executor, CompiledModel
@@ -381,6 +381,87 @@ class TestCompiledModel:
                 ref = (A @ B).astype(np.float32)
                 out = model(A=A)
                 _assert_close(out["C"], ref, f"cm_repeat_{i}")
+
+
+# ===================================================================
+# Conv2D tests
+# ===================================================================
+
+def _conv2d_graph(H, W, C, N, kH, kW, stride, relu=False):
+    H_out = (H - kH) // stride + 1
+    W_out = (W - kW) // stride + 1
+    g = OpGraph()
+    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
+    weight = Tensor(name="weight", shape=(N, C, kH, kW), dtype="float16")
+    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
+    g.add_tensor(inp); g.add_tensor(weight); g.add_tensor(out)
+    g.add_op(Conv2DOp(name="conv2d", input=inp, weight=weight, output=out,
+                       kernel_size=(kH, kW), strides=(stride, stride),
+                       padding="valid", relu=relu))
+    g.set_inputs(["input", "weight"]); g.set_outputs(["output"])
+    return g
+
+
+def _conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=False):
+    inp16 = inp.astype(np.float16).astype(np.float32)
+    w16 = weights.astype(np.float16).astype(np.float32)
+    H_out = (H - kH) // stride + 1
+    W_out = (W - kW) // stride + 1
+    ref = np.zeros((H_out, W_out, N), dtype=np.float32)
+    for ho in range(H_out):
+        for wo in range(W_out):
+            for n in range(N):
+                val = 0.0
+                for kh in range(kH):
+                    for kw in range(kW):
+                        hi = ho * stride + kh
+                        wi = wo * stride + kw
+                        for c in range(C):
+                            val += inp16[hi, wi, c] * w16[n, c, kh, kw]
+                ref[ho, wo, n] = val
+    if relu:
+        ref = np.maximum(ref, 0)
+    return ref
+
+
+# Representative conv2d shapes for unified sweep
+_CONV2D_CORE = [
+    pytest.param(32, 32, 3, 16, 3, 3, 1, False, id="conv_3x3_s1_N16"),
+    pytest.param(32, 32, 3, 32, 3, 3, 1, False, id="conv_3x3_s1_N32"),
+    pytest.param(32, 32, 3, 16, 1, 1, 1, False, id="conv_1x1_s1_N16"),
+    pytest.param(32, 32, 3, 16, 3, 3, 2, False, id="conv_3x3_s2_N16"),
+    pytest.param(32, 32, 3, 16, 5, 5, 1, False, id="conv_5x5_s1_N16"),
+    pytest.param(16, 16, 3, 16, 3, 3, 1, False, id="conv_3x3_s1_N16_16x16"),
+    pytest.param(32, 32, 3, 16, 3, 3, 1, True, id="conv_3x3_s1_N16_relu"),
+]
+
+
+@pytest.mark.hw
+class TestConv2D:
+    """Conv2D Mode 6 hardware sweep."""
+
+    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride,relu", _CONV2D_CORE)
+    def test_conv2d(self, H, W, C, N, kH, kW, stride, relu):
+        import math
+        seed = H + W + C + N
+        np.random.seed(seed)
+        inp = (np.random.randn(H, W, C).astype(np.float32) * 0.5)
+        weights = (np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1)
+        ref = _conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=relu)
+        graph = _conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu)
+        ok, out, err = compile_and_execute(graph,
+                                            {"input": inp, "weight": weights})
+        assert ok, err
+        npu_out = out["output"]
+        assert npu_out is not None, "no output"
+        diff = np.abs(npu_out - ref)
+        max_diff = float(np.max(diff))
+        atol = max(1.0, 0.4 * math.sqrt(C * kH * kW))
+        assert max_diff < atol, (
+            f"max_diff={max_diff:.4f} (atol={atol:.2f}), "
+            f"ref=[{ref.min():.4f},{ref.max():.4f}], "
+            f"out=[{npu_out.min():.4f},{npu_out.max():.4f}]"
+        )
 
 
 if __name__ == '__main__':

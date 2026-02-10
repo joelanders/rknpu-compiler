@@ -178,13 +178,14 @@ class ExecPlanBuilder:
         Returns:
             ExecPlan ready for execution
         """
-        from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask
+        from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
 
         plan = ExecPlan(base_addr=self.base_addr)
 
         # Mark intermediate matmul outputs for fp32→fp16 conversion
         # and collect weight tensor names
         weight_tensors = set()
+        conv2d_tasks = set()  # track which task indices are conv2d
         intermediate_fp32_outputs = {}  # task_index → output_tensor_name
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
             if isinstance(abstract_task, AbstractMatmulTask):
@@ -197,8 +198,32 @@ class ExecPlanBuilder:
                     if out_name not in npu_graph.outputs:
                         abstract_task.output_fp16 = True
                         intermediate_fp32_outputs[task_idx] = out_name
+            elif isinstance(abstract_task, AbstractConv2DTask):
+                # Conv2d weight tensor is the second input
+                if len(abstract_task.inputs) >= 2:
+                    weight_tensors.add(abstract_task.inputs[1].name)
+                conv2d_tasks.add(task_idx)
         plan.metadata['weight_tensors'] = weight_tensors
         plan.metadata['intermediate_fp32_outputs'] = intermediate_fp32_outputs
+
+        # Store conv2d metadata for scatter/gather
+        conv2d_meta = {}
+        conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N)
+        conv2d_input_meta = {}   # input_name → (C, H, W, C_aligned)
+        conv2d_output_meta = {}  # output_name → (N, H_out, W_out, N_aligned, M_padded)
+        for task_idx, abstract_task in enumerate(npu_graph.tasks):
+            if isinstance(abstract_task, AbstractConv2DTask):
+                t = abstract_task
+                if len(t.inputs) >= 2:
+                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N)
+                if len(t.inputs) >= 1:
+                    conv2d_input_meta[t.inputs[0].name] = (t.C, t.H, t.W, t.C_aligned)
+                if t.outputs:
+                    conv2d_output_meta[t.outputs[0].name] = (
+                        t.N, t.H_out, t.W_out, t.N_aligned, t.M_padded)
+        plan.metadata['conv2d_weight_meta'] = conv2d_weight_meta
+        plan.metadata['conv2d_input_meta'] = conv2d_input_meta
+        plan.metadata['conv2d_output_meta'] = conv2d_output_meta
 
         # Register tensor metadata from graph inputs/outputs
         registered = set()
@@ -226,6 +251,7 @@ class ExecPlanBuilder:
                 for out_handle in abstract_task.outputs:
                     matmul_outputs.add(out_handle.name)
         plan.metadata['matmul_outputs'] = matmul_outputs
+        plan.metadata['conv2d_tasks'] = conv2d_tasks
 
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):
@@ -266,10 +292,12 @@ class ExecPlanBuilder:
         Returns:
             Hardware Task
         """
-        from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask
+        from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
 
         if isinstance(abstract_task, AbstractMatmulTask):
             return self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
+        elif isinstance(abstract_task, AbstractConv2DTask):
+            return self._build_conv2d_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractElementwiseTask):
             return self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
         else:
@@ -302,6 +330,31 @@ class ExecPlanBuilder:
         # Copy core_mask from abstract task
         hw_task.core_mask = abstract_task.core_mask
 
+        return hw_task
+
+    def _build_conv2d_task(self, abstract_task, npu_graph, regcmd_generator):
+        """Build hardware Task for conv2d Mode 6.
+
+        Args:
+            abstract_task: AbstractConv2DTask
+            npu_graph: NpuGraph with TensorHandles
+            regcmd_generator: RegCmdGenerator instance
+
+        Returns:
+            Hardware Task for conv2d
+        """
+        input_handle = abstract_task.inputs[0]
+        weight_handle = abstract_task.inputs[1]
+        output_handle = abstract_task.outputs[0]
+
+        hw_task = regcmd_generator.generate_conv2d(
+            abstract_task,
+            input_handle,
+            weight_handle,
+            output_handle,
+        )
+
+        hw_task.core_mask = abstract_task.core_mask
         return hw_task
 
     def _build_elementwise_task(self, abstract_task, npu_graph, regcmd_generator):

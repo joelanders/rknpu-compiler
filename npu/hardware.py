@@ -198,6 +198,13 @@ TASK_EW_ENABLE_MASK   = 0x0018 # DPU + DPU_RDMA
 TASK_EW_INT_MASK      = 0x0300 # DPU interrupt
 TASK_EW_INT_CLEAR     = 0x1FFFF # Clear all interrupts
 
+# Conv2D Mode 6 task (CNA+CORE+DPU+DPU_RDMA, direct spatial convolution)
+REGCMD_COUNT_MODE6    = 130    # Regcmds per conv2d mode 6 task
+REGCFG_AMOUNT_MODE6   = 126   # Data commands for mode 6
+TASK_ENABLE_MASK_MODE6 = 0x001D  # CNA + DPU + DPU_RDMA
+TASK_INT_MASK_MODE6   = 0x0300 # DPU interrupt
+TASK_INT_CLEAR_MODE6  = 0x1FFFF # Clear all interrupts
+
 
 # =============================================================================
 # Hardware Limits
@@ -321,6 +328,8 @@ class Task:
             return "matmul"
         elif self.enable_mask == TASK_EW_ENABLE_MASK:  # 0x0018
             return "elementwise"
+        elif self.enable_mask == TASK_ENABLE_MASK_MODE6:  # 0x001D
+            return "conv2d"
         elif self.enable_mask == TASK_PPU_ENABLE_MASK:  # 0x0060
             return "postproc"
         else:
@@ -419,6 +428,12 @@ __all__ = [
     'REGCMD_COUNT_EW',
     'REGCFG_AMOUNT_EW',
     'TASK_EW_ENABLE_MASK',
+
+    'REGCMD_COUNT_MODE6',
+    'REGCFG_AMOUNT_MODE6',
+    'TASK_ENABLE_MASK_MODE6',
+    'TASK_INT_MASK_MODE6',
+    'TASK_INT_CLEAR_MODE6',
 
     # Hardware limits
     'NPU_MAX_N_PER_SUBMIT',

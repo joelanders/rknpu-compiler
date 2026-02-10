@@ -369,11 +369,20 @@ class CastOp(Op):
 
 @dataclass
 class Conv2DOp(Op):
-    """2D Convolution operation.
+    """2D Convolution operation (Mode 6 — direct spatial convolution).
 
-    Implemented as 1x1 convolutions in NPU (depthwise separable).
+    The CNA reads input in [C/8, H, W, 8] layout and performs convolution
+    internally. Output is FP16 in [N/8, M_padded, 1, 8] layout.
 
-    Note: Not implemented yet - placeholder for future work.
+    Attributes:
+        name: Operation name
+        input: Input tensor (shape: [H, W, C])
+        weight: Weight tensor (shape: [N, C, kH, kW])
+        output: Output tensor (shape: [H_out, W_out, N])
+        kernel_size: (kH, kW)
+        strides: (sH, sW) — must be equal
+        padding: "valid" (no padding) or "same" (not supported yet)
+        relu: Whether to apply ReLU activation
     """
     name: str
     input: Tensor
@@ -382,12 +391,39 @@ class Conv2DOp(Op):
     kernel_size: tuple[int, int]
     strides: tuple[int, int]
     padding: str
+    relu: bool = False
 
     def __post_init__(self):
         Op.__init__(self, self.name, [self.input, self.weight], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        raise NotImplementedError("Conv2D lowering not implemented yet")
+        """Lower to AbstractConv2DTask."""
+        from npu.npu.abstract import AbstractConv2DTask
+
+        # Extract dimensions from tensor shapes
+        # Input: [H, W, C]
+        inp_shape = self.input.shape
+        H, W, C = inp_shape
+
+        # Weight: [N, C, kH, kW]
+        w_shape = self.weight.shape
+        N = w_shape[0]
+
+        kH, kW = self.kernel_size
+        stride = self.strides[0]  # must be equal
+
+        return AbstractConv2DTask(
+            op_name=self.name,
+            C=C,
+            H=H,
+            W=W,
+            N=N,
+            kH=kH,
+            kW=kW,
+            stride=stride,
+            padding=0,
+            relu=self.relu,
+        )
 
 
 # =============================================================================

@@ -18,12 +18,14 @@ from .device import Device, MEM_TASK, MEM_DEFAULT, RknpuTask
 from .exec_plan import ExecPlan, ExecPlanBuilder, TensorInfo
 from ..lowering.lower import LoweringPass
 from ..npu.allocator import Allocator
-from ..npu.regcmd_gen import RegCmdGenerator, patch_pc_chain
+from ..npu.regcmd_gen import RegCmdGenerator, patch_pc_chain, patch_pc_chain_mode6
+from ..hardware import TASK_ENABLE_MASK_MODE6
 
 # rknpu-py layout helpers (loaded lazily)
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 from rknpu.layout import feature_index
-from rknpu.compute import _scatter_to_feature, _gather_from_feature, pack_weights_fp16
+from rknpu.compute import (_scatter_to_feature, _gather_from_feature, pack_weights_fp16,
+                           pack_conv2d_weights_mode6_fp16)
 
 BASE = 0x10000000  # Allocator base address
 
@@ -128,6 +130,11 @@ class CompiledModel:
         self._input_infos = {t.name: t for t in plan.inputs}
         self._output_infos = {t.name: t for t in plan.outputs}
 
+        # Conv2d metadata
+        self._conv2d_weight_meta = plan.metadata.get('conv2d_weight_meta', {})
+        self._conv2d_input_meta = plan.metadata.get('conv2d_input_meta', {})
+        self._conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
+
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
         # ------------------------------------------------------------------
@@ -200,7 +207,10 @@ class CompiledModel:
                 next_dma = self.regcmd_buf.dma_addr + offset_next * 8
                 next_n_cmds = len(plan.tasks[i + 1].regcmds)
 
-                patch_pc_chain(task_ops, next_dma, next_n_cmds)
+                if plan.tasks[i].enable_mask == TASK_ENABLE_MASK_MODE6:
+                    patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+                else:
+                    patch_pc_chain(task_ops, next_dma, next_n_cmds)
                 self._trace_log('CHAIN', f"task_{i} → task_{i+1}  next_dma=0x{next_dma:x}")
 
         # Upload regcmds
@@ -240,11 +250,16 @@ class CompiledModel:
                                  f"Available: {list(self.tensor_offsets.keys())}")
             wdata_fp16 = wdata.astype(np.float16)
             info = self.tensor_infos[wname]
+            buf_view = self._tensor_buf_view(wname)
 
-            # Weight tensor: K×N shape
-            if len(info.shape) == 2:
+            if wname in self._conv2d_weight_meta:
+                # Conv2d weight: [N, C, kH, kW] → mode 6 layout
+                C_in, kH, kW, N_conv = self._conv2d_weight_meta[wname]
+                pack_conv2d_weights_mode6_fp16(buf_view, wdata_fp16, C_in, kH, kW, N_conv)
+                self._trace_log('PACK', f"'{wname}'  conv2d weights C={C_in} k={kH}x{kW} N={N_conv}")
+            elif len(info.shape) == 2:
+                # Matmul weight tensor: K×N shape
                 K_w, N_w = info.shape
-                buf_view = self._tensor_buf_view(wname)
                 pack_weights_fp16(buf_view, wdata_fp16, K_w, N_w)
                 self._trace_log('PACK', f"'{wname}'  weights {K_w}×{N_w} FP16")
 
@@ -255,10 +270,14 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 9. Pre-compute scatter/gather metadata per tensor
         # ------------------------------------------------------------------
-        self._scatter_meta = {}  # name → (M, K, K_al, Mp, C2_in)
+        self._scatter_meta = {}  # name → (type, ...)
         for name in self._activation_names:
             info = self._input_infos[name]
-            if len(info.shape) == 2:
+            if name in self._conv2d_input_meta:
+                # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
+                C_in, H_in, W_in, C_al = self._conv2d_input_meta[name]
+                self._scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
+            elif len(info.shape) == 2:
                 # Check if this tensor feeds an elementwise task
                 if info.dtype == 'elementwise':
                     H, C = info.shape
@@ -270,10 +289,14 @@ class CompiledModel:
                     Mp = _pad_m(M)
                     self._scatter_meta[name] = ('matmul', M, K, K_al, Mp)
 
-        self._gather_meta = {}  # name → (op_type, M, N, N_al, Mp, C2)
+        self._gather_meta = {}  # name → (op_type, ...)
         for name in self._output_names:
             info = self._output_infos[name]
-            if len(info.shape) == 2:
+            if name in self._conv2d_output_meta:
+                # Conv2d output: FP16 [N_aligned/8, M_padded, 1, 8]
+                N_conv, H_out, W_out, N_al, M_pad = self._conv2d_output_meta[name]
+                self._gather_meta[name] = ('conv2d', N_conv, H_out, W_out, N_al, M_pad)
+            elif len(info.shape) == 2:
                 if name in self._matmul_outputs:
                     M, N = info.shape
                     Mp = _pad_m(M)
@@ -325,7 +348,17 @@ class CompiledModel:
                 continue
 
             buf_view = self._tensor_np(name, np.float16)
-            if meta[0] == 'matmul':
+            if meta[0] == 'conv2d':
+                # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
+                _, C_in, H_in, W_in, C_al = meta
+                C2 = 8
+                buf_view[:] = 0
+                for h in range(H_in):
+                    for w in range(W_in):
+                        for c in range(C_in):
+                            idx = feature_index(C_al, H_in, W_in, C2, c + 1, h + 1, w + 1)
+                            buf_view[idx] = data_fp16[h, w, c]
+            elif meta[0] == 'matmul':
                 _, M, K, K_al, Mp = meta
                 _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
             elif meta[0] == 'ew':
@@ -362,7 +395,20 @@ class CompiledModel:
             if meta is None:
                 continue
 
-            if meta[0] == 'matmul':
+            if meta[0] == 'conv2d':
+                # Conv2d output: FP16 in [N_aligned/8, M_padded, 1, 8]
+                _, N_conv, H_out, W_out, N_al, M_pad = meta
+                C2 = 8
+                npu_data = self._tensor_np(name, np.float16)
+                result = np.zeros((H_out, W_out, N_conv), dtype=np.float32)
+                for h in range(H_out):
+                    for w in range(W_out):
+                        m = h * W_out + w
+                        for n in range(N_conv):
+                            idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
+                            result[h, w, n] = float(npu_data[idx])
+                outputs[name] = result
+            elif meta[0] == 'matmul':
                 _, M, N, N_al, Mp, C2 = meta
                 out = self._tensor_np(name, np.float32)
                 outputs[name] = _gather_from_feature(out, M, N, N_al, Mp, C2)

@@ -431,5 +431,130 @@ class TestConvMode0Executor:
         _assert_close(npu_out, ref, "pw_executor", atol=_conv2d_atol(C, 1, 1))
 
 
+# ===================================================================
+# Phase 6: MobileNetV2 layer validation
+# ===================================================================
+#
+# These are the 6 expansion pointwise layers from MobileNetV2 that we
+# can validate now: pw1x1, bias=True, Clip(0,6), stride=1, groups=1.
+# Shapes match the official RKNN MobileNetV2 trace exactly.
+
+_MOBILENET_LAYERS = [
+    # (layer_idx, onnx_name, H, W, C, N, num_tasks)
+    # Layers 3 & 6 need spatial (M) tiling: M=H*W exceeds 1023 CBUF limit
+    pytest.param(3,  "Conv_5",  112, 112,  16,   96, 7,
+                 id="mnet_L03_Conv5_C16_N96_112x112",
+                 marks=pytest.mark.xfail(reason="needs M-tiling: M=12544 > 1023")),
+    pytest.param(6,  "Conv_10",  56,  56,  24,  144, 4,
+                 id="mnet_L06_Conv10_C24_N144_56x56",
+                 marks=pytest.mark.xfail(reason="needs M-tiling: M=3136 > 1023")),
+    pytest.param(12, "Conv_21",  28,  28,  32,  192, 3, id="mnet_L12_Conv21_C32_N192_28x28"),
+    pytest.param(21, "Conv_38",  14,  14,  64,  384, 3, id="mnet_L21_Conv38_C64_N384_14x14"),
+    pytest.param(33, "Conv_61",  14,  14,  96,  576, 3, id="mnet_L33_Conv61_C96_N576_14x14"),
+    pytest.param(42, "Conv_78",   7,   7, 160,  960, 2, id="mnet_L42_Conv78_C160_N960_7x7"),
+]
+
+# Official trace register values (constant across all 6 layers).
+#
+# NOTE: The official MobileNetV2 trace uses INT8 quantized mode while our
+# compiler operates in FP16.  We only compare registers that should match
+# regardless of data format: the BS pipeline (bias addition via ALU),
+# DPU_RDMA (bias data reading), and EW bypass configuration.
+# BN/activation registers differ because the official runtime handles
+# Clip(0,6) through INT8 quantization, not the BN pipeline.
+_TRACE_BIAS_REGS = {
+    # BS pipeline (bias addition) — same mechanism in INT8 and FP16
+    0x4040: 0x00020150,   # DPU_BS_CFG: bs_bypass=0, alu_bypass=0, mul_bypass=1,
+                          #   relu_bypass=1, bit8=1 (data type), bit17=1 (per-channel)
+    0x4050: 0x00000126,   # DPU_BS_OW_CFG: size_e_0/1/2=1 (FP16), od_bypass=1
+    # EW pipeline (fully bypassed for these layers)
+    0x4070: 0x00000383,   # DPU_EW_CFG: all EW bypasses set
+    # DPU_RDMA (bias data reading)
+    0x501c: 0x00000002,   # Enable BS ALU operand reading (= bias)
+    0x5034: 0x00000001,   # RDMA enable
+    0x5044: 0x00017850,   # RDMA LINE_STRIDE (conv mode, not 0x17849 EW mode)
+    0x5068: 0x01010101,   # RDMA BURST_CFG
+}
+
+
+def _extract_regcmd_map(task):
+    """Extract a {register_offset: value} map from a Task's regcmds."""
+    reg_map = {}
+    for rc in task.regcmds:
+        reg_map[rc.offset] = rc.value
+    return reg_map
+
+
+@pytest.mark.hw
+class TestMobileNetV2Layers:
+    """Validate MobileNetV2 expansion layers on NPU hardware.
+
+    These 6 layers are the pw1x1 + bias + Clip(0,6) expansion layers from
+    MobileNetV2, with exact shapes from the official RKNN trace. They cover
+    the full range of spatial sizes (7x7 to 112x112) and channel counts
+    (16→96 to 160→960).
+    """
+
+    @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
+    def test_numerical_correctness(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
+        """Conv2d output matches CPU reference for exact MobileNetV2 shape."""
+        npu_out, ref = compile_and_run_bias(
+            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
+        # Clip(0,6): verify range
+        assert float(np.min(npu_out)) >= -0.01, (
+            f"{onnx_name}: output has negative values (min={float(np.min(npu_out)):.4f})")
+        assert float(np.max(npu_out)) <= 6.1, (
+            f"{onnx_name}: output exceeds 6.0 (max={float(np.max(npu_out)):.4f})")
+        _assert_close(npu_out, ref, f"{onnx_name} (L{layer_idx})", atol=_conv2d_atol(C, 1, 1))
+
+    @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
+    def test_task_structure(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
+        """Verify task structure: all tasks use 130-regcmd bias template."""
+        graph = _conv2d_bias_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True)
+        npu_graph = LoweringPass(default_precision="float16").run(graph)
+        Allocator(base_addr=0x10000000).allocate(npu_graph)
+        plan = ExecPlanBuilder(base_addr=0x10000000).build(
+            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+
+        assert len(plan.tasks) >= 1, f"{onnx_name}: no tasks generated"
+        for i, task in enumerate(plan.tasks):
+            # Bias path uses 130-regcmd template (Mode 6 layout with DPU_RDMA)
+            assert len(task.regcmds) == 130, (
+                f"{onnx_name} task[{i}]: expected 130 regcmds (bias), got {len(task.regcmds)}")
+            # Enable mask should include DPU_RDMA (0x001D)
+            assert task.enable_mask == 0x001D, (
+                f"{onnx_name} task[{i}]: enable_mask={task.enable_mask:#06x}, expected 0x001D")
+
+    @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
+    def test_bias_registers_match_trace(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
+        """BS pipeline and DPU_RDMA register values match official MobileNetV2 trace.
+
+        These registers control bias addition via the BS ALU and DPU_RDMA data
+        fetch. They should be identical between our FP16 implementation and the
+        official INT8 trace because the bias mechanism is data-format agnostic.
+        """
+        graph = _conv2d_bias_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True)
+        npu_graph = LoweringPass(default_precision="float16").run(graph)
+        Allocator(base_addr=0x10000000).allocate(npu_graph)
+        plan = ExecPlanBuilder(base_addr=0x10000000).build(
+            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+
+        # Check first task's registers against trace
+        reg_map = _extract_regcmd_map(plan.tasks[0])
+
+        mismatches = []
+        for addr, expected in _TRACE_BIAS_REGS.items():
+            actual = reg_map.get(addr)
+            if actual is None:
+                mismatches.append(f"  {addr:#06x}: MISSING (expected {expected:#010x})")
+            elif actual != expected:
+                mismatches.append(
+                    f"  {addr:#06x}: {actual:#010x} (expected {expected:#010x})")
+
+        assert not mismatches, (
+            f"{onnx_name} bias register mismatches vs official trace:\n"
+            + "\n".join(mismatches))
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

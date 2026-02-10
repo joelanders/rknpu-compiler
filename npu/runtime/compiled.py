@@ -281,10 +281,12 @@ class CompiledModel:
                     self._trace_log('PACK', f"'{wname}'  conv2d mode6 C={C_in} k={kH}x{kW} N={N_conv}")
             elif wname in self._conv2d_bias_meta:
                 # Bias tensor: FP32 per-channel, zero-padded to N_aligned
+                # (DPU_RDMA always reads FP32 from BS source, regardless of BS_OW_CFG size_e)
                 N_conv, N_al = self._conv2d_bias_meta[wname]
                 bias_fp32 = np.zeros(N_al, dtype=np.float32)
                 bias_fp32[:N_conv] = wdata.flatten()[:N_conv].astype(np.float32)
-                buf_view[:N_al * 4] = bias_fp32.tobytes()
+                buf_np = buf_view.as_np(dtype=np.float32, count=N_al)
+                buf_np[:N_al] = bias_fp32
                 self._trace_log('PACK', f"'{wname}'  bias N={N_conv} N_al={N_al} FP32")
             elif len(info.shape) == 2:
                 # Matmul weight tensor: K×N shape

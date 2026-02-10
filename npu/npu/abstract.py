@@ -471,6 +471,7 @@ class AbstractConv2DTask(AbstractTask):
             self.outputs[0].size_bytes = max(self.outputs[0].size_bytes, output_size)
 
         # Bias: FP32 per-channel, N_aligned values, zero-padded
+        # (DPU_RDMA always reads FP32 from BS source, regardless of BS_OW_CFG size_e)
         if self.has_bias and len(self.inputs) >= 3:
             bias_size = N_al * 4  # FP32 = 4 bytes per channel
             self.inputs[2].size_bytes = bias_size

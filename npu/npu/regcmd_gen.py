@@ -670,10 +670,8 @@ def fill_conv_mode0_descriptors(
         dpu.bs_alu_bypass = 0      # ALU does bias addition
         dpu.bs_mul_bypass = 1      # MUL bypassed
         dpu.bs_relu_bypass = 1     # ReLU not in BS stage
-        # FP32 element size for BS pipeline (size_e=3 instead of 1)
-        dpu.size_e_0 = 3
-        dpu.size_e_1 = 3
-        dpu.size_e_2 = 3
+        # Keep FP16 element size (size_e=1) for conv_mode=0 BS pipeline
+        # (size_e already set to 1 at line 635; no override needed)
     else:
         dpu.bs_bypass = 1
         dpu.bs_alu_bypass = 1
@@ -1369,12 +1367,12 @@ def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned, bias_dma):
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SRC_A_ADDR); i += 1       # no EW operand
     ops[i] = npuop(OP_REG_DPU_RDMA, 0x02, DPU_RDMA_501C); i += 1           # enable BS ALU reading
     ops[i] = npuop(OP_REG_DPU_RDMA, bias_dma, DPU_RDMA_5020); i += 1       # bias DMA address
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1              # BS line stride
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1              # BS surf stride
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1              # BS line stride (0 for per-channel)
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1              # BS surf stride (0 for per-channel)
     ops[i] = npuop(OP_REG_DPU_RDMA, 0x01, DPU_RDMA_5034); i += 1           # RDMA enable
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SRC_ADDR); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SURF_STRIDE); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17849, DPU_RDMA_LINE_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17850, DPU_RDMA_LINE_STRIDE); i += 1  # conv mode (not 0x17849 EW)
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
@@ -1439,12 +1437,14 @@ class RegCmdGenerator:
             temp_ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
             gen_cna_dpu_regcmds(temp_ops, cna, core, dpu)
 
-            # Build 130-regcmd array: 108 data + 1 pad + 17 DPU_RDMA + 4 PC tail
+            # Build 130-regcmd array: insert DPU_RDMA S_POINTER at [5] (before DPU
+            # registers configure BS pipeline), then 17 DPU_RDMA + 4 PC tail.
+            # Mode 6 layout: [0..4] preamble, [5] RDMA S_PTR, [6..108] CNA/CORE/DPU,
+            # [109..125] RDMA block, [126..129] PC tail.
             ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
-            ops[0:108] = temp_ops[0:108]  # CNA+CORE+DPU (skip old PC tail)
-
-            # Padding register at [108] (duplicate last DPU reg, mirrors Mode 6)
-            ops[108] = temp_ops[107]
+            ops[0:5] = temp_ops[0:5]      # CNA preamble + DPU S_POINTER
+            ops[5] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER)  # init RDMA block
+            ops[6:109] = temp_ops[5:108]   # remaining CNA + CORE + DPU (103 regs)
 
             # DPU_RDMA block at [109..125]
             H_out = task.H_out

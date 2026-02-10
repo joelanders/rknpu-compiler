@@ -440,9 +440,13 @@ class Executor:
         This is the multi-task path used for multi-op graphs (e.g., MLP).
         All tasks share one regcmd buffer, PC chain links consecutive tasks,
         and a single SUBMIT dispatches all tasks to the NPU.
+
+        Intermediate matmul outputs use hardware fp32→fp16 conversion
+        (DPU fp32tofp16_en=1) so no CPU intervention is needed between tasks.
         """
-        from rknpu.compute import _gather_from_feature, _scatter_to_feature
+        from rknpu.compute import _gather_from_feature
         from rknpu.layout import feature_index
+        from ..npu.regcmd_gen import patch_pc_chain
 
         def align_up(val, align):
             return ((val + align - 1) // align) * align
@@ -453,18 +457,34 @@ class Executor:
         task_size = ctypes.sizeof(RknpuTask)
 
         # 1. Patch RegCmds with actual DMA addresses
-        regcmds = []
-        for i in range(0, len(plan.regcmd_buffer), 8):
-            raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
-            raw = _patch_regcmd_value(raw, addr_ranges)
-            regcmds.append(raw)
-        self._trace('PATCH', f"{len(regcmds)} regcmds patched")
+        total_regcmds = plan.total_regcmds
+        regcmd_array = regcmd_buf.as_np(np.uint64, count=total_regcmds)
+        raw = np.frombuffer(plan.regcmd_buffer, dtype=np.uint64)
+        for i in range(len(raw)):
+            regcmd_array[i] = _patch_regcmd_value(int(raw[i]), addr_ranges)
+        self._trace('PATCH', f"{total_regcmds} regcmds patched")
 
-        # 2. Write all patched regcmds to device
-        regcmd_array = regcmd_buf.as_np(np.uint64, count=len(regcmds))
-        regcmd_array[:] = regcmds
+        # 2. PC-chain consecutive tasks
+        for i in range(num_tasks - 1):
+            meta_i = plan.metadata.get(f'task_{i}', {})
+            meta_next = plan.metadata.get(f'task_{i+1}', {})
+            offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
+            offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
+
+            # View into this task's regcmds
+            n_cmds_i = len(plan.tasks[i].regcmds)
+            task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
+
+            # Next task's DMA address and command count
+            next_dma = regcmd_buf.dma_addr + offset_next * 8
+            next_n_cmds = len(plan.tasks[i + 1].regcmds)
+
+            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+            self._trace('CHAIN', f"task_{i} → task_{i+1}  "
+                        f"next_dma=0x{next_dma:x}  next_cmds={next_n_cmds}")
+
         self.device.sync_to_device(regcmd_buf)
-        self._trace('PATCH', f"{len(regcmds)} regcmds patched + uploaded")
+        self._trace('UPLOAD', f"{total_regcmds} regcmds uploaded")
 
         # 3. Zero output and intermediate buffers
         for name, t in plan.tensors.items():
@@ -473,65 +493,37 @@ class Executor:
                 self.device.sync_to_device(buffers[name])
                 self._trace('ZERO', f"'{name}'  zeroed + synced  {buffers[name].size}B")
 
-        # 4. Submit tasks one at a time (sequential single submissions)
-        # Each task gets its own submission — the driver manages sequencing.
-        # After tasks with intermediate FP32 outputs, do CPU-side FP32→FP16 conversion.
-        intermediate_fp32 = plan.metadata.get('intermediate_fp32_outputs', {})
-        C2_out = 4  # FP32 output channel group size
-        C2_in = 8   # FP16 input channel group size
-
+        # 4. Write N task structs into the task buffer
         for i, hw_task in enumerate(plan.tasks):
             meta = plan.metadata.get(f'task_{i}', {})
             offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
 
             task_struct = RknpuTask()
+            task_struct.flags = 0
+            task_struct.op_idx = 0
             task_struct.enable_mask = hw_task.enable_mask
             task_struct.int_mask = hw_task.int_mask
             task_struct.int_clear = hw_task.int_clear
+            task_struct.int_status = 0
             task_struct.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
             task_struct.regcmd_addr = regcmd_buf.dma_addr + offset * 8
 
-            task_buf.write_bytes(bytes(task_struct), offset=0)  # reuse slot 0
-            self.device.sync_to_device(task_buf)
-
-            self._trace('SUBMIT', f"task_{i}  enable=0x{hw_task.enable_mask:04x}  "
+            task_buf.write_bytes(bytes(task_struct), offset=i * task_size)
+            self._trace('TASK', f"task_{i}  enable=0x{hw_task.enable_mask:04x}  "
                         f"regcmds={len(hw_task.regcmds)}  regcmd_addr=0x{task_struct.regcmd_addr:x}")
-            elapsed = self.device.submit(task_buf, core_mask=self.core_mask,
-                                         num_tasks=1, task_start=0)
-            self._trace('', f"         task_{i} elapsed={elapsed}ms")
-            print(f"[Executor] Task {i} completed in {elapsed}ms")
 
-            # CPU-side FP32→FP16 conversion for intermediate outputs
-            if i in intermediate_fp32:
-                tensor_name = intermediate_fp32[i]
-                tensor_info = plan.tensors[tensor_name]
-                buf = buffers[tensor_name]
-                M_inter, N_inter = tensor_info.shape
-                Mp_inter = pad_m(M_inter)
-                N_al_inter = align_up(N_inter, 16)
+        self.device.sync_to_device(task_buf)
 
-                # Read back FP32 output
-                self.device.sync_from_device(buf)
-                fp32_data = buf.as_np(np.float32, count=Mp_inter * N_al_inter)
-                gathered = _gather_from_feature(fp32_data, M_inter, N_inter,
-                                                 N_al_inter, Mp_inter, C2_out)
+        # 5. Single submission for all tasks
+        self._trace('SUBMIT', f"{num_tasks} tasks  single submission  core_mask=0x{self.core_mask:x}")
+        elapsed = self.device.submit(task_buf, core_mask=self.core_mask,
+                                     num_tasks=num_tasks, task_start=0)
+        print(f"[Executor] Completed {num_tasks} tasks in {elapsed}ms (single submit)")
+        self._trace('', f"         elapsed={elapsed}ms")
 
-                # Convert to FP16 and scatter in FP16 feature layout
-                fp16_data = gathered.astype(np.float16)
-                inp = buf.as_np(np.float16, count=Mp_inter * align_up(N_inter, 32))
-                inp[:] = 0
-                _scatter_to_feature(inp, fp16_data, M_inter, N_inter,
-                                    align_up(N_inter, 32), Mp_inter, C2_in)
-                self.device.sync_to_device(buf)
-                self._trace('CVT', f"'{tensor_name}'  FP32→FP16  {M_inter}×{N_inter}")
-
-        # Trace intermediates
-        for name, t in plan.tensors.items():
-            if not t.is_input and not t.is_output:
-                self._trace(' ····', f"'{name}'  intermediate — converted on CPU")
-
-        # 7. Gather output data (only graph outputs, not intermediates)
+        # 6. Gather output data (only graph outputs)
         matmul_outputs = plan.metadata.get('matmul_outputs', set())
+        C2_out = 4  # FP32 output uses C2=4
         outputs = {}
         for output_info in plan.outputs:
             name = output_info.name

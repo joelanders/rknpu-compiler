@@ -419,14 +419,21 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
     dpu.bs_relu_bypass = 0 if relu else 1
     dpu.out_cvt_scale = 1
 
-    # NOTE: output_fp16 flag is tracked but not applied in hardware registers.
-    # Hardware fp32tofp16 (size_e=1, fp32tofp16_en=1) causes timeout on FP16
-    # FC/matmul for unknown reasons. Software FP32→FP16 conversion is done in
-    # the executor between tasks instead.
-    dpu.size_e_2 = pc.size_e
-    dpu.size_e_1 = pc.size_e
-    dpu.size_e_0 = pc.size_e
-    dpu.surf_add = dpu.dst_surf_stride * pc.surf_multiplier
+    if output_fp16:
+        # DPU converts FP32 accumulation to FP16 before DRAM write.
+        # out_precision must reflect the actual DRAM format (FP16),
+        # size_e=1 (2 bytes/elem), surf_multiplier=2 (FP16 surface stride).
+        dpu.out_precision = PREC_FLOAT16
+        dpu.fp32tofp16_en = 1
+        dpu.size_e_2 = 1   # FP16: element_size - 1 = 2 - 1 = 1
+        dpu.size_e_1 = 1
+        dpu.size_e_0 = 1
+        dpu.surf_add = dpu.dst_surf_stride * 2  # FP16 surf multiplier
+    else:
+        dpu.size_e_2 = pc.size_e
+        dpu.size_e_1 = pc.size_e
+        dpu.size_e_0 = pc.size_e
+        dpu.surf_add = dpu.dst_surf_stride * pc.surf_multiplier
     dpu.width_wdma = core.dataout_width
     dpu.height_wdma = core.dataout_height
     dpu.channel_wdma = core.dataout_channel

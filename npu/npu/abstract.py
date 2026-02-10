@@ -169,7 +169,8 @@ class AbstractMatmulTask(AbstractTask):
         # Fix output C size (M×N -> Mp×N_aligned)
         # Use max() to never shrink a buffer that was already sized by another tile
         if self.outputs and self.outputs[0].shape == (self.M, self.N):
-            dtype_size = 4  # FP32 accumulation output
+            # FP16 output when DPU converts fp32→fp16 before DRAM write
+            dtype_size = 2 if self.output_fp16 else 4
             needed = Mp * N_aligned * dtype_size
             self.outputs[0].size_bytes = max(self.outputs[0].size_bytes, needed)
 

@@ -135,6 +135,7 @@ class CompiledModel:
         self._conv2d_input_meta = plan.metadata.get('conv2d_input_meta', {})
         self._conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
         self._conv2d_bias_meta = plan.metadata.get('conv2d_bias_meta', {})
+        self._conv2d_residual_meta = plan.metadata.get('conv2d_residual_meta', {})
 
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
@@ -304,7 +305,11 @@ class CompiledModel:
         self._scatter_meta = {}  # name → (type, ...)
         for name in self._activation_names:
             info = self._input_infos[name]
-            if name in self._conv2d_input_meta:
+            if name in self._conv2d_residual_meta:
+                # Residual: [H_out, W_out, N] → FP16 [N_al/8, M_pad, 1, 8]
+                N_r, H_out, W_out, N_al, M_pad = self._conv2d_residual_meta[name]
+                self._scatter_meta[name] = ('conv2d_residual', N_r, H_out, W_out, N_al, M_pad)
+            elif name in self._conv2d_input_meta:
                 # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
                 C_in, H_in, W_in, C_al = self._conv2d_input_meta[name]
                 self._scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
@@ -381,7 +386,18 @@ class CompiledModel:
                 continue
 
             buf_view = self._tensor_np(name, np.float16)
-            if meta[0] == 'conv2d':
+            if meta[0] == 'conv2d_residual':
+                # Residual: [H_out, W_out, N] → FP16 [N_al/8, M_pad, 1, 8]
+                _, N_r, H_out, W_out, N_al, M_pad = meta
+                C2 = 8
+                buf_view[:] = 0
+                for h in range(H_out):
+                    for w in range(W_out):
+                        m = h * W_out + w
+                        for n in range(N_r):
+                            idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
+                            buf_view[idx] = data_fp16[h, w, n]
+            elif meta[0] == 'conv2d':
                 # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
                 _, C_in, H_in, W_in, C_al = meta
                 C2 = 8

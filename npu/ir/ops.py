@@ -415,12 +415,15 @@ class Conv2DOp(Op):
     padding: str
     relu: bool = False
     bias: Tensor | None = None
+    residual: Tensor | None = None
     mode: int = 0   # 6 = RKNN's direct-conv layout; never produced correct output
 
     def __post_init__(self):
         inputs = [self.input, self.weight]
         if self.bias is not None:
             inputs.append(self.bias)
+        if self.residual is not None:
+            inputs.append(self.residual)
         Op.__init__(self, self.name, inputs, [self.output])
 
     def _compute_padding(self) -> tuple[int, int, int, int]:
@@ -462,7 +465,7 @@ class Conv2DOp(Op):
 
         if self.mode == 0:
             # Mode 0: general convolution via im2col + MAC
-            # Bias handled in DPU BS pipeline (not separate EW task)
+            # Bias handled in DPU BS pipeline, residual in DPU EW pipeline
             compute_task = AbstractConv2DTask(
                 op_name=self.name,
                 C=C,
@@ -479,6 +482,7 @@ class Conv2DOp(Op):
                 pad_right=pad_right,
                 relu=self.relu,
                 has_bias=self.bias is not None,
+                has_residual=self.residual is not None,
                 clip_max=6.0 if self.relu else 0.0,
             )
 
@@ -507,6 +511,7 @@ class Conv2DOp(Op):
                         pad_left=pad_left, pad_right=pad_right,
                         relu=self.relu,
                         has_bias=self.bias is not None,
+                        has_residual=self.residual is not None,
                         clip_max=6.0 if self.relu else 0.0,
                         is_mtile=True,
                         m_offset=h * W_out,
@@ -515,12 +520,14 @@ class Conv2DOp(Op):
                     tile._ir_inputs = [self.input, self.weight]
                     if self.bias is not None:
                         tile._ir_inputs.append(self.bias)
+                    if self.residual is not None:
+                        tile._ir_inputs.append(self.residual)
                     tile._ir_outputs = [self.output]
                     tasks.append(tile)
                     h += h_tile
                 return tasks
 
-            # Mode 0 handles bias in DPU pipeline — no separate EW task
+            # Mode 0 handles bias+residual in DPU pipeline — no separate EW task
             return compute_task
         else:
             # Mode 6: legacy direct spatial convolution (C <= 32, no padding)

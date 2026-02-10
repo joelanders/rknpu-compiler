@@ -555,7 +555,191 @@ class TestMobileNetV2Layers:
 
 
 # ===================================================================
-# Phase 7: M-tiling (spatial tiling along H)
+# Phase 7: Fused residual addition via DPU EW pipeline
+# ===================================================================
+
+def _conv2d_residual_graph(H, W, C, N, kH, kW, stride, padding="valid",
+                            relu=False, has_bias=False, mode=0):
+    """Build OpGraph for conv2d with fused residual (and optional bias)."""
+    if padding == "same":
+        H_out = (H + stride - 1) // stride
+        W_out = (W + stride - 1) // stride
+    else:
+        H_out = (H - kH) // stride + 1
+        W_out = (W - kW) // stride + 1
+
+    g = OpGraph()
+    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
+    weight = Tensor(name="weight", shape=(N, C, kH, kW), dtype="float16")
+    residual = Tensor(name="residual", shape=(H_out, W_out, N), dtype="float16")
+    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
+    g.add_tensor(inp)
+    g.add_tensor(weight)
+    g.add_tensor(residual)
+    g.add_tensor(out)
+
+    bias_tensor = None
+    input_names = ["input", "weight", "residual"]
+    if has_bias:
+        bias_tensor = Tensor(name="bias", shape=(N,), dtype="float32")
+        g.add_tensor(bias_tensor)
+        input_names = ["input", "weight", "bias", "residual"]
+
+    g.add_op(Conv2DOp(
+        name="conv2d",
+        input=inp,
+        weight=weight,
+        bias=bias_tensor,
+        residual=residual,
+        output=out,
+        kernel_size=(kH, kW),
+        strides=(stride, stride),
+        padding=padding,
+        relu=relu,
+        mode=mode,
+    ))
+    g.set_inputs(input_names)
+    g.set_outputs(["output"])
+    return g
+
+
+def conv2d_residual_ref(inp, weights, residual, H, W, C, N, kH, kW, stride,
+                         pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
+                         relu=False, clip_max=0.0, bias=None):
+    """CPU reference: activation(conv(inp, w) + bias) + residual.
+
+    DPU pipeline order: conv → BS(bias) → BN(activation) → EW(residual) → OUT_CVT
+    """
+    # Compute conv2d
+    ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
+                     pad_top=pad_top, pad_bottom=pad_bottom,
+                     pad_left=pad_left, pad_right=pad_right,
+                     relu=False, clip_max=0.0)
+    # Add bias (BS stage)
+    if bias is not None:
+        ref += bias.astype(np.float32).reshape(1, 1, N)
+    # Apply activation (BN stage) — before residual
+    if relu or clip_max > 0:
+        ref = np.maximum(ref, 0)
+    if clip_max > 0:
+        ref = np.minimum(ref, clip_max)
+    # Add residual (EW stage)
+    ref += residual.astype(np.float16).astype(np.float32)
+    return ref
+
+
+def compile_and_run_residual(H, W, C, N, kH, kW, stride, padding="valid",
+                              relu=False, has_bias=False, seed=42):
+    """Compile conv2d+residual graph, execute on NPU, return (npu_out, ref)."""
+    np.random.seed(seed)
+    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
+    weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
+
+    if padding == "same":
+        pad_h = max((H - 1) * stride + kH - H, 0)
+        pad_w = max((W - 1) * stride + kW - W, 0)
+        pt, pb = pad_h // 2, pad_h - pad_h // 2
+        pl, pr = pad_w // 2, pad_w - pad_w // 2
+        H_out = (H + stride - 1) // stride
+        W_out = (W + stride - 1) // stride
+    else:
+        pt = pb = pl = pr = 0
+        H_out = (H - kH) // stride + 1
+        W_out = (W - kW) // stride + 1
+
+    residual = np.random.randn(H_out, W_out, N).astype(np.float32) * 0.3
+
+    bias = None
+    weight_dict = {"weight": weights}
+    if has_bias:
+        bias = np.random.randn(N).astype(np.float32) * 0.5
+        weight_dict["bias"] = bias
+
+    clip_max = 6.0 if relu else 0.0
+    ref = conv2d_residual_ref(inp, weights, residual, H, W, C, N, kH, kW, stride,
+                               pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
+                               relu=relu, clip_max=clip_max, bias=bias)
+
+    graph = _conv2d_residual_graph(H, W, C, N, kH, kW, stride, padding=padding,
+                                    relu=relu, has_bias=has_bias)
+    with CompiledModel(graph, weights=weight_dict) as model:
+        out = model(input=inp, residual=residual)
+        npu_out = out["output"]
+
+    return npu_out, ref
+
+
+@pytest.mark.hw
+class TestConvMode0Residual:
+    """Phase 7: Fused residual addition via DPU EW pipeline."""
+
+    def test_1x1_residual_only(self):
+        """1x1 conv + residual, no bias, no activation."""
+        npu_out, ref = compile_and_run_residual(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, "1x1_residual_only", atol=_conv2d_atol(32, 1, 1))
+
+    def test_1x1_bias_residual(self):
+        """1x1 conv + bias + residual, no activation."""
+        npu_out, ref = compile_and_run_residual(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, has_bias=True)
+        _assert_close(npu_out, ref, "1x1_bias_residual", atol=_conv2d_atol(32, 1, 1))
+
+    def test_1x1_bias_residual_clip6(self):
+        """1x1 conv + bias + Clip(0,6) + residual."""
+        npu_out, ref = compile_and_run_residual(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1,
+            relu=True, has_bias=True)
+        _assert_close(npu_out, ref, "1x1_bias_residual_clip6", atol=_conv2d_atol(32, 1, 1))
+
+    @pytest.mark.parametrize("H,W,C,N", [
+        pytest.param(8, 8, 16, 32, id="res_8x8_C16_N32"),
+        pytest.param(8, 8, 32, 32, id="res_8x8_C32_N32"),
+        pytest.param(8, 8, 64, 32, id="res_8x8_C64_N32"),
+        pytest.param(4, 4, 32, 16, id="res_4x4_C32_N16"),
+        pytest.param(14, 14, 64, 64, id="res_14x14_C64_N64"),
+    ])
+    def test_residual_shapes(self, H, W, C, N):
+        """Fused residual across various (H, W, C, N) shapes."""
+        npu_out, ref = compile_and_run_residual(
+            H, W, C, N, kH=1, kW=1, stride=1, has_bias=True, relu=True)
+        # Extra tolerance for residual: FP16 add introduces additional rounding
+        atol = _conv2d_atol(C, 1, 1) + 0.5
+        _assert_close(npu_out, ref, f"residual C={C} N={N}", atol=atol)
+
+    def test_residual_register_values(self):
+        """Verify DPU_EW_CFG and RDMA_5034 register values for fused residual."""
+        graph = _conv2d_residual_graph(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, has_bias=True, relu=True)
+        npu_graph = LoweringPass(default_precision="float16").run(graph)
+        Allocator(base_addr=0x10000000).allocate(npu_graph)
+        plan = ExecPlanBuilder(base_addr=0x10000000).build(
+            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+
+        assert len(plan.tasks) >= 1
+        reg_map = _extract_regcmd_map(plan.tasks[0])
+
+        # DPU_EW_CFG should be 0x108202C0 (fused EW add, not 0x383 bypass)
+        assert reg_map.get(0x4070) == 0x108202C0, (
+            f"DPU_EW_CFG: {reg_map.get(0x4070):#010x}, expected 0x108202C0")
+
+        # RDMA_5034 should be 0x40000008 (EW active, not 0x01 bias-only)
+        assert reg_map.get(0x5034) == 0x40000008, (
+            f"RDMA_5034: {reg_map.get(0x5034):#010x}, expected 0x40000008")
+
+        # Task should use 130-regcmd template
+        assert len(plan.tasks[0].regcmds) == 130, (
+            f"Expected 130 regcmds, got {len(plan.tasks[0].regcmds)}")
+
+    def test_residual_does_not_regress_bias(self):
+        """Verify bias-only path still produces correct results."""
+        npu_out, ref = compile_and_run_bias(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, "bias_regression", atol=_conv2d_atol(32, 1, 1))
+
+
+# ===================================================================
+# Phase 8: M-tiling (spatial tiling along H)
 # ===================================================================
 
 @pytest.mark.hw

@@ -345,6 +345,7 @@ class AbstractConv2DTask(AbstractTask):
         pad_top, pad_bottom, pad_left, pad_right: Per-side padding (Mode 0)
         relu: Whether to apply ReLU activation
         has_bias: Per-channel bias handled in DPU BS stage (Mode 0)
+        has_residual: Fused residual addition via DPU EW pipeline (Mode 0)
         clip_max: 0=no clip, 6.0=Clip(0,6) via DPU BN_RELUX_CMP (Mode 0)
         core_mask: Which NPU cores to use
     """
@@ -365,6 +366,7 @@ class AbstractConv2DTask(AbstractTask):
     pad_right: int = 0
     relu: bool = False
     has_bias: bool = False
+    has_residual: bool = False
     clip_max: float = 0.0
     core_mask: int | None = None
     allow_fuse: bool = True
@@ -503,6 +505,13 @@ class AbstractConv2DTask(AbstractTask):
         if self.has_bias and len(self.inputs) >= 3:
             bias_size = N_al * 4  # FP32 = 4 bytes per channel
             self.inputs[2].size_bytes = bias_size
+
+        # Residual: FP16 spatial, same layout as output [N_al/8, M_padded, 1, 8]
+        residual_idx = 3 if self.has_bias else 2
+        if self.has_residual and len(self.inputs) > residual_idx:
+            residual_size = N_al * Mp * 2  # FP16
+            self.inputs[residual_idx].size_bytes = max(
+                self.inputs[residual_idx].size_bytes, residual_size)
 
     def __repr__(self) -> str:
         act = "ReLU" if self.relu else "linear"

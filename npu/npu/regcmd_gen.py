@@ -281,6 +281,7 @@ class DpuDesc:
     lut_le_slope_shift: int = 0
     lut_lo_slope_scale: int = 0
     lut_lo_slope_shift: int = 0
+    ew_cfg_override: int | None = None
     s_pointer: int = 0x0E
 
 
@@ -457,6 +458,7 @@ def fill_conv_mode0_descriptors(
     input_dma: int, weights_dma: int, output_dma: int,
     relu: bool = False, clip_max: float = 0.0,
     has_bias: bool = False, bias_dma: int = 0,
+    has_residual: bool = False,
     groups: int = 1,
     H_tile_out: int | None = None,
     m_offset: int = 0,
@@ -689,6 +691,10 @@ def fill_conv_mode0_descriptors(
         dpu.bs_mul_bypass = 1
         dpu.bs_relu_bypass = 1
 
+    # EW stage: fused residual addition
+    if has_residual:
+        dpu.ew_cfg_override = 0x108202C0  # Same as standalone EW add
+
     return cna, core, dpu
 
 
@@ -849,12 +855,15 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     ops[77] = npuop(OP_REG_DPU, dpu.bn_mul_cfg, DPU_BN_MUL_CFG)
     ops[78] = npuop(OP_REG_DPU, dpu.bn_relux_cmp & 0xFFFFFFFF, DPU_BN_RELUX_CMP)
 
-    # EW (Element-Wise) — all bypassed
-    v = (
-        ((dpu.ew_relu_bypass & 0x1) << 9) | ((dpu.ew_op_cvt_bypass & 0x1) << 8)
-        | ((dpu.ew_lut_bypass & 0x1) << 7) | ((dpu.ew_op_bypass & 0x1) << 1)
-        | (dpu.ew_bypass & 0x1)
-    )
+    # EW (Element-Wise) — bypassed unless ew_cfg_override is set (fused residual)
+    if dpu.ew_cfg_override is not None:
+        v = dpu.ew_cfg_override
+    else:
+        v = (
+            ((dpu.ew_relu_bypass & 0x1) << 9) | ((dpu.ew_op_cvt_bypass & 0x1) << 8)
+            | ((dpu.ew_lut_bypass & 0x1) << 7) | ((dpu.ew_op_bypass & 0x1) << 1)
+            | (dpu.ew_bypass & 0x1)
+        )
     ops[79] = npuop(OP_REG_DPU, v, DPU_EW_CFG)
     ops[80] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET)
     ops[81] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE)
@@ -1365,30 +1374,36 @@ def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
     return regcmds
 
 
-def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned, bias_dma):
-    """Write 17 DPU_RDMA registers for per-channel bias reading.
+def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned,
+                        bias_dma=0, has_bias=True,
+                        has_residual=False, residual_dma=0, ew_surf_stride=0):
+    """Write 17 DPU_RDMA registers for bias and/or fused residual reading.
 
-    Configures the DPU_RDMA block to read FP32 bias data (one value per channel)
-    and feed it to the BS ALU for per-channel bias addition.
+    Configures the DPU_RDMA block to:
+    - Read FP32 bias data via BS ALU (when has_bias)
+    - Read FP16 residual data via EW pipeline (when has_residual)
     """
+    # RDMA_5034: 0x01 for bias-only, 0x40000008 when EW residual is active
+    rdma_5034 = 0x40000008 if has_residual else 0x01
+
     i = start_idx
     ops[i] = npuop(OP_REG_DPU_RDMA, W_out - 1, DPU_RDMA_500C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, H_out - 1, DPU_RDMA_5010); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, N_aligned - 1, DPU_RDMA_5014); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SRC_A_ADDR); i += 1       # no EW operand
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0x02, DPU_RDMA_501C); i += 1           # enable BS ALU reading
-    ops[i] = npuop(OP_REG_DPU_RDMA, bias_dma, DPU_RDMA_5020); i += 1       # bias DMA address
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1              # BS line stride (0 for per-channel)
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1              # BS surf stride (0 for per-channel)
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01, DPU_RDMA_5034); i += 1           # RDMA enable
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SRC_ADDR); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SURF_STRIDE); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17850, DPU_RDMA_LINE_STRIDE); i += 1  # conv mode (not 0x17849 EW)
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SRC_A_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x02 if has_bias else 0, DPU_RDMA_501C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, bias_dma if has_bias else 0, DPU_RDMA_5020); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, rdma_5034, DPU_RDMA_5034); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, residual_dma if has_residual else 0, DPU_RDMA_EW_SRC_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_EW_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17850, DPU_RDMA_LINE_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_504C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_506C); i += 1
     return i
 
 
@@ -1407,11 +1422,15 @@ class RegCmdGenerator:
         weight_handle: 'TensorHandle',
         output_handle: 'TensorHandle',
         bias_handle: 'TensorHandle | None' = None,
+        residual_handle: 'TensorHandle | None' = None,
     ) -> Task:
         """Generate RegCmds for conv2d Mode 0 (im2col + MAC).
 
         Uses the same 112-regcmd template as matmul (gen_cna_dpu_regcmds).
         The CNA performs im2col internally based on the spatial dimension registers.
+
+        When bias or residual is present, uses the 130-regcmd template with
+        DPU_RDMA block for BS (bias) and/or EW (residual) pipelines.
 
         Args:
             task: AbstractConv2DTask with mode=0
@@ -1419,14 +1438,16 @@ class RegCmdGenerator:
             weight_handle: Weight tensor (packed as matmul weights)
             output_handle: Output tensor (shape: [H_out, W_out, N])
             bias_handle: Optional bias tensor (per-channel)
+            residual_handle: Optional residual tensor (fused EW add)
 
         Returns:
-            Task with 112 RegCmds programmed
+            Task with 112 or 130 RegCmds programmed
         """
         input_dma = input_handle.dma_addr
         weights_dma = weight_handle.dma_addr
         output_dma = output_handle.dma_addr
         bias_dma = bias_handle.dma_addr if bias_handle else 0
+        residual_dma = residual_handle.dma_addr if residual_handle else 0
 
         cna, core, dpu = fill_conv_mode0_descriptors(
             C=task.C, H=task.H, W=task.W, N=task.N,
@@ -1440,30 +1461,46 @@ class RegCmdGenerator:
             clip_max=task.clip_max,
             has_bias=task.has_bias,
             bias_dma=bias_dma,
+            has_residual=task.has_residual,
             groups=task.groups,
             H_tile_out=task.H_tile_out if task.is_mtile else None,
             m_offset=task.m_offset if task.is_mtile else 0,
         )
 
-        if task.has_bias and bias_handle:
+        has_bias = task.has_bias and bias_handle is not None
+        has_residual = task.has_residual and residual_handle is not None
+
+        if has_bias or has_residual:
             # Generate 112-regcmd template first
             temp_ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
             gen_cna_dpu_regcmds(temp_ops, cna, core, dpu)
 
             # Build 130-regcmd array: insert DPU_RDMA S_POINTER at [5] (before DPU
             # registers configure BS pipeline), then 17 DPU_RDMA + 4 PC tail.
-            # Mode 6 layout: [0..4] preamble, [5] RDMA S_PTR, [6..108] CNA/CORE/DPU,
+            # Layout: [0..4] preamble, [5] RDMA S_PTR, [6..108] CNA/CORE/DPU,
             # [109..125] RDMA block, [126..129] PC tail.
             ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
             ops[0:5] = temp_ops[0:5]      # CNA preamble + DPU S_POINTER
             ops[5] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER)  # init RDMA block
             ops[6:109] = temp_ops[5:108]   # remaining CNA + CORE + DPU (103 regs)
 
+            # Apply EW_CFG override at ops[80] (position 79+1 due to RDMA S_PTR insertion)
+            if has_residual and dpu.ew_cfg_override is not None:
+                ops[80] = npuop(OP_REG_DPU, dpu.ew_cfg_override, DPU_EW_CFG)
+
             # DPU_RDMA block at [109..125]
             H_out_eff = task.H_tile_out if task.is_mtile and task.H_tile_out else task.H_out
             W_out = task.W_out
             N_aligned = ((task.N + 15) // 16) * 16
-            gen_bias_rdma_block(ops, 109, W_out, H_out_eff, N_aligned, bias_dma)
+            H_out = task.H_out
+            Mp = pad_m(H_out * W_out)
+            ew_surf_stride = Mp * 16  # 8 channels × 2 bytes per FP16 surface atom
+
+            gen_bias_rdma_block(ops, 109, W_out, H_out_eff, N_aligned,
+                                bias_dma=bias_dma, has_bias=has_bias,
+                                has_residual=has_residual,
+                                residual_dma=residual_dma,
+                                ew_surf_stride=ew_surf_stride)
 
             # PC tail at [126..129]
             ops[126] = npuop(OP_NONE, 0, 0)
@@ -1480,7 +1517,7 @@ class RegCmdGenerator:
                 int_clear=TASK_INT_CLEAR_MODE6,
             )
         else:
-            # No bias: existing 112-regcmd path
+            # No bias or residual: existing 112-regcmd path
             ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
             gen_cna_dpu_regcmds(ops, cna, core, dpu)
 

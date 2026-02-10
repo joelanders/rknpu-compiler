@@ -232,6 +232,17 @@ class ExecPlanBuilder:
         plan.metadata['conv2d_output_meta'] = conv2d_output_meta
         plan.metadata['conv2d_bias_meta'] = conv2d_bias_meta
 
+        # Residual metadata: same spatial FP16 layout as conv output
+        conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
+        for task_idx, abstract_task in enumerate(npu_graph.tasks):
+            if isinstance(abstract_task, AbstractConv2DTask) and abstract_task.has_residual:
+                t = abstract_task
+                residual_idx = 3 if t.has_bias else 2
+                if len(t.inputs) > residual_idx:
+                    conv2d_residual_meta[t.inputs[residual_idx].name] = (
+                        t.N, t.H_out, t.W_out, t.N_aligned, t.M_padded)
+        plan.metadata['conv2d_residual_meta'] = conv2d_residual_meta
+
         # Register tensor metadata from graph inputs/outputs
         registered = set()
         for tensor_name in npu_graph.inputs:
@@ -360,12 +371,18 @@ class ExecPlanBuilder:
             if abstract_task.has_bias and len(abstract_task.inputs) >= 3:
                 bias_handle = abstract_task.inputs[2]
 
+            residual_handle = None
+            residual_idx = 3 if abstract_task.has_bias else 2
+            if abstract_task.has_residual and len(abstract_task.inputs) > residual_idx:
+                residual_handle = abstract_task.inputs[residual_idx]
+
             hw_task = regcmd_generator.generate_conv_mode0(
                 abstract_task,
                 input_handle,
                 weight_handle,
                 output_handle,
                 bias_handle=bias_handle,
+                residual_handle=residual_handle,
             )
         else:
             # Mode 6: legacy direct spatial (130-regcmd template)

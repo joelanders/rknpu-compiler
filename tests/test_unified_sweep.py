@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from npu.ir import Tensor, MatmulOp, ElementwiseOp, OpGraph, Precision
 from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
-from npu.runtime import ExecPlanBuilder, Executor
+from npu.runtime import ExecPlanBuilder, Executor, CompiledModel
 
 # ---------------------------------------------------------------------------
 # Tolerances
@@ -309,6 +309,78 @@ class TestCombined:
         ok, out, err = compile_and_execute(g, {"input": A, "W1": W1, "W2": W2})
         assert ok, err
         _assert_close(out["output"], ref, "mlp_2layer")
+
+
+# ===================================================================
+# CompiledModel sweep (subset via persistent-buffer path)
+# ===================================================================
+
+# Representative matmul subset: 3 M values × 2 K × 2 N × relu toggle = 24 tests
+_COMPILED_MATMUL = [
+    pytest.param(M, K, N, relu, id=f"cm_M{M}_K{K}_N{N}_relu{int(relu)}")
+    for M in [1, 4, 16]
+    for K in [32, 128]
+    for N in [16, 64]
+    for relu in [False, True]
+]
+
+
+@pytest.mark.hw
+class TestCompiledModel:
+    """Run a representative sweep through CompiledModel instead of raw Executor."""
+
+    @pytest.mark.parametrize("M,K,N,relu", _COMPILED_MATMUL)
+    def test_matmul(self, M, K, N, relu):
+        A = _randn_fp16((M, K), M + K + N)
+        B = _randn_fp16((K, N), M + K + N + 1)
+        ref = (A @ B).astype(np.float32)
+        if relu:
+            ref = np.maximum(ref, 0)
+
+        graph = _matmul_graph(M, K, N, relu)
+        with CompiledModel(graph, weights={"B": B}) as model:
+            out = model(A=A)
+            _assert_close(out["C"], ref, f"cm_M{M}_K{K}_N{N}_relu{int(relu)}")
+
+    def test_mlp_2layer(self):
+        """MLP via CompiledModel: matmul+relu → matmul"""
+        M, K1, K2, N = 4, 64, 128, 32
+        A  = _randn_fp16((M, K1), 1)
+        W1 = _randn_fp16((K1, K2), 2)
+        W2 = _randn_fp16((K2, N), 3)
+
+        hidden = np.maximum((A @ W1).astype(np.float32), 0)
+        ref = (hidden @ W2).astype(np.float32)
+
+        g = OpGraph()
+        A_t  = Tensor(name="input",  shape=(M, K1),  dtype="float16")
+        W1_t = Tensor(name="W1",     shape=(K1, K2), dtype="float16")
+        h_t  = Tensor(name="hidden", shape=(M, K2),  dtype="float16")
+        W2_t = Tensor(name="W2",     shape=(K2, N),  dtype="float16")
+        o_t  = Tensor(name="output", shape=(M, N),   dtype="float16")
+        for t in [A_t, W1_t, h_t, W2_t, o_t]:
+            g.add_tensor(t)
+        g.add_op(MatmulOp(name="layer1", A=A_t,  B=W1_t, C=h_t, relu=True))
+        g.add_op(MatmulOp(name="layer2", A=h_t,  B=W2_t, C=o_t, relu=False))
+        g.set_inputs(["input", "W1", "W2"])
+        g.set_outputs(["output"])
+
+        with CompiledModel(g, weights={"W1": W1, "W2": W2}) as model:
+            out = model(input=A)
+            _assert_close(out["output"], ref, "cm_mlp_2layer")
+
+    def test_repeated_inference(self):
+        """Run same CompiledModel 5x with different inputs."""
+        M, K, N = 4, 64, 32
+        B = _randn_fp16((K, N), 200)
+        graph = _matmul_graph(M, K, N)
+
+        with CompiledModel(graph, weights={"B": B}) as model:
+            for i in range(5):
+                A = _randn_fp16((M, K), 300 + i)
+                ref = (A @ B).astype(np.float32)
+                out = model(A=A)
+                _assert_close(out["C"], ref, f"cm_repeat_{i}")
 
 
 if __name__ == '__main__':

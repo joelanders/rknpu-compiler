@@ -417,6 +417,7 @@ class Conv2DOp(Op):
     bias: Tensor | None = None
     residual: Tensor | None = None
     mode: int = 0   # 6 = RKNN's direct-conv layout; never produced correct output
+    groups: int = 1  # 1=standard conv, C=depthwise conv
 
     def __post_init__(self):
         inputs = [self.input, self.weight]
@@ -463,6 +464,8 @@ class Conv2DOp(Op):
 
         pad_top, pad_bottom, pad_left, pad_right = self._compute_padding()
 
+        is_depthwise = self.groups > 1 and self.groups == C
+
         if self.mode == 0:
             # Mode 0: general convolution via im2col + MAC
             # Bias handled in DPU BS pipeline, residual in DPU EW pipeline
@@ -476,6 +479,7 @@ class Conv2DOp(Op):
                 kW=kW,
                 stride=stride,
                 mode=0,
+                groups=self.groups,
                 pad_top=pad_top,
                 pad_bottom=pad_bottom,
                 pad_left=pad_left,
@@ -484,6 +488,7 @@ class Conv2DOp(Op):
                 has_bias=self.bias is not None,
                 has_residual=self.residual is not None,
                 clip_max=6.0 if self.relu else 0.0,
+                is_depthwise=is_depthwise,
             )
 
             # Check if M-tiling needed (feature_grains 10-bit limit)
@@ -507,12 +512,14 @@ class Conv2DOp(Op):
                         op_name=f"{self.name}_mtile{len(tasks)}",
                         C=C, H=H, W=W, N=N,
                         kH=kH, kW=kW, stride=stride, mode=0,
+                        groups=self.groups,
                         pad_top=pad_top, pad_bottom=pad_bottom,
                         pad_left=pad_left, pad_right=pad_right,
                         relu=self.relu,
                         has_bias=self.bias is not None,
                         has_residual=self.residual is not None,
                         clip_max=6.0 if self.relu else 0.0,
+                        is_depthwise=is_depthwise,
                         is_mtile=True,
                         m_offset=h * W_out,
                         H_tile_out=h_tile,

@@ -211,7 +211,7 @@ class ExecPlanBuilder:
 
         # Store conv2d metadata for scatter/gather
         conv2d_meta = {}
-        conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N, mode)
+        conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N, mode, is_depthwise)
         conv2d_input_meta = {}   # input_name → (C, H, W, C_aligned)
         conv2d_output_meta = {}  # output_name → (N, H_out, W_out, N_aligned, M_padded, mode)
         conv2d_bias_meta = {}    # bias_name → (N, N_aligned)
@@ -219,7 +219,7 @@ class ExecPlanBuilder:
             if isinstance(abstract_task, AbstractConv2DTask):
                 t = abstract_task
                 if len(t.inputs) >= 2:
-                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N, t.mode)
+                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N, t.mode, t.is_depthwise)
                 if len(t.inputs) >= 1:
                     conv2d_input_meta[t.inputs[0].name] = (t.C, t.H, t.W, t.C_aligned)
                 if t.outputs:

@@ -773,5 +773,186 @@ class TestConvMode0MTiling:
         _assert_close(npu_out, ref, "mtile_no_bias", atol=_conv2d_atol(24, 1, 1) * 1.5)
 
 
+# ===================================================================
+# Phase 9: Depthwise 3x3 convolution (groups=C)
+# ===================================================================
+
+def conv2d_depthwise_ref(inp, weight, bias=None, stride=1,
+                          pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
+                          relu=False, clip_max=0.0):
+    """CPU reference depthwise conv2d.
+
+    Args:
+        inp: [H, W, C] input
+        weight: [C, 1, kH, kW] depthwise kernel
+        bias: optional [C] per-channel bias (FP32)
+        stride: spatial stride
+        pad_top, pad_bottom, pad_left, pad_right: per-side padding
+        relu: apply ReLU
+        clip_max: 0=no clip, 6.0=Clip(0,6)
+
+    Returns:
+        [H_out, W_out, C] output (FP32)
+    """
+    inp16 = inp.astype(np.float16).astype(np.float32)
+    w16 = weight.astype(np.float16).astype(np.float32)
+    C = inp.shape[2]
+    kH, kW = weight.shape[2], weight.shape[3]
+
+    if pad_top or pad_bottom or pad_left or pad_right:
+        inp16 = np.pad(inp16,
+                       ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+                       mode='constant', constant_values=0)
+
+    H_padded, W_padded = inp16.shape[0], inp16.shape[1]
+    H_out = (H_padded - kH) // stride + 1
+    W_out = (W_padded - kW) // stride + 1
+    output = np.zeros((H_out, W_out, C), dtype=np.float32)
+
+    for h in range(H_out):
+        for w in range(W_out):
+            for c in range(C):
+                window = inp16[h*stride:h*stride+kH, w*stride:w*stride+kW, c]
+                output[h, w, c] = np.sum(window * w16[c, 0])
+
+    if bias is not None:
+        output += bias.astype(np.float32).reshape(1, 1, -1)
+
+    if relu or clip_max > 0:
+        output = np.maximum(output, 0)
+    if clip_max > 0:
+        output = np.minimum(output, clip_max)
+
+    return output
+
+
+def _conv2d_dw_graph(H, W, C, kH, kW, stride, padding="same",
+                      relu=False, has_bias=False):
+    """Build OpGraph for depthwise conv2d (groups=C, N=C)."""
+    if padding == "same":
+        # Match Conv2DOp._compute_padding: preserves spatial dimensions
+        pad_h = max((H - 1) * stride + kH - H, 0)
+        pad_w = max((W - 1) * stride + kW - W, 0)
+        H_out = (H + pad_h - kH) // stride + 1
+        W_out = (W + pad_w - kW) // stride + 1
+    else:
+        H_out = (H - kH) // stride + 1
+        W_out = (W - kW) // stride + 1
+
+    N = C  # depthwise: N == C
+    g = OpGraph()
+    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
+    weight = Tensor(name="weight", shape=(N, 1, kH, kW), dtype="float16")
+    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
+    g.add_tensor(inp)
+    g.add_tensor(weight)
+    g.add_tensor(out)
+
+    bias_tensor = None
+    input_names = ["input", "weight"]
+    if has_bias:
+        bias_tensor = Tensor(name="bias", shape=(N,), dtype="float32")
+        g.add_tensor(bias_tensor)
+        input_names.append("bias")
+
+    g.add_op(Conv2DOp(
+        name="conv2d",
+        input=inp,
+        weight=weight,
+        bias=bias_tensor,
+        output=out,
+        kernel_size=(kH, kW),
+        strides=(stride, stride),
+        padding=padding,
+        relu=relu,
+        mode=0,
+        groups=C,
+    ))
+    g.set_inputs(input_names)
+    g.set_outputs(["output"])
+    return g
+
+
+def compile_and_run_dw(H, W, C, kH, kW, stride, padding="same",
+                        relu=False, has_bias=False, seed=42):
+    """Compile depthwise conv2d graph, execute on NPU, return (npu_out, ref)."""
+    np.random.seed(seed)
+    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
+    weights = np.random.randn(C, 1, kH, kW).astype(np.float32) * 0.1
+
+    # Compute per-side padding matching Conv2DOp._compute_padding
+    if padding == "same":
+        pad_h = max((H - 1) * stride + kH - H, 0)
+        pad_w = max((W - 1) * stride + kW - W, 0)
+        pt, pb = pad_h // 2, pad_h - pad_h // 2
+        pl, pr = pad_w // 2, pad_w - pad_w // 2
+    else:
+        pt = pb = pl = pr = 0
+
+    bias = None
+    weight_dict = {"weight": weights}
+    if has_bias:
+        bias = np.random.randn(C).astype(np.float32) * 0.5
+        weight_dict["bias"] = bias
+
+    clip_max = 6.0 if relu else 0.0
+    ref = conv2d_depthwise_ref(inp, weights, bias=bias, stride=stride,
+                                pad_top=pt, pad_bottom=pb,
+                                pad_left=pl, pad_right=pr,
+                                relu=relu, clip_max=clip_max)
+
+    graph = _conv2d_dw_graph(H, W, C, kH, kW, stride, padding=padding,
+                              relu=relu, has_bias=has_bias)
+    with CompiledModel(graph, weights=weight_dict) as model:
+        out = model(input=inp)
+        npu_out = out["output"]
+
+    return npu_out, ref
+
+
+@pytest.mark.hw
+class TestConvMode0Depthwise:
+    """Phase 9: Depthwise 3x3 convolution via block-diagonal weights."""
+
+    def test_dw_C8_7x7(self):
+        """Minimal depthwise: C=8, 7x7, stride=1, pad=same."""
+        npu_out, ref = compile_and_run_dw(
+            H=7, W=7, C=8, kH=3, kW=3, stride=1)
+        _assert_close(npu_out, ref, "dw_C8_7x7", atol=_conv2d_atol(8, 3, 3))
+
+    def test_dw_C32_14x14(self):
+        """Core test: C=32, 14x14, stride=1, pad=same."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=32, kH=3, kW=3, stride=1)
+        _assert_close(npu_out, ref, "dw_C32_14x14", atol=_conv2d_atol(32, 3, 3))
+
+    def test_dw_C32_14x14_s2(self):
+        """Strided depthwise: C=32, 14x14, stride=2, pad=same."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=32, kH=3, kW=3, stride=2)
+        _assert_close(npu_out, ref, "dw_C32_14x14_s2", atol=_conv2d_atol(32, 3, 3))
+
+    def test_dw_C32_7x7(self):
+        """C=32, 7x7, stride=1, pad=same."""
+        npu_out, ref = compile_and_run_dw(
+            H=7, W=7, C=32, kH=3, kW=3, stride=1)
+        _assert_close(npu_out, ref, "dw_C32_7x7", atol=_conv2d_atol(32, 3, 3))
+
+    def test_dw_C96_7x7(self):
+        """Larger channels: C=96, 7x7, stride=1, pad=same."""
+        npu_out, ref = compile_and_run_dw(
+            H=7, W=7, C=96, kH=3, kW=3, stride=1)
+        _assert_close(npu_out, ref, "dw_C96_7x7", atol=_conv2d_atol(96, 3, 3))
+
+    def test_dw_bias_relu6(self):
+        """MobileNet pattern: C=32, 14x14, bias + Clip(0,6)."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=32, kH=3, kW=3, stride=1,
+            relu=True, has_bias=True)
+        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
+        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
+        _assert_close(npu_out, ref, "dw_bias_relu6", atol=_conv2d_atol(32, 3, 3))
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

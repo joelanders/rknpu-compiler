@@ -368,6 +368,7 @@ class AbstractConv2DTask(AbstractTask):
     has_bias: bool = False
     has_residual: bool = False
     clip_max: float = 0.0
+    is_depthwise: bool = False
     core_mask: int | None = None
     allow_fuse: bool = True
     inputs: list['TensorHandle'] = None

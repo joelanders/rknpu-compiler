@@ -256,9 +256,10 @@ class CompiledModel:
 
             if wname in self._conv2d_weight_meta:
                 meta = self._conv2d_weight_meta[wname]
-                # Unpack: (C, kH, kW, N, mode)
+                # Unpack: (C, kH, kW, N, mode, is_depthwise)
                 C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
                 mode = meta[4] if len(meta) > 4 else 6
+                is_dw = meta[5] if len(meta) > 5 else False
 
                 if mode == 0:
                     # Mode 0 weight layout: groups of 16 kernels (the last at N % 16);

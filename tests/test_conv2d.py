@@ -61,7 +61,7 @@ def conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=False):
     return ref
 
 
-def _conv2d_graph(H, W, C, N, kH, kW, stride, relu=False):
+def _conv2d_graph(H, W, C, N, kH, kW, stride, relu=False, mode=6):
     """Build OpGraph for a single conv2d op."""
     H_out = (H - kH) // stride + 1
     W_out = (W - kW) // stride + 1
@@ -81,6 +81,7 @@ def _conv2d_graph(H, W, C, N, kH, kW, stride, relu=False):
         strides=(stride, stride),
         padding="valid",
         relu=relu,
+        mode=mode,
     ))
     g.set_inputs(["input", "weight"])
     g.set_outputs(["output"])

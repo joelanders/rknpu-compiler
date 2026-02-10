@@ -318,13 +318,17 @@ class AbstractElementwiseTask(AbstractTask):
 
 @dataclass
 class AbstractConv2DTask(AbstractTask):
-    """Abstract 2D convolution task (Mode 6 — direct spatial convolution).
+    """Abstract 2D convolution task.
 
-    Represents a spatial convolution where the CNA reads input in
-    [C/8, H, W, 8] layout and performs convolution internally.
-    Output is FP16 in [N/8, M_padded, 1, 8] layout.
+    Supports two modes:
+    - Mode 0 (im2col + MAC): General convolution via CNA im2col pipeline.
+      Uses the same 112-regcmd template as matmul. Supports padding, arbitrary
+      C, bias in DPU BS stage, and activation in DPU BN stage.
+    - Mode 6 (direct spatial): Legacy mode for C <= 32, no padding.
+      Uses 130-regcmd template with DPU_RDMA.
 
-    Limitations: C <= 32, no padding, single core.
+    Input layout: [C/8, H, W, 8] spatial FP16 (both modes).
+    Output layout: [N/8, M_padded, 1, 8] FP16 (both modes).
 
     Attributes:
         op_name: Operation name
@@ -335,8 +339,13 @@ class AbstractConv2DTask(AbstractTask):
         kH: Kernel height
         kW: Kernel width
         stride: Stride (H and W, must be equal)
-        padding: Padding (0 for now — Mode 6 doesn't support padding yet)
+        mode: 0=im2col (general), 6=direct spatial (C<=32 legacy)
+        groups: 1=standard conv, C=depthwise conv
+        padding: Legacy padding field (Mode 6)
+        pad_top, pad_bottom, pad_left, pad_right: Per-side padding (Mode 0)
         relu: Whether to apply ReLU activation
+        has_bias: Per-channel bias handled in DPU BS stage (Mode 0)
+        clip_max: 0=no clip, 6.0=Clip(0,6) via DPU BN_RELUX_CMP (Mode 0)
         core_mask: Which NPU cores to use
     """
     op_name: str
@@ -347,8 +356,16 @@ class AbstractConv2DTask(AbstractTask):
     kH: int
     kW: int
     stride: int
+    mode: int = 0
+    groups: int = 1
     padding: int = 0
+    pad_top: int = 0
+    pad_bottom: int = 0
+    pad_left: int = 0
+    pad_right: int = 0
     relu: bool = False
+    has_bias: bool = False
+    clip_max: float = 0.0
     core_mask: int | None = None
     allow_fuse: bool = True
     inputs: list['TensorHandle'] = None
@@ -365,11 +382,11 @@ class AbstractConv2DTask(AbstractTask):
 
     @property
     def H_out(self) -> int:
-        return (self.H - self.kH) // self.stride + 1
+        return (self.H + self.pad_top + self.pad_bottom - self.kH) // self.stride + 1
 
     @property
     def W_out(self) -> int:
-        return (self.W - self.kW) // self.stride + 1
+        return (self.W + self.pad_left + self.pad_right - self.kW) // self.stride + 1
 
     @property
     def M(self) -> int:
@@ -392,8 +409,20 @@ class AbstractConv2DTask(AbstractTask):
 
     @property
     def K_eff(self) -> int:
-        """Effective K dimension: C_aligned * kH * kW."""
-        return self.C_aligned * self.kH * self.kW
+        """Effective K dimension for weight packing.
+
+        Mode 0: C_aligned32 * kH * kW (CNA processes channels in groups of 32)
+        Mode 6: C_aligned32 * kH * kW (legacy)
+        """
+        if self.mode == 0:
+            if self.kH == 1 and self.kW == 1:
+                # 1x1 PW: K = C (aligned to 32 like matmul)
+                return self.C_aligned
+            else:
+                # Spatial: CNA im2col uses 32-channel groups (c2_divisor)
+                return self.C_aligned * self.kH * self.kW
+        else:
+            return self.C_aligned * self.kH * self.kW
 
     @property
     def M_padded(self) -> int:
@@ -403,23 +432,36 @@ class AbstractConv2DTask(AbstractTask):
         return ((M + 3) // 4) * 4
 
     def fix_tensor_sizes(self):
-        """Fix tensor sizes for NPU Mode 6 layout alignment.
+        """Fix tensor sizes for NPU layout alignment.
 
+        Mode 0:
+        - Input: C_aligned * H * W * 2 bytes (spatial FP16 [C/8, H, W, 8])
+        - Weight: K_eff_aligned * N_aligned * 2 bytes (matmul-style packed)
+        - Output: N_aligned * M_padded * 2 bytes (FP16 [N/8, M_padded, 1, 8])
+
+        Mode 6:
         - Input: C_aligned * H * W * 2 bytes (spatial FP16 [C/8, H, W, 8])
         - Weight: kH * kW * N_aligned * C_aligned8 * 2 bytes (mode 6 layout)
         - Output: N_aligned * M_padded * 2 bytes (FP16 [N/8, M_padded, 1, 8])
         """
-        C_al8 = self.C_aligned8
         N_al = self.N_aligned
         Mp = self.M_padded
 
-        # Input: spatial layout [C_aligned/8, H, W, 8], FP16
+        # Input: spatial layout [C_aligned/8, H, W, 8], FP16 (same for both modes)
         input_size = self.C_aligned * self.H * self.W * 2
         if len(self.inputs) >= 1:
             self.inputs[0].size_bytes = max(self.inputs[0].size_bytes, input_size)
 
-        # Weight: mode 6 layout [kpos, N_aligned, C_aligned8], FP16
-        weight_size = self.kH * self.kW * N_al * C_al8 * 2
+        # Weight layout depends on mode
+        if self.mode == 0:
+            # Mode 0: matmul-style packed [K_aligned/16, N_aligned/16, 16, 16]
+            K_eff = self.K_eff
+            K_aligned = ((K_eff + 31) // 32) * 32
+            weight_size = K_aligned * N_al * 2
+        else:
+            # Mode 6: [kpos, N_aligned, C_aligned8] layout
+            weight_size = self.kH * self.kW * N_al * self.C_aligned8 * 2
+
         if len(self.inputs) >= 2:
             self.inputs[1].size_bytes = weight_size
 
@@ -430,9 +472,14 @@ class AbstractConv2DTask(AbstractTask):
 
     def __repr__(self) -> str:
         act = "ReLU" if self.relu else "linear"
-        return (f"AbstractConv2DTask({self.op_name}, C={self.C}, "
+        if self.clip_max > 0:
+            act = f"Clip(0,{self.clip_max})"
+        pad = ""
+        if self.pad_top or self.pad_bottom or self.pad_left or self.pad_right:
+            pad = f", pad=({self.pad_top},{self.pad_bottom},{self.pad_left},{self.pad_right})"
+        return (f"AbstractConv2DTask({self.op_name}, mode={self.mode}, C={self.C}, "
                 f"{self.H}×{self.W}, N={self.N}, k={self.kH}×{self.kW}, "
-                f"s={self.stride}, {act})")
+                f"s={self.stride}{pad}, {act})")
 
 
 # =============================================================================

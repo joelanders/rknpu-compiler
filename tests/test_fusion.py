@@ -68,6 +68,7 @@ def _make_conv2d_relu_graph(H=32, W=32, C=3, N=16, kH=3, kW=3, stride=1):
     conv = Conv2DOp(
         name="conv2d", input=inp, weight=weight, output=mid,
         kernel_size=(kH, kW), strides=(stride, stride), padding="valid",
+        mode=6,
     )
     relu = ElementwiseOp(name="relu", op_type="Relu", inputs=[mid], output=out)
 
@@ -127,6 +128,7 @@ def _make_conv2d_bias_graph(H=32, W=32, C=3, N=16, kH=3, kW=3, stride=1):
     conv = Conv2DOp(
         name="conv2d", input=inp, weight=weight, output=mid,
         kernel_size=(kH, kW), strides=(stride, stride), padding="valid",
+        mode=6,
     )
     add = ElementwiseOp(name="add_bias", op_type="Add", inputs=[mid, bias], output=out)
 

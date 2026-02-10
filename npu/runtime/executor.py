@@ -253,10 +253,30 @@ class Executor:
                 buf = buffers[name]
 
                 if name in conv2d_weight_meta:
-                    # Conv2d weight tensor — pack using mode 6 layout
-                    C_in, kH, kW, N_conv = conv2d_weight_meta[name]
-                    pack_conv2d_weights_mode6_fp16(buf, data, C_in, kH, kW, N_conv)
-                    self._trace('DMA →', f"'{name}'  pack_conv2d_weights C={C_in} k={kH}x{kW} N={N_conv}")
+                    # Conv2d weight tensor — pack using mode-specific layout
+                    meta = conv2d_weight_meta[name]
+                    C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
+                    mode = meta[4] if len(meta) > 4 else 6
+
+                    if mode == 0:
+                        # Mode 0 weight layout: groups of 16 kernels (the last at N % 16);
+                        # within a group, for each 32-channel block, for each tap, kernels x 32
+                        # values.  C_wt matches the descriptor's 32-aligned channel count.
+                        C_wt = ((C_in + 31) // 32) * 32
+                        taps = kH * kW
+                        w = np.zeros((N_conv, taps, C_wt), dtype=np.float16)
+                        w[:, :, :C_in] = data.reshape(N_conv, C_in, taps).transpose(0, 2, 1)
+                        parts = []
+                        for n0 in range(0, N_conv, 16):
+                            grp = w[n0:n0 + 16]
+                            for c0 in range(0, C_wt, 32):
+                                parts.append(grp[:, :, c0:c0 + 32].transpose(1, 0, 2).ravel())
+                        flat = np.concatenate(parts)
+                        buf.as_np(np.float16, count=flat.size)[:] = flat
+                        self._trace('DMA →', f"'{name}'  pack_conv2d_mode0 C_wt={C_wt} k={kH}x{kW} N={N_conv}")
+                    else:
+                        pack_conv2d_weights_mode6_fp16(buf, data, C_in, kH, kW, N_conv)
+                        self._trace('DMA →', f"'{name}'  pack_conv2d_mode6 C={C_in} k={kH}x{kW} N={N_conv}")
                 elif name in conv2d_input_meta:
                     # Conv2d feature input — spatial layout [C_aligned/8, H, W, 8]
                     C_in, H_in, W_in, C_al = conv2d_input_meta[name]
@@ -441,7 +461,8 @@ class Executor:
             conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
             if name in conv2d_output_meta:
                 # Conv2d output: FP16 in [N_aligned/8, M_padded, 1, 8]
-                N_conv, H_out, W_out, N_al, M_pad = conv2d_output_meta[name]
+                meta = conv2d_output_meta[name]
+                N_conv, H_out, W_out, N_al, M_pad = meta[0], meta[1], meta[2], meta[3], meta[4]
                 C2 = 8
                 npu_data = buf.as_np(np.float16, count=N_al * M_pad)
                 result = np.zeros((H_out, W_out, N_conv), dtype=np.float32)

@@ -388,8 +388,9 @@ class CastOp(Op):
 
 @dataclass
 class Conv2DOp(Op):
-    """2D Convolution operation (Mode 6 — direct spatial convolution).
+    """2D Convolution operation.
 
+    Supports Mode 0 (im2col, general) and Mode 6 (direct spatial, C<=32 legacy).
     The CNA reads input in [C/8, H, W, 8] layout and performs convolution
     internally. Output is FP16 in [N/8, M_padded, 1, 8] layout.
 
@@ -400,8 +401,10 @@ class Conv2DOp(Op):
         output: Output tensor (shape: [H_out, W_out, N])
         kernel_size: (kH, kW)
         strides: (sH, sW) — must be equal
-        padding: "valid" (no padding) or "same" (not supported yet)
+        padding: "valid" (no padding) or "same" (pad to preserve spatial dims)
         relu: Whether to apply ReLU activation
+        bias: Optional per-channel bias tensor
+        mode: 0=im2col (general), 6=direct spatial (C<=32 legacy)
     """
     name: str
     input: Tensor
@@ -412,12 +415,32 @@ class Conv2DOp(Op):
     padding: str
     relu: bool = False
     bias: Tensor | None = None
+    mode: int = 0   # 6 = RKNN's direct-conv layout; never produced correct output
 
     def __post_init__(self):
         inputs = [self.input, self.weight]
         if self.bias is not None:
             inputs.append(self.bias)
         Op.__init__(self, self.name, inputs, [self.output])
+
+    def _compute_padding(self) -> tuple[int, int, int, int]:
+        """Compute per-side padding (top, bottom, left, right)."""
+        if self.padding == "valid":
+            return (0, 0, 0, 0)
+        elif self.padding == "same":
+            kH, kW = self.kernel_size
+            sH, sW = self.strides
+            H, W, C = self.input.shape
+            # Total padding needed to preserve spatial dims
+            pad_h = max((H - 1) * sH + kH - H, 0)
+            pad_w = max((W - 1) * sW + kW - W, 0)
+            pad_top = pad_h // 2
+            pad_bottom = pad_h - pad_top
+            pad_left = pad_w // 2
+            pad_right = pad_w - pad_left
+            return (pad_top, pad_bottom, pad_left, pad_right)
+        else:
+            return (0, 0, 0, 0)
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
         """Lower to AbstractConv2DTask, optionally followed by bias EW task."""
@@ -435,33 +458,60 @@ class Conv2DOp(Op):
         kH, kW = self.kernel_size
         stride = self.strides[0]  # must be equal
 
-        compute_task = AbstractConv2DTask(
-            op_name=self.name,
-            C=C,
-            H=H,
-            W=W,
-            N=N,
-            kH=kH,
-            kW=kW,
-            stride=stride,
-            padding=0,
-            relu=self.relu,
-        )
+        pad_top, pad_bottom, pad_left, pad_right = self._compute_padding()
 
-        if self.bias is None:
+        if self.mode == 0:
+            # Mode 0: general convolution via im2col + MAC
+            # Bias handled in DPU BS pipeline (not separate EW task)
+            compute_task = AbstractConv2DTask(
+                op_name=self.name,
+                C=C,
+                H=H,
+                W=W,
+                N=N,
+                kH=kH,
+                kW=kW,
+                stride=stride,
+                mode=0,
+                pad_top=pad_top,
+                pad_bottom=pad_bottom,
+                pad_left=pad_left,
+                pad_right=pad_right,
+                relu=self.relu,
+                has_bias=self.bias is not None,
+                clip_max=6.0 if self.relu else 0.0,
+            )
+            # Mode 0 handles bias in DPU pipeline — no separate EW task
             return compute_task
+        else:
+            # Mode 6: legacy direct spatial convolution (C <= 32, no padding)
+            compute_task = AbstractConv2DTask(
+                op_name=self.name,
+                C=C,
+                H=H,
+                W=W,
+                N=N,
+                kH=kH,
+                kW=kW,
+                stride=stride,
+                mode=6,
+                padding=0,
+                relu=self.relu,
+            )
 
-        # Bias addition task (EW Add in-place)
-        bias_task = AbstractElementwiseTask(
-            op_name=f"{self.name}_bias",
-            op_type="Add",
-            n_inputs=2,
-            shape=self.output.shape,
-        )
-        # Per-task tensor connections for the lowering pass
-        bias_task._ir_inputs = [self.output, self.bias]
-        bias_task._ir_outputs = [self.output]
-        return [compute_task, bias_task]
+            if self.bias is None:
+                return compute_task
+
+            # Mode 6: Bias as separate EW Add task
+            bias_task = AbstractElementwiseTask(
+                op_name=f"{self.name}_bias",
+                op_type="Add",
+                n_inputs=2,
+                shape=self.output.shape,
+            )
+            bias_task._ir_inputs = [self.output, self.bias]
+            bias_task._ir_outputs = [self.output]
+            return [compute_task, bias_task]
 
 
 # =============================================================================

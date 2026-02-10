@@ -208,19 +208,19 @@ class ExecPlanBuilder:
 
         # Store conv2d metadata for scatter/gather
         conv2d_meta = {}
-        conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N)
+        conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N, mode)
         conv2d_input_meta = {}   # input_name → (C, H, W, C_aligned)
-        conv2d_output_meta = {}  # output_name → (N, H_out, W_out, N_aligned, M_padded)
+        conv2d_output_meta = {}  # output_name → (N, H_out, W_out, N_aligned, M_padded, mode)
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
             if isinstance(abstract_task, AbstractConv2DTask):
                 t = abstract_task
                 if len(t.inputs) >= 2:
-                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N)
+                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N, t.mode)
                 if len(t.inputs) >= 1:
                     conv2d_input_meta[t.inputs[0].name] = (t.C, t.H, t.W, t.C_aligned)
                 if t.outputs:
                     conv2d_output_meta[t.outputs[0].name] = (
-                        t.N, t.H_out, t.W_out, t.N_aligned, t.M_padded)
+                        t.N, t.H_out, t.W_out, t.N_aligned, t.M_padded, t.mode)
         plan.metadata['conv2d_weight_meta'] = conv2d_weight_meta
         plan.metadata['conv2d_input_meta'] = conv2d_input_meta
         plan.metadata['conv2d_output_meta'] = conv2d_output_meta
@@ -333,7 +333,7 @@ class ExecPlanBuilder:
         return hw_task
 
     def _build_conv2d_task(self, abstract_task, npu_graph, regcmd_generator):
-        """Build hardware Task for conv2d Mode 6.
+        """Build hardware Task for conv2d (Mode 0 or Mode 6).
 
         Args:
             abstract_task: AbstractConv2DTask
@@ -347,12 +347,27 @@ class ExecPlanBuilder:
         weight_handle = abstract_task.inputs[1]
         output_handle = abstract_task.outputs[0]
 
-        hw_task = regcmd_generator.generate_conv2d(
-            abstract_task,
-            input_handle,
-            weight_handle,
-            output_handle,
-        )
+        if abstract_task.mode == 0:
+            # Mode 0: im2col + MAC (112-regcmd template, same as matmul)
+            bias_handle = None
+            if abstract_task.has_bias and len(abstract_task.inputs) >= 3:
+                bias_handle = abstract_task.inputs[2]
+
+            hw_task = regcmd_generator.generate_conv_mode0(
+                abstract_task,
+                input_handle,
+                weight_handle,
+                output_handle,
+                bias_handle=bias_handle,
+            )
+        else:
+            # Mode 6: legacy direct spatial (130-regcmd template)
+            hw_task = regcmd_generator.generate_conv2d(
+                abstract_task,
+                input_handle,
+                weight_handle,
+                output_handle,
+            )
 
         hw_task.core_mask = abstract_task.core_mask
         return hw_task

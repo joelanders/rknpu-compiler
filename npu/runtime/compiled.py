@@ -253,10 +253,31 @@ class CompiledModel:
             buf_view = self._tensor_buf_view(wname)
 
             if wname in self._conv2d_weight_meta:
-                # Conv2d weight: [N, C, kH, kW] → mode 6 layout
-                C_in, kH, kW, N_conv = self._conv2d_weight_meta[wname]
-                pack_conv2d_weights_mode6_fp16(buf_view, wdata_fp16, C_in, kH, kW, N_conv)
-                self._trace_log('PACK', f"'{wname}'  conv2d weights C={C_in} k={kH}x{kW} N={N_conv}")
+                meta = self._conv2d_weight_meta[wname]
+                # Unpack: (C, kH, kW, N, mode)
+                C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
+                mode = meta[4] if len(meta) > 4 else 6
+
+                if mode == 0:
+                    # Mode 0 weight layout: groups of 16 kernels (the last at N % 16);
+                    # within a group, for each 32-channel block, for each tap, kernels x 32
+                    # values.  C_wt matches the descriptor's 32-aligned channel count.
+                    C_wt = _align_up(C_in, 32)
+                    taps = kH * kW
+                    w = np.zeros((N_conv, taps, C_wt), dtype=np.float16)
+                    w[:, :, :C_in] = wdata_fp16.reshape(N_conv, C_in, taps).transpose(0, 2, 1)
+                    parts = []
+                    for n0 in range(0, N_conv, 16):
+                        grp = w[n0:n0 + 16]
+                        for c0 in range(0, C_wt, 32):
+                            parts.append(grp[:, :, c0:c0 + 32].transpose(1, 0, 2).ravel())
+                    flat = np.concatenate(parts)
+                    buf_view.as_np(np.float16, count=flat.size)[:] = flat
+                    self._trace_log('PACK', f"'{wname}'  conv2d mode0 C_wt={C_wt} k={kH}x{kW} N={N_conv}")
+                else:
+                    # Mode 6: legacy layout
+                    pack_conv2d_weights_mode6_fp16(buf_view, wdata_fp16, C_in, kH, kW, N_conv)
+                    self._trace_log('PACK', f"'{wname}'  conv2d mode6 C={C_in} k={kH}x{kW} N={N_conv}")
             elif len(info.shape) == 2:
                 # Matmul weight tensor: K×N shape
                 K_w, N_w = info.shape
@@ -294,7 +315,9 @@ class CompiledModel:
             info = self._output_infos[name]
             if name in self._conv2d_output_meta:
                 # Conv2d output: FP16 [N_aligned/8, M_padded, 1, 8]
-                N_conv, H_out, W_out, N_al, M_pad = self._conv2d_output_meta[name]
+                meta = self._conv2d_output_meta[name]
+                N_conv, H_out, W_out, N_al, M_pad = meta[0], meta[1], meta[2], meta[3], meta[4]
+                mode = meta[5] if len(meta) > 5 else 6
                 self._gather_meta[name] = ('conv2d', N_conv, H_out, W_out, N_al, M_pad)
             elif len(info.shape) == 2:
                 if name in self._matmul_outputs:

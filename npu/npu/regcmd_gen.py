@@ -259,6 +259,7 @@ class DpuDesc:
     bn_bypass: int = 1
     bn_mul_cfg: int = 0
     bn_alu_cfg: int = 0
+    bn_relux_cmp: int = 0
     ew_bypass: int = 1
     ew_op_bypass: int = 1
     ew_lut_bypass: int = 1
@@ -443,6 +444,235 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
     return cna, core, dpu
 
 
+# =============================================================================
+# fill_conv_mode0_descriptors
+# =============================================================================
+
+import struct as _struct
+
+def fill_conv_mode0_descriptors(
+    C: int, H: int, W: int, N: int,
+    kH: int, kW: int, stride: int,
+    pad_top: int, pad_bottom: int, pad_left: int, pad_right: int,
+    input_dma: int, weights_dma: int, output_dma: int,
+    relu: bool = False, clip_max: float = 0.0,
+    has_bias: bool = False, bias_dma: int = 0,
+    groups: int = 1,
+):
+    """Compute CNA/CORE/DPU descriptors for Mode 0 convolution.
+
+    Mode 0 uses the same 112-regcmd template as matmul (gen_cna_dpu_regcmds).
+    The CNA performs im2col internally based on spatial dimension registers.
+
+    Returns (cna, core, dpu) or raises ValueError on CBUF overflow.
+    """
+    pc = PREC_FP16_CFG
+    elem_size = pc.elem_size  # 2 for FP16
+    C2 = 8  # FP16 channel group size
+
+    # Aligned dimensions
+    C_aligned = ((C + 31) // 32) * 32
+    C_aligned8 = ((C + 7) // 8) * 8
+    N_aligned = ((N + 15) // 16) * 16
+
+    # Output spatial dimensions (with padding)
+    H_out = (H + pad_top + pad_bottom - kH) // stride + 1
+    W_out = (W + pad_left + pad_right - kW) // stride + 1
+    M = H_out * W_out
+    Mp = pad_m(M)
+
+    # Effective K dimension for weight packing
+    # The CNA processes channels in groups of c2_divisor (32 for FP16).
+    # For spatial conv, K_eff must use C_aligned (align32) as the channel stride
+    # within each kernel position, since the CNA's im2col pads channels to 32.
+    if kH == 1 and kW == 1:
+        K_eff = C_aligned  # 1x1: same as matmul K
+    else:
+        K_eff = C_aligned * kH * kW  # Spatial: C_aligned32 per kernel position
+
+    # K_eff aligned to 32 — must match pack_weights_fp16 K alignment
+    K_eff_al32 = ((K_eff + 31) // 32) * 32
+
+    # ---- CNA Descriptor ----
+    cna = CnaDesc()
+    cna.conv_mode = DIRECT_CONV  # 0 for standard conv (same as matmul)
+    cna.in_precision = pc.cna_precision
+    cna.proc_precision = pc.cna_precision
+
+    # Spatial input dimensions (differs from matmul which uses width=1, height=Mp)
+    cna.datain_width = W
+    cna.datain_height = H
+    cna.datain_channel = C_aligned  # Must be aligned to 32 (CNA processes in 32-channel groups)
+
+    # Spatial output dimensions
+    cna.dataout_width = W_out
+    cna.dataout_height = H_out
+    cna.dataout_atomics = H_out * W_out
+
+    # Kernel/weight configuration
+    cna.weight_width = kW
+    cna.weight_height = kH
+    cna.weight_kernels = N
+    cna.weight_bytes_per_kernel = K_eff_al32 * elem_size
+    cna.weight_bytes = cna.weight_bytes_per_kernel * N
+
+    # Strides (for spatial convolution)
+    cna.conv_x_stride = stride
+    cna.conv_y_stride = stride
+
+    # Padding
+    cna.pad_left = pad_left
+    cna.pad_top = pad_top
+    cna.pad_right = pad_right
+    cna.pad_bottom = pad_bottom
+
+    # feature_grains: controls how many output positions per CBUF load
+    # For Mode 0, use Mp + 1 (same as matmul, limits to ~1020 spatial positions)
+    if Mp + 1 > 1023:
+        raise ValueError(
+            f"Mode 0: M_padded={Mp}, feature_grains={Mp+1} exceeds 10-bit max (1023). "
+            f"Need spatial tiling for H_out={H_out}×W_out={W_out}."
+        )
+    cna.feature_grains = Mp + 1
+
+    # CBUF bank allocation — use K_eff_al32 to match packed weight layout
+    fd_bytes = Mp * K_eff_al32 * elem_size
+    fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    if fd_banks > NPU_CBUF_BANKS - 1:
+        raise ValueError(
+            f"Mode 0: feature data needs {fd_banks} banks, max is {NPU_CBUF_BANKS - 1}"
+        )
+    if cna.weight_bytes_per_kernel > NPU_CBUF_BANK_SIZE:
+        raise ValueError("Mode 0: weight bytes per kernel exceeds one CBUF bank")
+    weight_banks = NPU_CBUF_BANKS - fd_banks
+
+    cna.weight_bank = weight_banks
+    cna.data_bank = fd_banks
+
+    # kernel_groups: how many weight passes for N
+    weight_capacity = weight_banks * NPU_CBUF_BANK_SIZE
+    kernels_per_group = weight_capacity // cna.weight_bytes_per_kernel
+    if kernels_per_group == 0:
+        raise ValueError("Mode 0: zero kernels per group — N too large for CBUF")
+    num_groups = (N + kernels_per_group - 1) // kernels_per_group
+    cna.kernel_groups = num_groups - 1
+
+    # Multi-pass double-buffering constraint
+    if num_groups > 1:
+        if 32 * K_eff_al32 + NPU_CBUF_BANK_SIZE / 2 > weight_banks * NPU_CBUF_BANK_SIZE:
+            raise ValueError("Mode 0: multi-pass double-buffering constraint violated")
+
+    # data_entries: CBUF data slices — also determines the im2col row stride.
+    # The CNA's im2col computes row_stride = data_entries * C2 elements.
+    # For spatial conv (kH>1 or kW>1), data_entries must equal W so that
+    # row_stride = W * C2, matching the [C/C2, H, W, C2] feature layout.
+    # For 1×1 PW, use K_eff_al32 / c2_divisor (same as matmul).
+    if kH > 1 or kW > 1:
+        cna.data_entries = W
+    else:
+        cna.data_entries = (K_eff_al32 + pc.c2_divisor - 1) // pc.c2_divisor
+    cna.data_sign = 1
+    cna.cvt_type = 1
+    cna.cvt_bypass = 1
+    cna.cvt_scale0 = 1
+    cna.cvt_scale1 = 1
+    cna.cvt_scale2 = 1
+    cna.cvt_scale3 = 1
+    cna.fc_skip_en = 0
+
+    # Input DMA address
+    cna.feature_base_addr = input_dma
+
+    # DMA burst lengths
+    cna.weight_burst_len = 0xF
+    cna.data_burst_len = 0xF
+
+    # DMA strides for spatial [C/8, H, W, 8] layout
+    # line_stride: between consecutive rows (in register units = bytes / 4)
+    # For spatial: one row = W pixels × C2 channels × elem_size bytes
+    cna.line_stride = W * 4  # W * C2 * elem_size / 4 = W * 8 * 2 / 4 = W * 4
+    # surf_stride: between channel surfaces
+    surf = cna.line_stride * (H // 4 - 1)
+    if surf < 0:
+        surf += 1
+    cna.surf_stride = surf
+
+    # DMA dimensions (match datain dimensions)
+    cna.dma_width = W
+    cna.dma_height = H
+    cna.dma_channel = C_aligned
+
+    # Weight address (decompress channel used as weight DMA)
+    cna.decompress_addr0 = weights_dma
+
+    # ---- CORE Descriptor ----
+    core = CoreDesc()
+    core.proc_precision = pc.cna_precision
+    core.qd_en = pc.core_qd_en
+    core.dataout_height = H_out - 1
+    core.dataout_width = W_out - 1
+    core.dataout_channel = N_aligned - 1
+
+    # ---- DPU Descriptor ----
+    dpu = DpuDesc()
+    dpu.burst_len = 0xF
+    dpu.conv_mode = DIRECT_CONV
+    dpu.output_mode = 2
+    # Mode 0 always outputs FP16 (DPU converts fp32 accumulation to fp16)
+    dpu.out_precision = PREC_FLOAT16
+    dpu.in_precision = pc.cna_precision
+    dpu.proc_precision = pc.cna_precision
+    dpu.fp32tofp16_en = 1
+
+    dpu.dst_base_addr = output_dma
+    dpu.dst_surf_stride = H_out * W_out  # spatial output stride
+
+    # DPU data cube dimensions (0-based)
+    dpu.width = W_out - 1
+    dpu.height = H_out - 1
+    dpu.channel = N_aligned - 1
+
+    # FP16 output element size code
+    dpu.size_e_2 = 1  # FP16: elem_size - 1 = 2 - 1 = 1
+    dpu.size_e_1 = 1
+    dpu.size_e_0 = 1
+
+    # Surface stride (FP16 multiplier = 2)
+    dpu.surf_add = dpu.dst_surf_stride * 2
+
+    dpu.out_cvt_scale = 1
+
+    # WDMA dimensions
+    dpu.width_wdma = core.dataout_width
+    dpu.height_wdma = core.dataout_height
+    dpu.channel_wdma = core.dataout_channel
+
+    # ---- Activation via BN stage ----
+    # BN stage handles ReLU and Clip(0,6) for Mode 0
+    if relu or clip_max > 0:
+        dpu.bn_bypass = 0
+        dpu.bn_relu_bypass = 0
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+        # BN_RELUX_CMP: float32 bit pattern for clip max value
+        # 0x40C00000 = float32(6.0) for Clip(0,6)
+        if clip_max > 0:
+            dpu.bn_relux_cmp = _struct.unpack('<I', _struct.pack('<f', clip_max))[0]
+    else:
+        dpu.bn_bypass = 1
+        dpu.bn_relu_bypass = 1
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+
+    # BS stage: bypassed for now (bias support is Phase 5)
+    # When bias is added, bs_bypass=0, bs_alu_bypass=0
+    dpu.bs_bypass = 1
+    dpu.bs_alu_bypass = 1
+    dpu.bs_mul_bypass = 1
+    dpu.bs_relu_bypass = 1
+
+    return cna, core, dpu
+
 
 # =============================================================================
 # gen_cna_dpu_regcmds
@@ -597,7 +827,7 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     ops[75] = npuop(OP_REG_DPU, v, DPU_BN_CFG)
     ops[76] = npuop(OP_REG_DPU, dpu.bn_alu_cfg, DPU_BN_ALU_CFG)
     ops[77] = npuop(OP_REG_DPU, dpu.bn_mul_cfg, DPU_BN_MUL_CFG)
-    ops[78] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP)
+    ops[78] = npuop(OP_REG_DPU, dpu.bn_relux_cmp & 0xFFFFFFFF, DPU_BN_RELUX_CMP)
 
     # EW (Element-Wise) — all bypassed
     v = (
@@ -1084,6 +1314,37 @@ def patch_pc_chain_mode6(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int =
 from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
 
 
+def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
+    """Convert numpy uint64 register command array to list of RegCmd objects.
+
+    Shared helper for all generate_* methods to avoid duplicated decode logic.
+    """
+    regcmds = []
+    for i in range(count):
+        op_val = int(ops[i])
+        op = (op_val >> 48) & 0xFFFF
+        value = (op_val >> 16) & 0xFFFFFFFF
+        reg = op_val & 0xFFFF
+
+        if op == OP_REG_CNA:
+            block = BlockType.CNA
+        elif op == OP_REG_CORE:
+            block = BlockType.CORE
+        elif op == OP_REG_DPU:
+            block = BlockType.DPU
+        elif op == OP_REG_DPU_RDMA:
+            block = BlockType.DPU_RDMA
+        elif op == OP_REG_PC:
+            block = BlockType.PC
+        elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
+            block = op
+        else:
+            block = BlockType(op & 0xFF00)
+
+        regcmds.append(RegCmd(block, value, reg))
+    return regcmds
+
+
 @dataclass
 class RegCmdGenerator:
     """Generate RegCmds for AbstractTasks using real NPU register format.
@@ -1091,6 +1352,62 @@ class RegCmdGenerator:
     This is the correct implementation ported from rknpu-py.
     """
     base_addr: int = 0x10000000
+
+    def generate_conv_mode0(
+        self,
+        task: AbstractConv2DTask,
+        input_handle: 'TensorHandle',
+        weight_handle: 'TensorHandle',
+        output_handle: 'TensorHandle',
+        bias_handle: 'TensorHandle | None' = None,
+    ) -> Task:
+        """Generate RegCmds for conv2d Mode 0 (im2col + MAC).
+
+        Uses the same 112-regcmd template as matmul (gen_cna_dpu_regcmds).
+        The CNA performs im2col internally based on the spatial dimension registers.
+
+        Args:
+            task: AbstractConv2DTask with mode=0
+            input_handle: Input tensor (shape: [H, W, C])
+            weight_handle: Weight tensor (packed as matmul weights)
+            output_handle: Output tensor (shape: [H_out, W_out, N])
+            bias_handle: Optional bias tensor (per-channel)
+
+        Returns:
+            Task with 112 RegCmds programmed
+        """
+        input_dma = input_handle.dma_addr
+        weights_dma = weight_handle.dma_addr
+        output_dma = output_handle.dma_addr
+        bias_dma = bias_handle.dma_addr if bias_handle else 0
+
+        cna, core, dpu = fill_conv_mode0_descriptors(
+            C=task.C, H=task.H, W=task.W, N=task.N,
+            kH=task.kH, kW=task.kW, stride=task.stride,
+            pad_top=task.pad_top, pad_bottom=task.pad_bottom,
+            pad_left=task.pad_left, pad_right=task.pad_right,
+            input_dma=input_dma,
+            weights_dma=weights_dma,
+            output_dma=output_dma,
+            relu=task.relu,
+            clip_max=task.clip_max,
+            has_bias=task.has_bias,
+            bias_dma=bias_dma,
+            groups=task.groups,
+        )
+
+        # Generate 112 register commands (same template as matmul)
+        ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
+        gen_cna_dpu_regcmds(ops, cna, core, dpu)
+
+        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
+
+        return Task(
+            regcmds=regcmds,
+            enable_mask=TASK_ENABLE_MASK,
+            int_mask=TASK_INT_MASK,
+            int_clear=TASK_INT_CLEAR,
+        )
 
     def generate_matmul(
         self,
@@ -1176,42 +1493,14 @@ class RegCmdGenerator:
         ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
         gen_cna_dpu_regcmds(ops, cna, core, dpu)
 
-        # Convert numpy array to list of RegCmd objects
-        regcmds = []
-        for i in range(REGCMD_COUNT):
-            # Decode: [op:16][value:32][reg:16]
-            op_val = int(ops[i])  # Convert numpy uint64 to Python int
-            op = (op_val >> 48) & 0xFFFF
-            value = (op_val >> 16) & 0xFFFFFFFF
-            reg = op_val & 0xFFFF
+        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
 
-            # Map op code to BlockType
-            if op == OP_REG_CNA:
-                block = BlockType.CNA
-            elif op == OP_REG_CORE:
-                block = BlockType.CORE
-            elif op == OP_REG_DPU:
-                block = BlockType.DPU
-            elif op == OP_REG_PC:
-                block = BlockType.PC
-            elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
-                # Special opcodes - use the raw opcode value directly (not BlockType)
-                # This preserves the full opcode in the encoded output
-                block = op  # Use raw int, not BlockType enum
-            else:
-                block = BlockType(op & 0xFF00)  # Extract block ID
-
-            regcmds.append(RegCmd(block, value, reg))
-
-        # Create Task
-        hw_task = Task(
+        return Task(
             regcmds=regcmds,
             enable_mask=TASK_ENABLE_MASK,
             int_mask=TASK_INT_MASK,
             int_clear=TASK_INT_CLEAR,
         )
-
-        return hw_task
 
     def generate_elementwise(
         self,
@@ -1271,36 +1560,14 @@ class RegCmdGenerator:
         gen_ew_op(ops, op_type, cube_w, cube_h, cube_c,
                   src_a_dma, src_b_dma, dst_dma, surf_stride)
 
-        # Convert numpy array to list of RegCmd objects
-        regcmds = []
-        for i in range(REGCMD_COUNT_EW):
-            op_val = int(ops[i])
-            op = (op_val >> 48) & 0xFFFF
-            value = (op_val >> 16) & 0xFFFFFFFF
-            reg = op_val & 0xFFFF
+        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_EW)
 
-            if op == OP_REG_DPU:
-                block = BlockType.DPU
-            elif op == OP_REG_DPU_RDMA:
-                block = BlockType.DPU_RDMA
-            elif op == OP_REG_PC:
-                block = BlockType.PC
-            elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
-                block = op
-            else:
-                block = BlockType(op & 0xFF00)
-
-            regcmds.append(RegCmd(block, value, reg))
-
-        # Create Task
-        hw_task = Task(
+        return Task(
             regcmds=regcmds,
             enable_mask=TASK_EW_ENABLE_MASK,
             int_mask=TASK_EW_INT_MASK,
             int_clear=TASK_EW_INT_CLEAR,
         )
-
-        return hw_task
 
     def generate_conv2d(
         self,
@@ -1351,36 +1618,11 @@ class RegCmdGenerator:
             relu=task.relu,
         )
 
-        # Convert numpy array to list of RegCmd objects
-        regcmds = []
-        for i in range(REGCMD_COUNT_MODE6):
-            op_val = int(ops[i])
-            op = (op_val >> 48) & 0xFFFF
-            value = (op_val >> 16) & 0xFFFFFFFF
-            reg = op_val & 0xFFFF
+        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
 
-            if op == OP_REG_CNA:
-                block = BlockType.CNA
-            elif op == OP_REG_CORE:
-                block = BlockType.CORE
-            elif op == OP_REG_DPU:
-                block = BlockType.DPU
-            elif op == OP_REG_DPU_RDMA:
-                block = BlockType.DPU_RDMA
-            elif op == OP_REG_PC:
-                block = BlockType.PC
-            elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
-                block = op
-            else:
-                block = BlockType(op & 0xFF00)
-
-            regcmds.append(RegCmd(block, value, reg))
-
-        hw_task = Task(
+        return Task(
             regcmds=regcmds,
             enable_mask=TASK_ENABLE_MASK_MODE6,
             int_mask=TASK_INT_MASK_MODE6,
             int_clear=TASK_INT_CLEAR_MODE6,
         )
-
-        return hw_task

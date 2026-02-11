@@ -469,6 +469,8 @@ class Conv2DOp(Op):
         if self.mode == 0:
             # Mode 0: general convolution via im2col + MAC
             # Bias handled in DPU BS pipeline, residual in DPU EW pipeline
+            # DW (is_depthwise=True) uses conv_mode=3 natively
+
             compute_task = AbstractConv2DTask(
                 op_name=self.name,
                 C=C,

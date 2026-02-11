@@ -443,10 +443,14 @@ class AbstractConv2DTask(AbstractTask):
         """Effective K dimension for weight packing.
 
         Mode 0: C_aligned32 * kH * kW (CNA processes channels in groups of 32)
+        Mode 0 DW (conv_mode=3): C * kH * kW (no alignment!)
         Mode 6: C_aligned32 * kH * kW (legacy)
         """
         if self.mode == 0:
-            if self.kH == 1 and self.kW == 1:
+            if self.is_depthwise:
+                # conv_mode=3 DW: K_eff = C * kH * kW (no channel alignment)
+                return self.C * self.kH * self.kW
+            elif self.kH == 1 and self.kW == 1:
                 # 1x1 PW: K = C (aligned to 32 like matmul)
                 return self.C_aligned
             else:
@@ -485,10 +489,17 @@ class AbstractConv2DTask(AbstractTask):
 
         # Weight layout depends on mode
         if self.mode == 0:
-            # Mode 0: matmul-style packed [K_aligned/16, N_aligned/16, 16, 16]
-            K_eff = self.K_eff
-            K_aligned = ((K_eff + 31) // 32) * 32
-            weight_size = K_aligned * N_al * 2
+            if self.is_depthwise:
+                # DW mode 3: group-of-32 position-major, K_eff = C * kH * kW
+                # Weight shape: [ceil(C/32) * 32 * kH * kW] flat FP16
+                K_eff = self.K_eff
+                K_aligned = ((K_eff + 31) // 32) * 32
+                weight_size = K_aligned * 2  # Single "kernel" (weight_kernels=1)
+            else:
+                # Mode 0: matmul-style packed [K_aligned/16, N_aligned/16, 16, 16]
+                K_eff = self.K_eff
+                K_aligned = ((K_eff + 31) // 32) * 32
+                weight_size = K_aligned * N_al * 2
         else:
             # Mode 6: [kpos, N_aligned, C_aligned8] layout
             weight_size = self.kH * self.kW * N_al * self.C_aligned8 * 2

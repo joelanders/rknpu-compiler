@@ -215,12 +215,14 @@ class CnaDesc:
     dma_height: int = 0
     dma_channel: int = 0
     decompress_addr0: int = 0
+    datain_channel_upper: int | None = None  # Override upper half of CNA_DATA_SIZE1
 
 
 @dataclass
 class CoreDesc:
     proc_precision: int = 0
     qd_en: int = 0
+    dw_flag: int = 0  # bit 1 of CORE_MISC_CFG: set for conv_mode=3 DW
     dataout_height: int = 0
     dataout_width: int = 0
     dataout_channel: int = 0
@@ -283,6 +285,7 @@ class DpuDesc:
     lut_lo_slope_shift: int = 0
     ew_cfg_override: int | None = None
     s_pointer: int = 0x0E
+    bn_dw_mode: bool = False  # DW Mode B: bit7 set, bit17 NOT set in BN_CFG
 
 
 # =============================================================================
@@ -446,10 +449,236 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
 
 
 # =============================================================================
-# fill_conv_mode0_descriptors
+# Depthwise conv_mode=3 descriptors
 # =============================================================================
 
 import struct as _struct
+
+DW_MODE3 = 3  # Hardware conv_mode for depthwise convolution
+
+
+def _feature_grains(H_in, kH, pad_top, data_entries, data_bank):
+    """CNA feature_grains: input rows held in CBUF (shared by mode 0 and DW).
+
+    Depthwise needs the real row count too: a small constant such as C/32
+    only works while the whole input fits the default line buffering
+    (roughly 12x12).
+    """
+    fg_max = H_in + kH + pad_top
+    if data_bank <= 1 or fg_max * data_entries <= 768:
+        fg = fg_max
+    else:
+        fg = min(fg_max - 1, max(9, -(-1120 // data_entries)))
+    return min(fg, 1023)
+
+
+def _fill_dw_mode3_descriptors(
+    C: int, H: int, W: int, N: int,
+    kH: int, kW: int, stride: int,
+    pad_top: int, pad_bottom: int, pad_left: int, pad_right: int,
+    input_dma: int, weights_dma: int, output_dma: int,
+    relu: bool = False, clip_max: float = 0.0,
+    has_bias: bool = False, bias_dma: int = 0,
+    H_tile_out: int | None = None,
+    m_offset: int = 0,
+):
+    """Compute CNA/CORE/DPU descriptors for depthwise conv_mode=3.
+
+    conv_mode=3 is the native DW mode: CNA performs im2col on the depthwise
+    input (weight_width=kW, weight_height=kH, weight_kernels=1) and the MAC
+    array processes all channels of a single output pixel simultaneously.
+
+    Key formulas (verified against official MobileNetV2 hardware trace):
+    - K_eff = C * kH * kW (no alignment!)
+    - wbpk = K_eff * 2 (FP16)
+    - weight_kernels = 1 (always)
+    - datain_channel = C (exact channel count, not aligned)
+    - data_entries = W * ceil(C / 32)
+    - feature_grains = input rows held in CBUF (as mode 0)
+    - CBUF: fd_banks = ceil(H * W * C * 2 / BANK_SIZE)
+    - BS pipeline uses FP32 (size_e=3), surf_add = M_padded * 4
+    - CORE_MISC_CFG bit 1 = 1 (DW flag)
+
+    Currently supports C >= 192 (large C mode). Small C (< 192) uses
+    din_ch=32 spatial rearrangement which is not yet implemented.
+    """
+    pc = PREC_FP16_CFG
+    elem_size = pc.elem_size  # 2 for FP16
+
+    # DW: N must equal C
+    assert N == C, f"Depthwise requires N==C, got N={N}, C={C}"
+
+    # Output spatial dimensions
+    H_out = (H + pad_top + pad_bottom - kH) // stride + 1
+    W_out = (W + pad_left + pad_right - kW) // stride + 1
+    M_full = H_out * W_out
+    M_padded_full = pad_m(M_full)
+
+    N_aligned = ((N + 15) // 16) * 16
+
+    # K_eff: exact C * kernel_size (no alignment for mode 3)
+    K_eff = C * kH * kW
+    wbpk = K_eff * elem_size  # weight bytes per kernel
+
+    # ---- CNA Descriptor ----
+    cna = CnaDesc()
+    cna.conv_mode = DW_MODE3
+    cna.in_precision = pc.cna_precision
+    cna.proc_precision = pc.cna_precision
+
+    # Input dimensions (real spatial, no rearrangement for large C)
+    cna.datain_width = W
+    cna.datain_height = H
+    cna.datain_channel = C  # Exact channel count (NOT C_aligned)
+    # Upper half of CNA_DATA_SIZE1: capped to 6-bit max for mode 3
+    if C > 64:
+        cna.datain_channel_upper = min(C - 1, 63)
+
+    # Output dimensions
+    cna.dataout_width = W_out
+    cna.dataout_height = H_out
+    cna.dataout_atomics = H_out * W_out
+
+    # Weight: mode 3 uses real kernel dimensions, kernels=1
+    cna.weight_width = kW
+    cna.weight_height = kH
+    cna.weight_kernels = 1
+    cna.weight_bytes_per_kernel = wbpk
+    cna.weight_bytes = wbpk  # kernels=1, so total = per_kernel
+
+    # Stride and padding (real values, CNA does im2col)
+    cna.conv_x_stride = stride
+    cna.conv_y_stride = stride
+    cna.pad_left = pad_left
+    cna.pad_top = pad_top
+    cna.pad_right = pad_right
+    cna.pad_bottom = pad_bottom
+
+    # Feature grains: C/32 for large C (verified against trace)
+
+    # CBUF bank allocation: fd_banks = ceil(H * W * C * 2 / BANK_SIZE)
+    fd_bytes = H * W * C * elem_size
+    fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    if fd_banks > NPU_CBUF_BANKS - 1:
+        raise ValueError(
+            f"DW mode 3: feature data needs {fd_banks} banks, "
+            f"max is {NPU_CBUF_BANKS - 1}. C={C}, H={H}, W={W}")
+    weight_banks = NPU_CBUF_BANKS - fd_banks
+
+    cna.data_bank = fd_banks
+    cna.weight_bank = weight_banks
+
+    # Kernel groups: always 0 for mode 3 (weight_kernels=1)
+    cna.kernel_groups = 0
+
+    # Data entries: W * ceil(C / 32)
+    cna.data_entries = W * ((C + 31) // 32)
+    cna.feature_grains = _feature_grains(H, kH, pad_top, cna.data_entries, cna.data_bank)
+    cna.data_sign = 1
+    cna.cvt_type = 1
+    cna.cvt_bypass = 1
+    cna.cvt_scale0 = 1
+    cna.cvt_scale1 = 1
+    cna.cvt_scale2 = 1
+    cna.cvt_scale3 = 1
+    cna.fc_skip_en = 0
+
+    # Input DMA address
+    cna.feature_base_addr = input_dma
+
+    # DMA burst lengths
+    cna.weight_burst_len = 0xF
+    cna.data_burst_len = 0xF
+
+    # DMA strides: line_stride = W * C2 * elem_size / 4 = W * 4
+    cna.line_stride = W * 4
+    cna.surf_stride = (H * W - 4 * W) & 0xFFFFFFF   # S - 4*W, S = H*W (as mode 0)
+
+    # DMA dimensions
+    cna.dma_width = W
+    cna.dma_height = H
+    cna.dma_channel = C  # Exact (not aligned — C is multiple of 32 for large C)
+
+    # Weight address
+    cna.decompress_addr0 = weights_dma
+
+    # ---- CORE Descriptor ----
+    core = CoreDesc()
+    core.proc_precision = pc.cna_precision
+    core.qd_en = 0  # Mode 3 DW: qd_en=0 (differs from mode 0 FP16 which uses 1)
+    core.dw_flag = 1  # Mode 3 DW: bit 1 set in CORE_MISC_CFG
+    core.dataout_height = H_out - 1
+    core.dataout_width = W_out - 1
+    core.dataout_channel = N_aligned - 1
+
+    # ---- DPU Descriptor ----
+    dpu = DpuDesc()
+    dpu.burst_len = 0xF
+    dpu.conv_mode = DW_MODE3  # DPU also uses conv_mode=3
+    dpu.output_mode = 2
+    dpu.out_precision = PREC_FLOAT16
+    dpu.in_precision = pc.cna_precision
+    dpu.proc_precision = pc.cna_precision
+    dpu.fp32tofp16_en = 1
+
+    # Output DMA address
+    dpu.dst_base_addr = output_dma
+    dpu.dst_surf_stride = M_padded_full
+
+    # DPU data cube dimensions
+    dpu.width = W_out - 1
+    dpu.height = H_out - 1
+    dpu.channel = N_aligned - 1
+
+    # Mode 3 DW: BS pipeline processes in FP32 (size_e=3)
+    dpu.size_e_2 = 3
+    dpu.size_e_1 = 3
+    dpu.size_e_0 = 3
+
+    # Surface stride: FP32 multiplier (4 bytes) for mode 3 DW
+    dpu.surf_add = M_padded_full * 4
+
+    dpu.out_cvt_scale = 1
+
+    # WDMA dimensions
+    dpu.width_wdma = core.dataout_width
+    dpu.height_wdma = core.dataout_height
+    dpu.channel_wdma = core.dataout_channel
+
+    # ---- Activation via BN stage ----
+    # Mode 3 DW: bit 7 in BN_CFG (DW mode flag)
+    dpu.bn_dw_mode = True
+    if relu or clip_max > 0:
+        dpu.bn_bypass = 0
+        dpu.bn_relu_bypass = 0
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+        if clip_max > 0:
+            dpu.bn_relux_cmp = _struct.unpack('<I', _struct.pack('<f', clip_max))[0]
+    else:
+        dpu.bn_bypass = 1
+        dpu.bn_relu_bypass = 1
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+
+    # BS stage: bias addition
+    if has_bias:
+        dpu.bs_bypass = 0
+        dpu.bs_alu_bypass = 0
+        dpu.bs_mul_bypass = 1
+        dpu.bs_relu_bypass = 1
+    else:
+        dpu.bs_bypass = 1
+        dpu.bs_alu_bypass = 1
+        dpu.bs_mul_bypass = 1
+        dpu.bs_relu_bypass = 1
+
+    return cna, core, dpu
+
+
+# =============================================================================
+# fill_conv_mode0_descriptors
+# =============================================================================
 
 def fill_conv_mode0_descriptors(
     C: int, H: int, W: int, N: int,
@@ -462,16 +691,32 @@ def fill_conv_mode0_descriptors(
     groups: int = 1,
     H_tile_out: int | None = None,
     m_offset: int = 0,
+    is_depthwise: bool = False,
 ):
     """Compute CNA/CORE/DPU descriptors for Mode 0 convolution.
 
     Mode 0 uses the same 112-regcmd template as matmul (gen_cna_dpu_regcmds).
     The CNA performs im2col internally based on spatial dimension registers.
 
+    For depthwise (is_depthwise=True), delegates to conv_mode=3 native DW
+    where the CNA does depthwise im2col with weight_kernels=1 and K_eff=C*kH*kW.
+
     Returns (cna, core, dpu) or raises ValueError on CBUF overflow.
     """
     pc = PREC_FP16_CFG
     elem_size = pc.elem_size  # 2 for FP16
+
+    if is_depthwise:
+        return _fill_dw_mode3_descriptors(
+            C=C, H=H, W=W, N=N,
+            kH=kH, kW=kW, stride=stride,
+            pad_top=pad_top, pad_bottom=pad_bottom,
+            pad_left=pad_left, pad_right=pad_right,
+            input_dma=input_dma, weights_dma=weights_dma, output_dma=output_dma,
+            relu=relu, clip_max=clip_max,
+            has_bias=has_bias, bias_dma=bias_dma,
+            H_tile_out=H_tile_out, m_offset=m_offset,
+        )
     C2 = 8  # FP16 channel group size
 
     # Aligned dimensions
@@ -736,7 +981,8 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     v = ((cna.datain_width & 0x7FF) << 16) | (cna.datain_height & 0x7FF)
     ops[8] = npuop(OP_REG_CNA, v, CNA_DATA_SIZE0)
 
-    v = (((cna.datain_channel - 1) & 0xFFFF) << 16) | (cna.datain_channel & 0xFFFF)
+    ch_upper = cna.datain_channel_upper if cna.datain_channel_upper is not None else (cna.datain_channel - 1)
+    v = ((ch_upper & 0xFFFF) << 16) | (cna.datain_channel & 0xFFFF)
     ops[9] = npuop(OP_REG_CNA, v, CNA_DATA_SIZE1)
 
     ops[10] = npuop(OP_REG_CNA, cna.dataout_width & 0x7FF, CNA_DATA_SIZE2)
@@ -795,7 +1041,7 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     ops[52] = npuop(OP_REG_CNA, v, CNA_PAD_CON1)
 
     # ---- CORE configuration (ops[53..57]) ----
-    v = ((core.proc_precision & 0x7) << 8) | (core.qd_en & 0x1)
+    v = ((core.proc_precision & 0x7) << 8) | ((core.dw_flag & 0x1) << 1) | (core.qd_en & 0x1)
     ops[53] = npuop(OP_REG_CORE, v, CORE_MISC_CFG)
 
     v = ((core.dataout_height & 0xFFFF) << 16) | (core.dataout_width & 0xFFFF)
@@ -846,6 +1092,10 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     # BN (Batch Norm) — bypassed unless LUT activation is fused
     if dpu.bn_bypass:
         v = ((dpu.bn_relu_bypass & 0x1) << 6) | ((dpu.bn_mul_bypass & 0x1) << 4) | ((dpu.bn_alu_bypass & 0x1) << 1) | (dpu.bn_bypass & 0x1)
+    elif dpu.bn_dw_mode:
+        # DW Mode B: bit 7 set, bit 17 NOT set (no per-channel flag)
+        v = ((dpu.bn_relu_bypass & 0x1) << 6) | ((dpu.bn_mul_bypass & 0x1) << 4) | ((dpu.bn_alu_bypass & 0x1) << 1) | (dpu.bn_bypass & 0x1)
+        v |= 0x80  # bit 7: DW mode flag
     else:
         # Active BN: use full 32-bit config (includes bit 17 for per-channel flag)
         v = ((dpu.bn_relu_bypass & 0x1) << 6) | ((dpu.bn_mul_bypass & 0x1) << 4) | ((dpu.bn_alu_bypass & 0x1) << 1) | (dpu.bn_bypass & 0x1)
@@ -1465,6 +1715,7 @@ class RegCmdGenerator:
             groups=task.groups,
             H_tile_out=task.H_tile_out if task.is_mtile else None,
             m_offset=task.m_offset if task.is_mtile else 0,
+            is_depthwise=task.is_depthwise,
         )
 
         has_bias = task.has_bias and bias_handle is not None

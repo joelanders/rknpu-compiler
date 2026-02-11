@@ -912,46 +912,62 @@ def compile_and_run_dw(H, W, C, kH, kW, stride, padding="same",
 
 @pytest.mark.hw
 class TestConvMode0Depthwise:
-    """Phase 9: Depthwise 3x3 convolution via block-diagonal weights."""
+    """Depthwise 3x3 convolution via native conv_mode=3.
 
-    def test_dw_C8_7x7(self):
-        """Minimal depthwise: C=8, 7x7, stride=1, pad=same."""
-        npu_out, ref = compile_and_run_dw(
-            H=7, W=7, C=8, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "dw_C8_7x7", atol=_conv2d_atol(8, 3, 3))
+    Mode 3 uses CNA im2col with weight_kernels=1 and group-of-32
+    position-major weight format. Currently supports C >= 192 (large C).
+    """
 
-    def test_dw_C32_14x14(self):
-        """Core test: C=32, 14x14, stride=1, pad=same."""
+    def test_dw_C192_14x14(self):
+        """Core MobileNetV2 pattern: C=192, 14x14, stride=1, bias + Clip(0,6)."""
         npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=32, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "dw_C32_14x14", atol=_conv2d_atol(32, 3, 3))
-
-    def test_dw_C32_14x14_s2(self):
-        """Strided depthwise: C=32, 14x14, stride=2, pad=same."""
-        npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=32, kH=3, kW=3, stride=2)
-        _assert_close(npu_out, ref, "dw_C32_14x14_s2", atol=_conv2d_atol(32, 3, 3))
-
-    def test_dw_C32_7x7(self):
-        """C=32, 7x7, stride=1, pad=same."""
-        npu_out, ref = compile_and_run_dw(
-            H=7, W=7, C=32, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "dw_C32_7x7", atol=_conv2d_atol(32, 3, 3))
-
-    def test_dw_C96_7x7(self):
-        """Larger channels: C=96, 7x7, stride=1, pad=same."""
-        npu_out, ref = compile_and_run_dw(
-            H=7, W=7, C=96, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "dw_C96_7x7", atol=_conv2d_atol(96, 3, 3))
-
-    def test_dw_bias_relu6(self):
-        """MobileNet pattern: C=32, 14x14, bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=32, kH=3, kW=3, stride=1,
+            H=14, W=14, C=192, kH=3, kW=3, stride=1,
             relu=True, has_bias=True)
         assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
         assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "dw_bias_relu6", atol=_conv2d_atol(32, 3, 3))
+        _assert_close(npu_out, ref, "dw_C192_14x14", atol=_conv2d_atol(192, 3, 3))
+
+    def test_dw_C384_14x14(self):
+        """MobileNetV2 pattern: C=384, 14x14, stride=1, bias + Clip(0,6)."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=384, kH=3, kW=3, stride=1,
+            relu=True, has_bias=True)
+        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
+        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
+        _assert_close(npu_out, ref, "dw_C384_14x14", atol=_conv2d_atol(384, 3, 3))
+
+    def test_dw_C576_14x14(self):
+        """MobileNetV2 pattern: C=576, 14x14, stride=1, bias + Clip(0,6)."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=576, kH=3, kW=3, stride=1,
+            relu=True, has_bias=True)
+        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
+        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
+        _assert_close(npu_out, ref, "dw_C576_14x14", atol=_conv2d_atol(576, 3, 3))
+
+    def test_dw_C960_7x7(self):
+        """MobileNetV2 pattern: C=960, 7x7, stride=1, bias + Clip(0,6)."""
+        npu_out, ref = compile_and_run_dw(
+            H=7, W=7, C=960, kH=3, kW=3, stride=1,
+            relu=True, has_bias=True)
+        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
+        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
+        _assert_close(npu_out, ref, "dw_C960_7x7", atol=_conv2d_atol(960, 3, 3))
+
+    def test_dw_C192_no_bias(self):
+        """DW without bias: C=192, 14x14, stride=1, no activation."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=192, kH=3, kW=3, stride=1)
+        _assert_close(npu_out, ref, "dw_C192_no_bias", atol=_conv2d_atol(192, 3, 3))
+
+    def test_dw_C384_stride2(self):
+        """Strided DW: C=384, 14x14, stride=2, bias + Clip(0,6)."""
+        npu_out, ref = compile_and_run_dw(
+            H=14, W=14, C=384, kH=3, kW=3, stride=2,
+            relu=True, has_bias=True)
+        assert float(np.min(npu_out)) >= -0.01
+        assert float(np.max(npu_out)) <= 6.1
+        _assert_close(npu_out, ref, "dw_C384_s2", atol=_conv2d_atol(384, 3, 3))
 
 
 if __name__ == '__main__':

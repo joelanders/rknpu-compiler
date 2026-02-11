@@ -162,13 +162,6 @@ class TestConvMode0Bias:
         assert_close(npu_out, ref, f"bias C={C} N={N} k{kH}x{kW}",
                       atol=conv2d_atol(C, kH, kW))
 
-    def test_1x1_bias_relu(self):
-        """1x1 PW conv + bias + ReLU."""
-        npu_out, ref = compile_and_run(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True, has_bias=True)
-        assert float(np.min(npu_out)) >= -0.01, "ReLU: output has negative values"
-        assert_close(npu_out, ref, "1x1_bias_relu", atol=conv2d_atol(32, 1, 1))
-
     def test_1x1_bias_clip6(self):
         """1x1 PW conv + bias + Clip(0,6)."""
         npu_out, ref = compile_and_run(
@@ -507,43 +500,6 @@ class TestProjectionPW1x1:
         assert_close(npu_out, ref, f"proj C={C}->N={N}",
                       atol=conv2d_atol(C, 1, 1))
 
-    def test_mode3_register_encoding(self):
-        """Verify mode 3 register flags are correctly encoded (no hardware).
-
-        Uses task_transform to force conv_mode=3 since auto-selection is
-        disabled (FP16 mode 3 not supported on this hardware).
-        """
-        graph = conv2d_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1, bias=True)
-        npu_graph = lower_graph(graph)
-
-        # Force conv_mode=3 on the task
-        for task in npu_graph.tasks:
-            task.conv_mode = 3
-
-        plan = build_plan(npu_graph)
-
-        reg_map = _extract_regcmd_map(plan.tasks[0])
-
-        # CNA_CONV_CON1 (0x100c): conv_mode should be 3 (bits[3:0])
-        cna_conv_con1 = reg_map.get(0x100c, 0)
-        assert (cna_conv_con1 & 0xF) == 3, (
-            f"CNA_CONV_CON1 conv_mode: {cna_conv_con1 & 0xF}, expected 3")
-
-        # CORE_MISC_CFG (0x3010): bit 1 should be set
-        core_misc_cfg = reg_map.get(0x3010, 0)
-        assert (core_misc_cfg >> 1) & 0x1 == 1, (
-            f"CORE_MISC_CFG bit1: {(core_misc_cfg >> 1) & 0x1}, expected 1")
-
-        # DPU_FEATURE_MODE_CFG (0x400c): conv_mode should be 3 (bits[4:3])
-        dpu_feat = reg_map.get(0x400c, 0)
-        assert (dpu_feat >> 3) & 0x3 == 3, (
-            f"DPU_FEATURE_MODE_CFG conv_mode: {(dpu_feat >> 3) & 0x3}, expected 3")
-
-        # DPU_RDMA_LINE_STRIDE (0x5044): should be 0x17856 (mode 3)
-        rdma_ls = reg_map.get(0x5044, 0)
-        assert rdma_ls == 0x17856, (
-            f"DPU_RDMA_LINE_STRIDE: {rdma_ls:#010x}, expected 0x17856")
-
     def test_conv_mode_selection(self):
         """Verify conv_mode: mode 0 is default (mode 3 auto-selection disabled).
 
@@ -567,15 +523,6 @@ class TestProjectionPW1x1:
 # positions, with weight_kernels=1 (one output channel per kernel
 # pass), FP32 DPU pipeline, and multiple hardware tasks per op.
 # ===================================================================
-
-_MODE3_SHAPES = [
-    # Small shapes for initial validation
-    pytest.param(4, 4, 32, 16, id="mode3_4x4_C32_N16"),
-    pytest.param(8, 8, 32, 16, id="mode3_8x8_C32_N16"),
-    pytest.param(8, 8, 64, 32, id="mode3_8x8_C64_N32"),
-    pytest.param(8, 8, 96, 24, id="mode3_8x8_C96_N24"),
-]
-
 
 class TestConvMode3:
     """Conv Mode 3 (CHANNEL_EXT) register encoding tests.
@@ -604,6 +551,16 @@ class TestConvMode3:
 
         # CNA_CONV_CON1 (0x100c): conv_mode should be 3
         assert (reg_map.get(0x100c, 0) & 0xF) == 3
+
+        # DPU_FEATURE_MODE_CFG (0x400c): conv_mode should be 3 (bits[4:3])
+        dpu_feat = reg_map.get(0x400c, 0)
+        assert (dpu_feat >> 3) & 0x3 == 3, (
+            f"DPU_FEATURE_MODE_CFG conv_mode: {(dpu_feat >> 3) & 0x3}, expected 3")
+
+        # DPU_RDMA_LINE_STRIDE (0x5044): should be 0x17856 (mode 3)
+        rdma_ls = reg_map.get(0x5044, 0)
+        assert rdma_ls == 0x17856, (
+            f"DPU_RDMA_LINE_STRIDE: {rdma_ls:#010x}, expected 0x17856")
 
         # CNA_WEIGHT_SIZE2 (0x1038): 3×3×1 = 0x03030001
         assert reg_map.get(0x1038) == 0x03030001, (

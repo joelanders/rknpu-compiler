@@ -29,43 +29,27 @@ from tests.conftest import (
 # Matmul tests
 # ===================================================================
 
-# Core cross-product: M x K x N x relu
-# 3 x 3 x 3 x 2 = 54 combinations
-_MATMUL_CORE = [
-    pytest.param(M, K, N, relu, id=f"M{M}_K{K}_N{N}_relu{int(relu)}")
+# Unified matmul shape list: (M, K, N, relu, seed)
+_MATMUL_SHAPES = [
+    pytest.param(M, K, N, relu, M+K+N, id=f"M{M}_K{K}_N{N}_relu{int(relu)}")
     for M in [1, 4, 16]
     for K in [32, 64, 128]
     for N in [16, 32, 64]
     for relu in [False, True]
-]
-
-# M boundary sweep (pad_m logic: M>1 rounds up to x4)
-_MATMUL_M_BOUNDARY = [
-    pytest.param(M, 64, 32, False, id=f"Mbnd_M{M}")
+] + [
+    pytest.param(M, 64, 32, False, M, id=f"Mbnd_M{M}")
     for M in [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 32, 64]
-]
-
-# Large-K (CBUF pressure): each K occupies K_aligned/32 banks
-_MATMUL_LARGE_K = [
-    pytest.param(1, K, 16, False, id=f"largeK_K{K}")
+] + [
+    pytest.param(1, K, 16, False, K, id=f"largeK_K{K}")
     for K in [256, 512, 1024, 2048]
-]
-
-# Large-N sweep (still <=8192, single submit)
-_MATMUL_LARGE_N = [
-    pytest.param(1, 32, N, False, id=f"largeN_N{N}")
+] + [
+    pytest.param(1, 32, N, False, N, id=f"largeN_N{N}")
     for N in [128, 256, 512, 1024, 4096, 8192]
-]
-
-# N-tiling: N > 8192 requires multiple submissions
-_MATMUL_NTILING = [
-    pytest.param(1, 64, N, False, id=f"ntile_N{N}")
+] + [
+    pytest.param(1, 64, N, False, N, id=f"ntile_N{N}")
     for N in [8193, 16384]
-]
-
-# ReLU with larger shapes (complements the core cross-product)
-_MATMUL_RELU_EXTRA = [
-    pytest.param(M, K, N, True, id=f"relu_M{M}_K{K}_N{N}")
+] + [
+    pytest.param(M, K, N, True, M+K+N, id=f"relu_M{M}_K{K}_N{N}")
     for M, K, N in [(1, 256, 64), (8, 128, 128), (32, 64, 256)]
 ]
 
@@ -74,9 +58,8 @@ _MATMUL_RELU_EXTRA = [
 class TestMatmul:
     """Matmul hardware sweep: compile, execute on NPU, validate vs numpy."""
 
-    @pytest.mark.parametrize("M,K,N,relu", _MATMUL_CORE)
-    def test_matmul(self, M, K, N, relu):
-        seed = M + K + N
+    @pytest.mark.parametrize("M,K,N,relu,seed", _MATMUL_SHAPES)
+    def test_matmul(self, M, K, N, relu, seed):
         A = randn_fp16((M, K), seed)
         B = randn_fp16((K, N), seed + 1)
         ref = (A @ B).astype(np.float32)
@@ -87,74 +70,22 @@ class TestMatmul:
         assert ok, err
         assert_close(out["C"], ref, f"M{M}_K{K}_N{N}_relu{int(relu)}")
 
-    @pytest.mark.parametrize("M,K,N,relu", _MATMUL_M_BOUNDARY)
-    def test_matmul_m_boundary(self, M, K, N, relu):
-        A = randn_fp16((M, K), M)
-        B = randn_fp16((K, N), M + 1)
-        ref = (A @ B).astype(np.float32)
-        ok, out, err = compile_and_execute(matmul_graph(M, K, N), {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"Mbnd_M{M}")
-
-    @pytest.mark.parametrize("M,K,N,relu", _MATMUL_LARGE_K)
-    def test_matmul_large_k(self, M, K, N, relu):
-        A = randn_fp16((M, K), K)
-        B = randn_fp16((K, N), K + 1)
-        ref = (A @ B).astype(np.float32)
-        ok, out, err = compile_and_execute(matmul_graph(M, K, N), {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"largeK_K{K}")
-
-    @pytest.mark.parametrize("M,K,N,relu", _MATMUL_LARGE_N)
-    def test_matmul_large_n(self, M, K, N, relu):
-        A = randn_fp16((M, K), N)
-        B = randn_fp16((K, N), N + 1)
-        ref = (A @ B).astype(np.float32)
-        ok, out, err = compile_and_execute(matmul_graph(M, K, N), {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"largeN_N{N}")
-
-    @pytest.mark.parametrize("M,K,N,relu", _MATMUL_NTILING)
-    def test_matmul_ntiling(self, M, K, N, relu):
-        A = randn_fp16((M, K), N)
-        B = randn_fp16((K, N), N + 1)
-        ref = (A @ B).astype(np.float32)
-        ok, out, err = compile_and_execute(matmul_graph(M, K, N), {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"ntile_N{N}")
-
-    @pytest.mark.parametrize("M,K,N,relu", _MATMUL_RELU_EXTRA)
-    def test_matmul_relu_large(self, M, K, N, relu):
-        A = randn_fp16((M, K), M + K + N)
-        B = randn_fp16((K, N), M + K + N + 1)
-        ref = np.maximum((A @ B).astype(np.float32), 0)
-        ok, out, err = compile_and_execute(matmul_graph(M, K, N, relu=True),
-                                           {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"relu_M{M}_K{K}_N{N}")
-
 
 # ===================================================================
 # Elementwise tests
 # ===================================================================
 
-# Core cross-product: H x C x op
-_EW_CORE = [
-    pytest.param(H, C, op, id=f"ew_{op}_H{H}_C{C}")
+# Unified elementwise shape list: (H, C, op_type, seed)
+_EW_SHAPES = [
+    pytest.param(H, C, op, H+C, id=f"ew_{op}_H{H}_C{C}")
     for H in [8, 16, 32, 64]
     for C in [8, 32, 64, 128]
     for op in ["Add", "Mul"]
-]
-
-# H boundary sweep (alignment to 8)
-_EW_H_BOUNDARY = [
-    pytest.param(H, 64, "Add", id=f"ew_Hbnd_H{H}")
+] + [
+    pytest.param(H, 64, "Add", H, id=f"ew_Hbnd_H{H}")
     for H in [9, 15, 17, 24, 33]
-]
-
-# C boundary sweep
-_EW_C_BOUNDARY = [
-    pytest.param(32, C, "Add", id=f"ew_Cbnd_C{C}")
+] + [
+    pytest.param(32, C, "Add", C, id=f"ew_Cbnd_C{C}")
     for C in [16, 256]
 ]
 
@@ -163,9 +94,8 @@ _EW_C_BOUNDARY = [
 class TestElementwise:
     """Elementwise hardware sweep: compile, execute on NPU, validate vs numpy."""
 
-    @pytest.mark.parametrize("H,C,op_type", _EW_CORE)
-    def test_elementwise(self, H, C, op_type):
-        seed = H + C
+    @pytest.mark.parametrize("H,C,op_type,seed", _EW_SHAPES)
+    def test_elementwise(self, H, C, op_type, seed):
         A = randn_fp16((H, C), seed)
         B = randn_fp16((H, C), seed + 1)
         if op_type == "Add":
@@ -178,26 +108,6 @@ class TestElementwise:
                                            {"A": A, "B": B})
         assert ok, err
         assert_close(out["C"], ref, f"ew_{op_type}_H{H}_C{C}")
-
-    @pytest.mark.parametrize("H,C,op_type", _EW_H_BOUNDARY)
-    def test_elementwise_h_boundary(self, H, C, op_type):
-        A = randn_fp16((H, C), H)
-        B = randn_fp16((H, C), H + 1)
-        ref = (A.astype(np.float16) + B.astype(np.float16)).astype(np.float32)
-        ok, out, err = compile_and_execute(elementwise_graph(H, C, op_type),
-                                           {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"ew_Hbnd_H{H}")
-
-    @pytest.mark.parametrize("H,C,op_type", _EW_C_BOUNDARY)
-    def test_elementwise_c_boundary(self, H, C, op_type):
-        A = randn_fp16((H, C), C)
-        B = randn_fp16((H, C), C + 1)
-        ref = (A.astype(np.float16) + B.astype(np.float16)).astype(np.float32)
-        ok, out, err = compile_and_execute(elementwise_graph(H, C, op_type),
-                                           {"A": A, "B": B})
-        assert ok, err
-        assert_close(out["C"], ref, f"ew_Cbnd_C{C}")
 
 
 # ===================================================================

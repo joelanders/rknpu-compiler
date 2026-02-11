@@ -97,15 +97,11 @@ def compile_and_execute(graph, inputs):
 
     Returns (success, outputs_dict | None, error_str | None).
     """
-    from npu.lowering import LoweringPass
-    from npu.npu import Allocator, RegCmdGenerator
-    from npu.runtime import ExecPlanBuilder, Executor
+    from npu.runtime import Executor
 
     try:
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+        npu_graph = lower_graph(graph)
+        plan = build_plan(npu_graph)
         result = Executor().execute(plan, synchronous=True, inputs=inputs)
         if not result.success:
             return False, None, result.error

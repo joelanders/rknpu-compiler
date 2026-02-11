@@ -395,7 +395,7 @@ class AbstractConv2DTask(AbstractTask):
     def M_padded_effective(self) -> int:
         """M_padded for this tile."""
         M = self.M_effective
-        return M if M <= 1 else ((M + 3) // 4) * 4
+        return pad_m(M)
 
     @property
     def M_tile(self) -> int | None:
@@ -407,16 +407,16 @@ class AbstractConv2DTask(AbstractTask):
     @property
     def C_aligned(self) -> int:
         """C aligned up to 32 (for register formulas)."""
-        return ((self.C + 31) // 32) * 32
+        return align_up(self.C, 32)
 
     @property
     def C_aligned8(self) -> int:
         """C aligned up to 8 (for weight layout)."""
-        return ((self.C + 7) // 8) * 8
+        return align_up(self.C, 8)
 
     @property
     def N_aligned(self) -> int:
-        return ((self.N + 15) // 16) * 16
+        return align_up(self.N, 16)
 
     @property
     def K_eff(self) -> int:
@@ -444,7 +444,7 @@ class AbstractConv2DTask(AbstractTask):
         M = self.M
         if M <= 1:
             return M
-        return ((M + 3) // 4) * 4
+        return pad_m(M)
 
     def fix_tensor_sizes(self):
         """Fix tensor sizes for NPU layout alignment.

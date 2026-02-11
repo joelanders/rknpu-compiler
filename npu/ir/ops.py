@@ -446,6 +446,14 @@ class Conv2DOp(Op):
         else:
             return (0, 0, 0, 0)
 
+    def _attach_ir_tensors(self, task):
+        task._ir_inputs = [self.input, self.weight]
+        if self.bias is not None:
+            task._ir_inputs.append(self.bias)
+        if self.residual is not None:
+            task._ir_inputs.append(self.residual)
+        task._ir_outputs = [self.output]
+
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
         """Lower to AbstractConv2DTask, optionally followed by bias EW task."""
         from npu.npu.abstract import AbstractConv2DTask, AbstractElementwiseTask
@@ -465,6 +473,7 @@ class Conv2DOp(Op):
         pad_top, pad_bottom, pad_left, pad_right = self._compute_padding()
 
         is_depthwise = self.groups > 1 and self.groups == C
+        clip_max = 6.0 if self.relu else 0.0
 
         if self.mode == 0:
             # Mode 0: general convolution via im2col + MAC
@@ -498,7 +507,7 @@ class Conv2DOp(Op):
                 relu=self.relu,
                 has_bias=self.bias is not None,
                 has_residual=self.residual is not None,
-                clip_max=6.0 if self.relu else 0.0,
+                clip_max=clip_max,
                 is_depthwise=is_depthwise,
             )
 
@@ -516,15 +525,10 @@ class Conv2DOp(Op):
                         relu=self.relu,
                         has_bias=self.bias is not None,
                         has_residual=self.residual is not None,
-                        clip_max=6.0 if self.relu else 0.0,
+                        clip_max=clip_max,
                         mode3_n_idx=n_idx,
                     )
-                    task._ir_inputs = [self.input, self.weight]
-                    if self.bias is not None:
-                        task._ir_inputs.append(self.bias)
-                    if self.residual is not None:
-                        task._ir_inputs.append(self.residual)
-                    task._ir_outputs = [self.output]
+                    self._attach_ir_tensors(task)
                     tasks.append(task)
                 return tasks
 
@@ -555,18 +559,13 @@ class Conv2DOp(Op):
                         relu=self.relu,
                         has_bias=self.bias is not None,
                         has_residual=self.residual is not None,
-                        clip_max=6.0 if self.relu else 0.0,
+                        clip_max=clip_max,
                         is_depthwise=is_depthwise,
                         is_mtile=True,
                         m_offset=h * W_out,
                         H_tile_out=h_tile,
                     )
-                    tile._ir_inputs = [self.input, self.weight]
-                    if self.bias is not None:
-                        tile._ir_inputs.append(self.bias)
-                    if self.residual is not None:
-                        tile._ir_inputs.append(self.residual)
-                    tile._ir_outputs = [self.output]
+                    self._attach_ir_tensors(tile)
                     tasks.append(tile)
                     h += h_tile
                 return tasks

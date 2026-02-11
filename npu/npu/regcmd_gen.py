@@ -73,6 +73,18 @@ if TYPE_CHECKING:
     from .handles import TensorHandle
 
 
+_TASK_MASKS = {
+    'standard': (TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR),
+    'mode6':    (TASK_ENABLE_MASK_MODE6, TASK_INT_MASK_MODE6, TASK_INT_CLEAR_MODE6),
+    'ew':       (TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR),
+}
+
+
+def _make_task(regcmds, mode='standard'):
+    en, im, ic = _TASK_MASKS[mode]
+    return Task(regcmds=regcmds, enable_mask=en, int_mask=im, int_clear=ic)
+
+
 # =============================================================================
 # Block IDs and Op Codes
 # =============================================================================
@@ -645,7 +657,7 @@ def _fill_dw_mode3_descriptors(
     M_full = H_out * W_out
     M_padded_full = pad_m(M_full)
 
-    N_aligned = ((N + 15) // 16) * 16
+    N_aligned = align_up(N, 16)
 
     # K_eff: exact C * kernel_size (no alignment for mode 3)
     K_eff = C * kH * kW
@@ -811,9 +823,9 @@ def fill_conv_mode0_descriptors(
     C2 = 8  # FP16 channel group size
 
     # Aligned dimensions
-    C_aligned = ((C + 31) // 32) * 32
-    C_aligned8 = ((C + 7) // 8) * 8
-    N_aligned = ((N + 15) // 16) * 16
+    C_aligned = align_up(C, 32)
+    C_aligned8 = align_up(C, 8)
+    N_aligned = align_up(N, 16)
 
     # Output spatial dimensions (with padding)
     H_out = (H + pad_top + pad_bottom - kH) // stride + 1
@@ -836,7 +848,7 @@ def fill_conv_mode0_descriptors(
         K_eff = C_aligned * kH * kW  # Spatial: C_aligned32 per kernel position
 
     # K_eff aligned to 32 — must match pack_weights_fp16 K alignment
-    K_eff_al32 = ((K_eff + 31) // 32) * 32
+    K_eff_al32 = align_up(K_eff, 32)
 
     # ---- CNA Descriptor ----
     cna = CnaDesc()
@@ -1505,7 +1517,7 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     relu : bool — whether to apply ReLU
     """
     import math
-    N_aligned = ((N + 15) // 16) * 16
+    N_aligned = align_up(N, 16)
     M_padded = pad_m(M)
 
     # Decoded formulas (verified against 5 RKNN traces)
@@ -1816,7 +1828,7 @@ class RegCmdGenerator:
             # DPU_RDMA block at [109..125]
             H_out_eff = task.H_tile_out if task.is_mtile and task.H_tile_out else task.H_out
             W_out = task.W_out
-            N_aligned = ((task.N + 15) // 16) * 16
+            N_aligned = align_up(task.N, 16)
             H_out = task.H_out
             Mp = pad_m(H_out * W_out)
             ew_surf_stride = Mp * 16  # 8 channels × 2 bytes per FP16 surface atom
@@ -1833,12 +1845,7 @@ class RegCmdGenerator:
 
             regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
 
-            return Task(
-                regcmds=regcmds,
-                enable_mask=TASK_ENABLE_MASK_MODE6,
-                int_mask=TASK_INT_MASK_MODE6,
-                int_clear=TASK_INT_CLEAR_MODE6,
-            )
+            return _make_task(regcmds, 'mode6')
         else:
             # No bias or residual: existing 112-regcmd path
             ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
@@ -1846,12 +1853,7 @@ class RegCmdGenerator:
 
             regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
 
-            return Task(
-                regcmds=regcmds,
-                enable_mask=TASK_ENABLE_MASK,
-                int_mask=TASK_INT_MASK,
-                int_clear=TASK_INT_CLEAR,
-            )
+            return _make_task(regcmds, 'standard')
 
     def generate_matmul(
         self,
@@ -1891,8 +1893,8 @@ class RegCmdGenerator:
         N_actual = task.N_tile if task.is_ntile else task.N
 
         # Align K and N for hardware (M is padded via pad_m in fill_matmul_descriptors)
-        K_aligned = ((task.K + 31) // 32) * 32  # align_up(K, 32)
-        N_aligned = ((N_actual + 15) // 16) * 16  # align_up(N, 16)
+        K_aligned = align_up(task.K, 32)
+        N_aligned = align_up(N_actual, 16)
 
         # For N-tiling, add weight offset to read correct slice of weight matrix
         # Weight matrix [K, N] is packed as [K/16, N/32, 16, 32] by pack_weights_fp16
@@ -1939,12 +1941,7 @@ class RegCmdGenerator:
 
         regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
 
-        return Task(
-            regcmds=regcmds,
-            enable_mask=TASK_ENABLE_MASK,
-            int_mask=TASK_INT_MASK,
-            int_clear=TASK_INT_CLEAR,
-        )
+        return _make_task(regcmds, 'standard')
 
     def generate_elementwise(
         self,
@@ -1981,7 +1978,7 @@ class RegCmdGenerator:
             raise ValueError(f"Elementwise expects 1D or 2D tensor, got shape {shape}")
 
         # H must be aligned to 8
-        H_aligned = ((H + 7) // 8) * 8
+        H_aligned = align_up(H, 8)
         if H_aligned > NPU_MAX_DPU_DIM:
             raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
 
@@ -2006,12 +2003,7 @@ class RegCmdGenerator:
 
         regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_EW)
 
-        return Task(
-            regcmds=regcmds,
-            enable_mask=TASK_EW_ENABLE_MASK,
-            int_mask=TASK_EW_INT_MASK,
-            int_clear=TASK_EW_INT_CLEAR,
-        )
+        return _make_task(regcmds, 'ew')
 
     def generate_conv2d(
         self,
@@ -2064,9 +2056,4 @@ class RegCmdGenerator:
 
         regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
 
-        return Task(
-            regcmds=regcmds,
-            enable_mask=TASK_ENABLE_MASK_MODE6,
-            int_mask=TASK_INT_MASK_MODE6,
-            int_clear=TASK_INT_CLEAR_MODE6,
-        )
+        return _make_task(regcmds, 'mode6')

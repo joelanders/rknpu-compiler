@@ -350,13 +350,16 @@ class ExecPlanBuilder:
         from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
 
         if isinstance(abstract_task, AbstractMatmulTask):
-            return self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
+            hw_task = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractConv2DTask):
-            return self._build_conv2d_task(abstract_task, npu_graph, regcmd_generator)
+            hw_task = self._build_conv2d_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractElementwiseTask):
-            return self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
+            hw_task = self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
         else:
             raise ValueError(f"Unsupported task type: {type(abstract_task)}")
+
+        hw_task.core_mask = abstract_task.core_mask
+        return hw_task
 
     def _build_matmul_task(self, abstract_task, npu_graph, regcmd_generator):
         """Build hardware Task for matmul.
@@ -381,9 +384,6 @@ class ExecPlanBuilder:
             input_b,
             output_c,
         )
-
-        # Copy core_mask from abstract task
-        hw_task.core_mask = abstract_task.core_mask
 
         return hw_task
 
@@ -430,7 +430,6 @@ class ExecPlanBuilder:
                 output_handle,
             )
 
-        hw_task.core_mask = abstract_task.core_mask
         return hw_task
 
     def _build_elementwise_task(self, abstract_task, npu_graph, regcmd_generator):
@@ -462,8 +461,5 @@ class ExecPlanBuilder:
             input_b,
             output,
         )
-
-        # Copy core_mask from abstract task
-        hw_task.core_mask = abstract_task.core_mask
 
         return hw_task

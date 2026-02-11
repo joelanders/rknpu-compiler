@@ -89,8 +89,6 @@ class LoweringPass:
 
         Used when a task carries its own tensor lists (e.g., bias EW tasks).
         """
-        from npu.npu.abstract import AbstractElementwiseTask, AbstractMatmulTask, AbstractConv2DTask
-
         for tensor in ir_inputs:
             handle = ctx.get_or_create_handle(tensor)
             task.inputs.append(handle)
@@ -98,11 +96,7 @@ class LoweringPass:
             handle = ctx.get_or_create_handle(tensor)
             task.outputs.append(handle)
 
-        if isinstance(task, AbstractElementwiseTask):
-            task.fix_tensor_sizes()
-        elif isinstance(task, AbstractMatmulTask):
-            task.fix_tensor_sizes()
-        elif isinstance(task, AbstractConv2DTask):
+        if hasattr(task, 'fix_tensor_sizes'):
             task.fix_tensor_sizes()
 
     def _connect_tensor_handles(
@@ -129,12 +123,7 @@ class LoweringPass:
             task.outputs.append(handle)
 
         # Fix tensor sizes for NPU layout alignment
-        from npu.npu.abstract import AbstractElementwiseTask, AbstractMatmulTask, AbstractConv2DTask
-        if isinstance(task, AbstractElementwiseTask):
-            task.fix_tensor_sizes()
-        elif isinstance(task, AbstractMatmulTask):
-            task.fix_tensor_sizes()
-        elif isinstance(task, AbstractConv2DTask):
+        if hasattr(task, 'fix_tensor_sizes'):
             task.fix_tensor_sizes()
 
     def _mark_inputs_outputs(

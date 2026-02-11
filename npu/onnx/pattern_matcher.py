@@ -12,6 +12,33 @@ from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
 from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp, CastOp, Precision
 
 
+def _get_node_attrs(node, defaults):
+    """Extract named attributes from an ONNX node.
+
+    Args:
+        node: ONNX NodeProto
+        defaults: dict of {name: default_value} — type is inferred from default
+                  (int→attr.i, float→attr.f, list→attr.ints, tuple→tuple(attr.ints))
+    Returns:
+        dict with same keys, values replaced by node attributes where present.
+    """
+    result = dict(defaults)
+    for attr in node.attribute:
+        if attr.name in result:
+            default = defaults[attr.name]
+            if isinstance(default, float):
+                result[attr.name] = attr.f
+            elif isinstance(default, bool):
+                result[attr.name] = bool(attr.i)
+            elif isinstance(default, int):
+                result[attr.name] = attr.i
+            elif isinstance(default, tuple):
+                result[attr.name] = tuple(attr.ints)
+            elif isinstance(default, list):
+                result[attr.name] = list(attr.ints)
+    return result
+
+
 class PatternMatcher:
     """Matches ONNX operations and converts to OpGraph.
 
@@ -221,14 +248,9 @@ class PatternMatcher:
             # ReduceMean: output shape depends on axes and keepdims
             a_info = self.tensor_info.get(node.input[0])
             if a_info and a_info.shape:
-                # Get axes and keepdims from attributes
-                axes = []
-                keepdims = True
-                for attr in node.attribute:
-                    if attr.name == "axes":
-                        axes = list(attr.ints)
-                    elif attr.name == "keepdims":
-                        keepdims = bool(attr.i)
+                attrs = _get_node_attrs(node, {'axes': [], 'keepdims': True})
+                axes = attrs['axes']
+                keepdims = attrs['keepdims']
 
                 if keepdims:
                     output_shape = list(a_info.shape)
@@ -458,15 +480,9 @@ class PatternMatcher:
         output_name = node.output[0]
 
         # Get axes attribute
-        axes = []
-        for attr in node.attribute:
-            if attr.name == "axes":
-                axes = tuple(attr.ints)
-            elif attr.name == "keepdims":
-                keepdims = bool(attr.i)
-        else:
-            # Default values
-            keepdims = True
+        attrs = _get_node_attrs(node, {'axes': (), 'keepdims': True})
+        axes = attrs['axes']
+        keepdims = attrs['keepdims']
 
         input_tensor = graph.get_tensor(input_name)
         output_tensor = graph.get_tensor(output_name)
@@ -496,13 +512,9 @@ class PatternMatcher:
         output_name = node.output[0]
 
         # Get attributes
-        eps = 1e-5
-        axis = -1
-        for attr in node.attribute:
-            if attr.name == "epsilon":
-                eps = attr.f
-            elif attr.name == "axis":
-                axis = attr.i
+        attrs = _get_node_attrs(node, {'epsilon': 1e-5, 'axis': -1})
+        eps = attrs['epsilon']
+        axis = attrs['axis']
 
         input_tensor = graph.get_tensor(input_name)
         output_tensor = graph.get_tensor(output_name)

@@ -13,6 +13,8 @@ import sys
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 from rknpu.layout import feature_index
 
+C2 = 8  # FP16 channel group size (used by all scatter/gather functions)
+
 
 # ---------------------------------------------------------------------------
 # Scatter helpers (CPU → NPU layout)
@@ -20,7 +22,6 @@ from rknpu.layout import feature_index
 
 def scatter_conv2d_feature(buf_np, data_fp16, C, H, W, C_al):
     """Scatter [H, W, C] FP16 data into NPU spatial [C_al/8, H, W, 8] layout."""
-    C2 = 8
     buf_np[:] = 0
     for h in range(H):
         for w in range(W):
@@ -31,7 +32,6 @@ def scatter_conv2d_feature(buf_np, data_fp16, C, H, W, C_al):
 
 def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
     """Scatter [H_out, W_out, N] FP16 residual into NPU feature layout."""
-    C2 = 8
     buf_np[:] = 0
     for h in range(H_out):
         for w in range(W_out):
@@ -43,7 +43,6 @@ def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
 
 def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
     """Scatter [H, C] FP16 data into NPU transposed [H_al/8, 1, C, 8] layout."""
-    C2 = 8
     buf_np[:] = 0
     h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
     c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
@@ -57,7 +56,6 @@ def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
 
 def gather_conv2d_output(npu_data, N, H_out, W_out, N_al, M_pad):
     """Gather NPU feature layout into [H_out, W_out, N] float32 array."""
-    C2 = 8
     result = np.zeros((H_out, W_out, N), dtype=np.float32)
     for h in range(H_out):
         for w in range(W_out):
@@ -70,7 +68,6 @@ def gather_conv2d_output(npu_data, N, H_out, W_out, N_al, M_pad):
 
 def gather_elementwise(npu_data, H, C, H_al):
     """Gather NPU transposed [H_al/8, 1, C, 8] layout into [H, C] float32."""
-    C2 = 8
     h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
     c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
     idx = feature_index(H_al, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()

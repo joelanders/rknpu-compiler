@@ -146,6 +146,25 @@ class Executor:
             self._trace('TASK', f"task_{i}  '{task_name}'  {len(task.regcmds)} regcmds  op={op}")
         self._trace('', '─' * 60)
 
+    def _build_task_struct(self, hw_task, regcmd_addr):
+        task = RknpuTask()
+        task.enable_mask = hw_task.enable_mask
+        task.int_mask = hw_task.int_mask
+        task.int_clear = hw_task.int_clear
+        task.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
+        task.regcmd_addr = regcmd_addr
+        return task
+
+    def _patch_regcmds(self, buffer, addr_ranges, start=0, end=None):
+        if end is None:
+            end = len(buffer)
+        result = []
+        for i in range(start, end, 8):
+            raw = struct.unpack('<Q', buffer[i:i+8])[0]
+            raw = _patch_regcmd_value(raw, addr_ranges)
+            result.append(raw)
+        return result
+
     def execute(self, plan: 'ExecPlan', synchronous: bool = True, inputs: dict[str, np.ndarray] | None = None) -> 'ExecResult':
         """Execute an ExecPlan.
 
@@ -357,11 +376,7 @@ class Executor:
         from rknpu.compute import _gather_from_feature
 
         # Patch RegCmds with actual DMA addresses (range-based)
-        regcmds = []
-        for i in range(0, len(plan.regcmd_buffer), 8):
-            raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
-            raw = _patch_regcmd_value(raw, addr_ranges)
-            regcmds.append(raw)
+        regcmds = self._patch_regcmds(plan.regcmd_buffer, addr_ranges)
 
         # Write RegCmds to buffer
         regcmd_array = regcmd_buf.as_np(np.uint64, count=len(regcmds))
@@ -371,12 +386,7 @@ class Executor:
 
         # Fill task struct using per-task constants
         hw_task = plan.tasks[0]
-        task = RknpuTask()
-        task.enable_mask = hw_task.enable_mask
-        task.int_mask = hw_task.int_mask
-        task.int_clear = hw_task.int_clear
-        task.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
-        task.regcmd_addr = regcmd_buf.dma_addr
+        task = self._build_task_struct(hw_task, regcmd_buf.dma_addr)
 
         task_buf.write_bytes(bytes(task))
         self.device.sync_to_device(task_buf)
@@ -472,15 +482,7 @@ class Executor:
             meta = plan.metadata.get(f'task_{i}', {})
             offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
 
-            task_struct = RknpuTask()
-            task_struct.flags = 0
-            task_struct.op_idx = 0
-            task_struct.enable_mask = hw_task.enable_mask
-            task_struct.int_mask = hw_task.int_mask
-            task_struct.int_clear = hw_task.int_clear
-            task_struct.int_status = 0
-            task_struct.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
-            task_struct.regcmd_addr = regcmd_buf.dma_addr + offset * 8
+            task_struct = self._build_task_struct(hw_task, regcmd_buf.dma_addr + offset * 8)
 
             task_buf.write_bytes(bytes(task_struct), offset=i * task_size)
             self._trace('TASK', f"task_{i}  enable=0x{hw_task.enable_mask:04x}  "
@@ -567,11 +569,8 @@ class Executor:
             start_byte = regcmd_offset * 8
             end_byte = start_byte + len(hw_task.regcmds) * 8
 
-            task_regcmds = []
-            for i in range(start_byte, end_byte, 8):
-                raw = struct.unpack('<Q', plan.regcmd_buffer[i:i+8])[0]
-                raw = _patch_regcmd_value(raw, addr_ranges)
-                task_regcmds.append(raw)
+            task_regcmds = self._patch_regcmds(plan.regcmd_buffer, addr_ranges,
+                                               start=start_byte, end=end_byte)
 
             # 2. Write regcmds to DMA buffer
             regcmd_array = regcmd_buf.as_np(np.uint64, count=len(task_regcmds))
@@ -579,12 +578,7 @@ class Executor:
             self.device.sync_to_device(regcmd_buf)
 
             # 3. Fill task struct with per-task constants
-            task_struct = RknpuTask()
-            task_struct.enable_mask = hw_task.enable_mask
-            task_struct.int_mask = hw_task.int_mask
-            task_struct.int_clear = hw_task.int_clear
-            task_struct.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
-            task_struct.regcmd_addr = regcmd_buf.dma_addr
+            task_struct = self._build_task_struct(hw_task, regcmd_buf.dma_addr)
 
             task_buf.write_bytes(bytes(task_struct))
             self.device.sync_to_device(task_buf)

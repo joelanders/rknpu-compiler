@@ -18,28 +18,11 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from npu.ir import Tensor, MatmulOp, ElementwiseOp, Conv2DOp, OpGraph, Precision
 from npu.runtime import CompiledModel
 from tests.conftest import (
     randn_fp16, assert_close, compile_and_execute, matmul_graph, mlp_graph,
-    conv2d_graph, conv2d_ref,
+    conv2d_graph, conv2d_ref, elementwise_graph,
 )
-
-
-# ---------------------------------------------------------------------------
-# Graph builders (local — not shared)
-# ---------------------------------------------------------------------------
-
-def _ew_graph(H, C, op_type):
-    g = OpGraph()
-    A = Tensor(name="A", shape=(H, C), dtype="float16")
-    B = Tensor(name="B", shape=(H, C), dtype="float16")
-    Out = Tensor(name="C", shape=(H, C), dtype="float16")
-    g.add_tensor(A); g.add_tensor(B); g.add_tensor(Out)
-    g.add_op(ElementwiseOp(name="ew", op_type=op_type,
-                            inputs=[A, B], output=Out))
-    g.set_inputs(["A", "B"]); g.set_outputs(["C"])
-    return g
 
 
 # ===================================================================
@@ -191,7 +174,7 @@ class TestElementwise:
             ref = (A.astype(np.float16) - B.astype(np.float16)).astype(np.float32)
         else:
             ref = (A.astype(np.float16) * B.astype(np.float16)).astype(np.float32)
-        ok, out, err = compile_and_execute(_ew_graph(H, C, op_type),
+        ok, out, err = compile_and_execute(elementwise_graph(H, C, op_type),
                                            {"A": A, "B": B})
         assert ok, err
         assert_close(out["C"], ref, f"ew_{op_type}_H{H}_C{C}")
@@ -201,7 +184,7 @@ class TestElementwise:
         A = randn_fp16((H, C), H)
         B = randn_fp16((H, C), H + 1)
         ref = (A.astype(np.float16) + B.astype(np.float16)).astype(np.float32)
-        ok, out, err = compile_and_execute(_ew_graph(H, C, op_type),
+        ok, out, err = compile_and_execute(elementwise_graph(H, C, op_type),
                                            {"A": A, "B": B})
         assert ok, err
         assert_close(out["C"], ref, f"ew_Hbnd_H{H}")
@@ -211,7 +194,7 @@ class TestElementwise:
         A = randn_fp16((H, C), C)
         B = randn_fp16((H, C), C + 1)
         ref = (A.astype(np.float16) + B.astype(np.float16)).astype(np.float32)
-        ok, out, err = compile_and_execute(_ew_graph(H, C, op_type),
+        ok, out, err = compile_and_execute(elementwise_graph(H, C, op_type),
                                            {"A": A, "B": B})
         assert ok, err
         assert_close(out["C"], ref, f"ew_Cbnd_C{C}")

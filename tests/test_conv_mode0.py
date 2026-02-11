@@ -25,140 +25,67 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from npu.ir import Tensor, Conv2DOp, OpGraph
 from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder, Executor, CompiledModel
-from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol
+from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol, compute_conv2d_padding, assert_close
 
 
 def compile_and_run(H, W, C, N, kH, kW, stride, padding="valid",
-                    relu=False, seed=42, mode=0):
-    """Compile Mode 0 conv2d graph, execute on NPU, return (npu_out, ref)."""
+                    relu=False, has_bias=False, has_residual=False,
+                    groups=1, seed=42, mode=0):
+    """Compile conv2d graph, execute on NPU, return (npu_out, ref)."""
     np.random.seed(seed)
+    C_per_group = C // groups
     inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
-    weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
+    weights = np.random.randn(N, C_per_group, kH, kW).astype(np.float32) * 0.1
 
-    # Compute padding values for reference
-    if padding == "same":
-        pad_h = max((H - 1) * stride + kH - H, 0)
-        pad_w = max((W - 1) * stride + kW - W, 0)
-        pt, pb = pad_h // 2, pad_h - pad_h // 2
-        pl, pr = pad_w // 2, pad_w - pad_w // 2
-    else:
-        pt = pb = pl = pr = 0
+    pt, pb, pl, pr = compute_conv2d_padding(H, W, kH, kW, stride, padding)
+
+    # Generate residual before bias to preserve random sequence from
+    # the original compile_and_run_residual function.
+    residual = None
+    model_inputs = {"input": inp}
+    if has_residual:
+        if padding == "same":
+            H_out = (H + stride - 1) // stride
+            W_out = (W + stride - 1) // stride
+        else:
+            H_out = (H - kH) // stride + 1
+            W_out = (W - kW) // stride + 1
+        residual = np.random.randn(H_out, W_out, N).astype(np.float32) * 0.3
+        model_inputs["residual"] = residual
+
+    bias = None
+    weight_dict = {"weight": weights}
+    if has_bias:
+        bias = np.random.randn(N).astype(np.float32) * 0.5
+        weight_dict["bias"] = bias
 
     clip_max = 6.0 if relu else 0.0
-    ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
-                     pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
-                     relu=relu, clip_max=clip_max)
+
+    # Compute reference
+    if groups > 1:
+        ref = conv2d_depthwise_ref(
+            inp, weights, bias=bias, stride=stride,
+            pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
+            relu=relu, clip_max=clip_max)
+    else:
+        ref = conv2d_ref(
+            inp, weights, H, W, C, N, kH, kW, stride,
+            pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
+            relu=relu, clip_max=clip_max,
+            bias=bias, residual=residual)
 
     graph = conv2d_graph(H, W, C, N, kH, kW, stride, padding=padding,
-                         relu=relu, mode=mode)
-    with CompiledModel(graph, weights={"weight": weights}) as model:
-        out = model(input=inp)
+                         relu=relu, mode=mode, bias=has_bias,
+                         residual=has_residual, groups=groups)
+    with CompiledModel(graph, weights=weight_dict) as model:
+        out = model(**model_inputs)
         npu_out = out["output"]
 
     return npu_out, ref
 
-
-def _conv2d_bias_graph(H, W, C, N, kH, kW, stride, padding="valid",
-                       relu=False, mode=0):
-    """Build OpGraph for a single Mode 0 conv2d with per-channel bias."""
-    if padding == "same":
-        H_out = (H + stride - 1) // stride
-        W_out = (W + stride - 1) // stride
-    else:
-        H_out = (H - kH) // stride + 1
-        W_out = (W - kW) // stride + 1
-
-    g = OpGraph()
-    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
-    weight = Tensor(name="weight", shape=(N, C, kH, kW), dtype="float16")
-    bias = Tensor(name="bias", shape=(N,), dtype="float32")
-    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
-    g.add_tensor(inp)
-    g.add_tensor(weight)
-    g.add_tensor(bias)
-    g.add_tensor(out)
-    g.add_op(Conv2DOp(
-        name="conv2d",
-        input=inp,
-        weight=weight,
-        bias=bias,
-        output=out,
-        kernel_size=(kH, kW),
-        strides=(stride, stride),
-        padding=padding,
-        relu=relu,
-        mode=mode,
-    ))
-    g.set_inputs(["input", "weight", "bias"])
-    g.set_outputs(["output"])
-    return g
-
-
-def conv2d_bias_ref(inp, weights, bias, H, W, C, N, kH, kW, stride,
-                    pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
-                    relu=False, clip_max=0.0):
-    """CPU reference conv2d + per-channel FP32 bias."""
-    # Compute conv2d first
-    ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
-                     pad_top=pad_top, pad_bottom=pad_bottom,
-                     pad_left=pad_left, pad_right=pad_right,
-                     relu=False, clip_max=0.0)
-    # Add FP32 bias per channel (DPU_RDMA reads FP32 from BS source)
-    ref += bias.astype(np.float32).reshape(1, 1, N)
-    # Apply activation after bias
-    if relu or clip_max > 0:
-        ref = np.maximum(ref, 0)
-    if clip_max > 0:
-        ref = np.minimum(ref, clip_max)
-    return ref
-
-
-def compile_and_run_bias(H, W, C, N, kH, kW, stride, padding="valid",
-                         relu=False, seed=42, mode=0):
-    """Compile Mode 0 conv2d+bias graph, execute on NPU, return (npu_out, ref)."""
-    np.random.seed(seed)
-    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
-    weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
-    bias = np.random.randn(N).astype(np.float32) * 0.5
-
-    if padding == "same":
-        pad_h = max((H - 1) * stride + kH - H, 0)
-        pad_w = max((W - 1) * stride + kW - W, 0)
-        pt, pb = pad_h // 2, pad_h - pad_h // 2
-        pl, pr = pad_w // 2, pad_w - pad_w // 2
-    else:
-        pt = pb = pl = pr = 0
-
-    clip_max = 6.0 if relu else 0.0
-    ref = conv2d_bias_ref(inp, weights, bias, H, W, C, N, kH, kW, stride,
-                          pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
-                          relu=relu, clip_max=clip_max)
-
-    graph = _conv2d_bias_graph(H, W, C, N, kH, kW, stride, padding=padding,
-                               relu=relu, mode=mode)
-    with CompiledModel(graph, weights={"weight": weights, "bias": bias}) as model:
-        out = model(input=inp)
-        npu_out = out["output"]
-
-    return npu_out, ref
-
-
-def _assert_close(npu_out, ref, label, atol):
-    """Assert conv2d output matches reference within tolerance."""
-    assert npu_out is not None, f"{label}: no output"
-    assert npu_out.shape == ref.shape, (
-        f"{label}: shape mismatch {npu_out.shape} vs {ref.shape}")
-    diff = np.abs(npu_out - ref)
-    max_diff = float(np.max(diff))
-    assert max_diff < atol, (
-        f"{label}: max_diff={max_diff:.4f} (atol={atol}), "
-        f"ref range=[{ref.min():.4f},{ref.max():.4f}], "
-        f"out range=[{npu_out.min():.4f},{npu_out.max():.4f}]"
-    )
 
 
 # ===================================================================
@@ -193,7 +120,7 @@ class TestConvMode0PW:
     def test_pw_1x1_basic(self, H, W, C, N):
         """1x1 PW conv with various channel sizes."""
         npu_out, ref = compile_and_run(H, W, C, N, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, f"pw C={C} N={N}", atol=conv2d_atol(C, 1, 1))
+        assert_close(npu_out, ref, f"pw C={C} N={N}", atol=conv2d_atol(C, 1, 1))
 
     def test_pw_1x1_matches_matmul_output(self):
         """1x1 PW conv should produce same result as equivalent matmul."""
@@ -210,7 +137,7 @@ class TestConvMode0PW:
             out = model(input=inp)
             npu_out = out["output"]
 
-        _assert_close(npu_out, ref, "pw_vs_matmul", atol=conv2d_atol(C, 1, 1))
+        assert_close(npu_out, ref, "pw_vs_matmul", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -230,7 +157,7 @@ class TestConvMode0Activation:
         npu_out, ref = compile_and_run(H, W, C, N, kH=1, kW=1, stride=1, relu=True)
         # ReLU should clamp negative values to 0
         assert float(np.min(npu_out)) >= -0.01, "ReLU: output has negative values"
-        _assert_close(npu_out, ref, f"pw_relu C={C} N={N}", atol=conv2d_atol(C, 1, 1))
+        assert_close(npu_out, ref, f"pw_relu C={C} N={N}", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -260,7 +187,7 @@ class TestConvMode0Spatial:
         """3×3 conv with various stride and padding configurations."""
         npu_out, ref = compile_and_run(H, W, C, N, kH, kW, stride,
                                        padding=padding)
-        _assert_close(npu_out, ref, f"3x3 s{stride} {padding}",
+        assert_close(npu_out, ref, f"3x3 s{stride} {padding}",
                       atol=conv2d_atol(C, kH, kW))
 
 
@@ -287,31 +214,31 @@ class TestConvMode0Bias:
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride,padding", _BIAS_SHAPES)
     def test_bias_shapes(self, H, W, C, N, kH, kW, stride, padding):
         """Conv + per-channel bias across various shapes."""
-        npu_out, ref = compile_and_run_bias(H, W, C, N, kH, kW, stride,
-                                             padding=padding)
-        _assert_close(npu_out, ref, f"bias C={C} N={N} k{kH}x{kW}",
+        npu_out, ref = compile_and_run(H, W, C, N, kH, kW, stride,
+                                             padding=padding, has_bias=True)
+        assert_close(npu_out, ref, f"bias C={C} N={N} k{kH}x{kW}",
                       atol=conv2d_atol(C, kH, kW))
 
     def test_1x1_bias_relu(self):
         """1x1 PW conv + bias + ReLU."""
-        npu_out, ref = compile_and_run_bias(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True)
+        npu_out, ref = compile_and_run(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True, has_bias=True)
         assert float(np.min(npu_out)) >= -0.01, "ReLU: output has negative values"
-        _assert_close(npu_out, ref, "1x1_bias_relu", atol=conv2d_atol(32, 1, 1))
+        assert_close(npu_out, ref, "1x1_bias_relu", atol=conv2d_atol(32, 1, 1))
 
     def test_1x1_bias_clip6(self):
         """1x1 PW conv + bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_bias(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True)
+        npu_out, ref = compile_and_run(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True, has_bias=True)
         assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
         assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "1x1_bias_clip6", atol=conv2d_atol(32, 1, 1))
+        assert_close(npu_out, ref, "1x1_bias_clip6", atol=conv2d_atol(32, 1, 1))
 
     def test_bias_does_not_regress_nobias(self):
         """Verify no-bias path still produces correct results."""
         npu_out, ref = compile_and_run(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "nobias_regression", atol=conv2d_atol(32, 1, 1))
+        assert_close(npu_out, ref, "nobias_regression", atol=conv2d_atol(32, 1, 1))
 
 
 # ===================================================================
@@ -340,7 +267,7 @@ class TestConvMode0Executor:
                                     inputs={"input": inp, "weight": weights})
         assert result.success, f"Executor failed: {result.error}"
         npu_out = result.output_data.get("output")
-        _assert_close(npu_out, ref, "pw_executor", atol=conv2d_atol(C, 1, 1))
+        assert_close(npu_out, ref, "pw_executor", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -408,19 +335,19 @@ class TestMobileNetV2Layers:
     @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
     def test_numerical_correctness(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
         """Conv2d output matches CPU reference for exact MobileNetV2 shape."""
-        npu_out, ref = compile_and_run_bias(
-            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
+        npu_out, ref = compile_and_run(
+            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True, has_bias=True)
         # Clip(0,6): verify range
         assert float(np.min(npu_out)) >= -0.01, (
             f"{onnx_name}: output has negative values (min={float(np.min(npu_out)):.4f})")
         assert float(np.max(npu_out)) <= 6.1, (
             f"{onnx_name}: output exceeds 6.0 (max={float(np.max(npu_out)):.4f})")
-        _assert_close(npu_out, ref, f"{onnx_name} (L{layer_idx})", atol=conv2d_atol(C, 1, 1))
+        assert_close(npu_out, ref, f"{onnx_name} (L{layer_idx})", atol=conv2d_atol(C, 1, 1))
 
     @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
     def test_task_structure(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
         """Verify task structure: all tasks use 130-regcmd bias template."""
-        graph = _conv2d_bias_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True)
+        graph = conv2d_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True, bias=True)
         npu_graph = LoweringPass(default_precision="float16").run(graph)
         Allocator(base_addr=0x10000000).allocate(npu_graph)
         plan = ExecPlanBuilder(base_addr=0x10000000).build(
@@ -443,7 +370,7 @@ class TestMobileNetV2Layers:
         fetch. They should be identical between our FP16 implementation and the
         official INT8 trace because the bias mechanism is data-format agnostic.
         """
-        graph = _conv2d_bias_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True)
+        graph = conv2d_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True, bias=True)
         npu_graph = LoweringPass(default_precision="float16").run(graph)
         Allocator(base_addr=0x10000000).allocate(npu_graph)
         plan = ExecPlanBuilder(base_addr=0x10000000).build(
@@ -470,116 +397,6 @@ class TestMobileNetV2Layers:
 # Phase 7: Fused residual addition via DPU EW pipeline
 # ===================================================================
 
-def _conv2d_residual_graph(H, W, C, N, kH, kW, stride, padding="valid",
-                            relu=False, has_bias=False, mode=0):
-    """Build OpGraph for conv2d with fused residual (and optional bias)."""
-    if padding == "same":
-        H_out = (H + stride - 1) // stride
-        W_out = (W + stride - 1) // stride
-    else:
-        H_out = (H - kH) // stride + 1
-        W_out = (W - kW) // stride + 1
-
-    g = OpGraph()
-    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
-    weight = Tensor(name="weight", shape=(N, C, kH, kW), dtype="float16")
-    residual = Tensor(name="residual", shape=(H_out, W_out, N), dtype="float16")
-    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
-    g.add_tensor(inp)
-    g.add_tensor(weight)
-    g.add_tensor(residual)
-    g.add_tensor(out)
-
-    bias_tensor = None
-    input_names = ["input", "weight", "residual"]
-    if has_bias:
-        bias_tensor = Tensor(name="bias", shape=(N,), dtype="float32")
-        g.add_tensor(bias_tensor)
-        input_names = ["input", "weight", "bias", "residual"]
-
-    g.add_op(Conv2DOp(
-        name="conv2d",
-        input=inp,
-        weight=weight,
-        bias=bias_tensor,
-        residual=residual,
-        output=out,
-        kernel_size=(kH, kW),
-        strides=(stride, stride),
-        padding=padding,
-        relu=relu,
-        mode=mode,
-    ))
-    g.set_inputs(input_names)
-    g.set_outputs(["output"])
-    return g
-
-
-def conv2d_residual_ref(inp, weights, residual, H, W, C, N, kH, kW, stride,
-                         pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
-                         relu=False, clip_max=0.0, bias=None):
-    """CPU reference: activation(conv(inp, w) + bias) + residual.
-
-    DPU pipeline order: conv → BS(bias) → BN(activation) → EW(residual) → OUT_CVT
-    """
-    # Compute conv2d
-    ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
-                     pad_top=pad_top, pad_bottom=pad_bottom,
-                     pad_left=pad_left, pad_right=pad_right,
-                     relu=False, clip_max=0.0)
-    # Add bias (BS stage)
-    if bias is not None:
-        ref += bias.astype(np.float32).reshape(1, 1, N)
-    # Apply activation (BN stage) — before residual
-    if relu or clip_max > 0:
-        ref = np.maximum(ref, 0)
-    if clip_max > 0:
-        ref = np.minimum(ref, clip_max)
-    # Add residual (EW stage)
-    ref += residual.astype(np.float16).astype(np.float32)
-    return ref
-
-
-def compile_and_run_residual(H, W, C, N, kH, kW, stride, padding="valid",
-                              relu=False, has_bias=False, seed=42):
-    """Compile conv2d+residual graph, execute on NPU, return (npu_out, ref)."""
-    np.random.seed(seed)
-    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
-    weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
-
-    if padding == "same":
-        pad_h = max((H - 1) * stride + kH - H, 0)
-        pad_w = max((W - 1) * stride + kW - W, 0)
-        pt, pb = pad_h // 2, pad_h - pad_h // 2
-        pl, pr = pad_w // 2, pad_w - pad_w // 2
-        H_out = (H + stride - 1) // stride
-        W_out = (W + stride - 1) // stride
-    else:
-        pt = pb = pl = pr = 0
-        H_out = (H - kH) // stride + 1
-        W_out = (W - kW) // stride + 1
-
-    residual = np.random.randn(H_out, W_out, N).astype(np.float32) * 0.3
-
-    bias = None
-    weight_dict = {"weight": weights}
-    if has_bias:
-        bias = np.random.randn(N).astype(np.float32) * 0.5
-        weight_dict["bias"] = bias
-
-    clip_max = 6.0 if relu else 0.0
-    ref = conv2d_residual_ref(inp, weights, residual, H, W, C, N, kH, kW, stride,
-                               pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
-                               relu=relu, clip_max=clip_max, bias=bias)
-
-    graph = _conv2d_residual_graph(H, W, C, N, kH, kW, stride, padding=padding,
-                                    relu=relu, has_bias=has_bias)
-    with CompiledModel(graph, weights=weight_dict) as model:
-        out = model(input=inp, residual=residual)
-        npu_out = out["output"]
-
-    return npu_out, ref
-
 
 _RESIDUAL_SHAPES = [
     pytest.param(8, 8, 32, 16, False, False, id="res_nobias_norelu"),
@@ -601,16 +418,17 @@ class TestConvMode0Residual:
     @pytest.mark.parametrize("H,W,C,N,has_bias,relu", _RESIDUAL_SHAPES)
     def test_residual_shapes(self, H, W, C, N, has_bias, relu):
         """Fused residual across various (H, W, C, N) shapes and options."""
-        npu_out, ref = compile_and_run_residual(
-            H, W, C, N, kH=1, kW=1, stride=1, has_bias=has_bias, relu=relu)
+        npu_out, ref = compile_and_run(
+            H, W, C, N, kH=1, kW=1, stride=1,
+            has_bias=has_bias, has_residual=True, relu=relu)
         # Extra tolerance for residual: FP16 add introduces additional rounding
         atol = conv2d_atol(C, 1, 1) + 0.5
-        _assert_close(npu_out, ref, f"residual C={C} N={N}", atol=atol)
+        assert_close(npu_out, ref, f"residual C={C} N={N}", atol=atol)
 
     def test_residual_register_values(self):
         """Verify DPU_EW_CFG and RDMA_5034 register values for fused residual."""
-        graph = _conv2d_residual_graph(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, has_bias=True, relu=True)
+        graph = conv2d_graph(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, bias=True, residual=True, relu=True)
         npu_graph = LoweringPass(default_precision="float16").run(graph)
         Allocator(base_addr=0x10000000).allocate(npu_graph)
         plan = ExecPlanBuilder(base_addr=0x10000000).build(
@@ -633,9 +451,9 @@ class TestConvMode0Residual:
 
     def test_residual_does_not_regress_bias(self):
         """Verify bias-only path still produces correct results."""
-        npu_out, ref = compile_and_run_bias(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "bias_regression", atol=conv2d_atol(32, 1, 1))
+        npu_out, ref = compile_and_run(
+            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, has_bias=True)
+        assert_close(npu_out, ref, "bias_regression", atol=conv2d_atol(32, 1, 1))
 
 
 # ===================================================================
@@ -656,9 +474,9 @@ class TestConvMode0MTiling:
     @pytest.mark.parametrize("H,W,C,N", _MTILE_SHAPES)
     def test_mtile_bias_clip(self, H, W, C, N):
         """M-tiling with bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_bias(
-            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
-        _assert_close(npu_out, ref, f"mtile_{H}x{W}", atol=conv2d_atol(C, 1, 1))
+        npu_out, ref = compile_and_run(
+            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True, has_bias=True)
+        assert_close(npu_out, ref, f"mtile_{H}x{W}", atol=conv2d_atol(C, 1, 1))
 
     def test_mtile_no_bias(self):
         """56x56 M-tiling without bias."""
@@ -666,7 +484,7 @@ class TestConvMode0MTiling:
             H=56, W=56, C=24, N=144, kH=1, kW=1, stride=1, relu=False)
         # Large spatial (3136 outputs x 144 channels) — wider tolerance for
         # statistical tail of FP16 accumulation across many output positions
-        _assert_close(npu_out, ref, "mtile_no_bias", atol=conv2d_atol(24, 1, 1) * 1.5)
+        assert_close(npu_out, ref, "mtile_no_bias", atol=conv2d_atol(24, 1, 1) * 1.5)
 
 
 # ===================================================================
@@ -722,90 +540,6 @@ def conv2d_depthwise_ref(inp, weight, bias=None, stride=1,
     return output
 
 
-def _conv2d_dw_graph(H, W, C, kH, kW, stride, padding="same",
-                      relu=False, has_bias=False):
-    """Build OpGraph for depthwise conv2d (groups=C, N=C)."""
-    if padding == "same":
-        # Match Conv2DOp._compute_padding: preserves spatial dimensions
-        pad_h = max((H - 1) * stride + kH - H, 0)
-        pad_w = max((W - 1) * stride + kW - W, 0)
-        H_out = (H + pad_h - kH) // stride + 1
-        W_out = (W + pad_w - kW) // stride + 1
-    else:
-        H_out = (H - kH) // stride + 1
-        W_out = (W - kW) // stride + 1
-
-    N = C  # depthwise: N == C
-    g = OpGraph()
-    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
-    weight = Tensor(name="weight", shape=(N, 1, kH, kW), dtype="float16")
-    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
-    g.add_tensor(inp)
-    g.add_tensor(weight)
-    g.add_tensor(out)
-
-    bias_tensor = None
-    input_names = ["input", "weight"]
-    if has_bias:
-        bias_tensor = Tensor(name="bias", shape=(N,), dtype="float32")
-        g.add_tensor(bias_tensor)
-        input_names.append("bias")
-
-    g.add_op(Conv2DOp(
-        name="conv2d",
-        input=inp,
-        weight=weight,
-        bias=bias_tensor,
-        output=out,
-        kernel_size=(kH, kW),
-        strides=(stride, stride),
-        padding=padding,
-        relu=relu,
-        mode=0,
-        groups=C,
-    ))
-    g.set_inputs(input_names)
-    g.set_outputs(["output"])
-    return g
-
-
-def compile_and_run_dw(H, W, C, kH, kW, stride, padding="same",
-                        relu=False, has_bias=False, seed=42):
-    """Compile depthwise conv2d graph, execute on NPU, return (npu_out, ref)."""
-    np.random.seed(seed)
-    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
-    weights = np.random.randn(C, 1, kH, kW).astype(np.float32) * 0.1
-
-    # Compute per-side padding matching Conv2DOp._compute_padding
-    if padding == "same":
-        pad_h = max((H - 1) * stride + kH - H, 0)
-        pad_w = max((W - 1) * stride + kW - W, 0)
-        pt, pb = pad_h // 2, pad_h - pad_h // 2
-        pl, pr = pad_w // 2, pad_w - pad_w // 2
-    else:
-        pt = pb = pl = pr = 0
-
-    bias = None
-    weight_dict = {"weight": weights}
-    if has_bias:
-        bias = np.random.randn(C).astype(np.float32) * 0.5
-        weight_dict["bias"] = bias
-
-    clip_max = 6.0 if relu else 0.0
-    ref = conv2d_depthwise_ref(inp, weights, bias=bias, stride=stride,
-                                pad_top=pt, pad_bottom=pb,
-                                pad_left=pl, pad_right=pr,
-                                relu=relu, clip_max=clip_max)
-
-    graph = _conv2d_dw_graph(H, W, C, kH, kW, stride, padding=padding,
-                              relu=relu, has_bias=has_bias)
-    with CompiledModel(graph, weights=weight_dict) as model:
-        out = model(input=inp)
-        npu_out = out["output"]
-
-    return npu_out, ref
-
-
 _DW_SHAPES = [
     pytest.param(14, 14, 192, 1, id="dw_C192_14x14"),
     pytest.param(14, 14, 384, 1, id="dw_C384_14x14"),
@@ -826,19 +560,20 @@ class TestConvMode0Depthwise:
     @pytest.mark.parametrize("H,W,C,stride", _DW_SHAPES)
     def test_dw_bias_clip(self, H, W, C, stride):
         """DW conv + bias + Clip(0,6) across MobileNetV2 shapes."""
-        npu_out, ref = compile_and_run_dw(
-            H=H, W=W, C=C, kH=3, kW=3, stride=stride,
-            relu=True, has_bias=True)
+        npu_out, ref = compile_and_run(
+            H=H, W=W, C=C, N=C, kH=3, kW=3, stride=stride,
+            padding="same", relu=True, has_bias=True, groups=C)
         assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
         assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, f"dw_C{C}_{H}x{W}_s{stride}",
+        assert_close(npu_out, ref, f"dw_C{C}_{H}x{W}_s{stride}",
                       atol=conv2d_atol(C, 3, 3))
 
     def test_dw_C192_no_bias(self):
         """DW without bias: C=192, 14x14, stride=1, no activation."""
-        npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=192, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "dw_C192_no_bias", atol=conv2d_atol(192, 3, 3))
+        npu_out, ref = compile_and_run(
+            H=14, W=14, C=192, N=192, kH=3, kW=3, stride=1,
+            padding="same", groups=192)
+        assert_close(npu_out, ref, "dw_C192_no_bias", atol=conv2d_atol(192, 3, 3))
 
 
 # ===================================================================
@@ -884,13 +619,10 @@ class TestProjectionPW1x1:
     @pytest.mark.parametrize("H,W,C,N,has_bias,relu", _PROJECTION_SHAPES)
     def test_projection_shapes(self, H, W, C, N, has_bias, relu):
         """Projection pw1x1 across various shapes and pipeline variants."""
-        if has_bias:
-            npu_out, ref = compile_and_run_bias(
-                H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=relu)
-        else:
-            npu_out, ref = compile_and_run(
-                H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, f"proj C={C}->N={N}",
+        npu_out, ref = compile_and_run(
+            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1,
+            relu=relu, has_bias=has_bias)
+        assert_close(npu_out, ref, f"proj C={C}->N={N}",
                       atol=conv2d_atol(C, 1, 1))
 
     def test_mode3_register_encoding(self):
@@ -899,7 +631,7 @@ class TestProjectionPW1x1:
         Uses task_transform to force conv_mode=3 since auto-selection is
         disabled (FP16 mode 3 not supported on this hardware).
         """
-        graph = _conv2d_bias_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
+        graph = conv2d_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1, bias=True)
         npu_graph = LoweringPass(default_precision="float16").run(graph)
 
         # Force conv_mode=3 on the task
@@ -940,7 +672,7 @@ class TestProjectionPW1x1:
         """
         # Both projection (N < C) and expansion (N >= C) should use mode 0
         for C, N in [(32, 16), (96, 24), (16, 96), (24, 144)]:
-            graph = _conv2d_bias_graph(H=8, W=8, C=C, N=N, kH=1, kW=1, stride=1)
+            graph = conv2d_graph(H=8, W=8, C=C, N=N, kH=1, kW=1, stride=1, bias=True)
             npu_graph = LoweringPass(default_precision="float16").run(graph)
             for task in npu_graph.tasks:
                 assert task.conv_mode == 0, (
@@ -979,7 +711,7 @@ class TestConvMode3:
 
     def test_mode3_register_encoding(self):
         """Verify mode 3 register flags are correctly encoded (no hardware)."""
-        graph = _conv2d_bias_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
+        graph = conv2d_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1, bias=True)
         npu_graph = LoweringPass(default_precision="float16").run(graph)
 
         # Force mode 3 on all tasks
@@ -1033,7 +765,7 @@ class TestConvMode3:
         """Expansion layers (N >= C) should still use mode 0."""
         npu_out, ref = compile_and_run(
             H=8, W=8, C=16, N=32, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "expansion_regression", atol=conv2d_atol(16, 1, 1))
+        assert_close(npu_out, ref, "expansion_regression", atol=conv2d_atol(16, 1, 1))
 
 
 if __name__ == '__main__':

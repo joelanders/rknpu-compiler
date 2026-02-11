@@ -153,11 +153,27 @@ def mlp_graph(M, K1, K2, N):
     return g
 
 
+def elementwise_graph(H, C, op_type):
+    """Build OpGraph for a binary elementwise op."""
+    from npu.ir import Tensor, ElementwiseOp, OpGraph
+
+    g = OpGraph()
+    A = Tensor(name="A", shape=(H, C), dtype="float16")
+    B = Tensor(name="B", shape=(H, C), dtype="float16")
+    Out = Tensor(name="C", shape=(H, C), dtype="float16")
+    g.add_tensor(A); g.add_tensor(B); g.add_tensor(Out)
+    g.add_op(ElementwiseOp(name="ew", op_type=op_type,
+                            inputs=[A, B], output=Out))
+    g.set_inputs(["A", "B"]); g.set_outputs(["C"])
+    return g
+
+
 def conv2d_graph(H, W, C, N, kH, kW, stride, padding="valid",
-                 relu=False, mode=0):
+                 relu=False, mode=0, bias=False, residual=False, groups=1):
     """Build OpGraph for a single conv2d op (unified version).
 
-    Supports both Mode 0 and Mode 6, 'valid' and 'same' padding.
+    Supports both Mode 0 and Mode 6, 'valid' and 'same' padding,
+    optional bias, residual, and grouped/depthwise convolution.
     """
     from npu.ir import Tensor, Conv2DOp, OpGraph
 
@@ -168,35 +184,65 @@ def conv2d_graph(H, W, C, N, kH, kW, stride, padding="valid",
         H_out = (H - kH) // stride + 1
         W_out = (W - kW) // stride + 1
 
+    C_per_group = C // groups
+
     g = OpGraph()
     inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
-    weight = Tensor(name="weight", shape=(N, C, kH, kW), dtype="float16")
+    weight = Tensor(name="weight", shape=(N, C_per_group, kH, kW), dtype="float16")
     out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
     g.add_tensor(inp)
     g.add_tensor(weight)
     g.add_tensor(out)
+
+    bias_tensor = None
+    residual_tensor = None
+    input_names = ["input", "weight"]
+
+    if bias:
+        bias_tensor = Tensor(name="bias", shape=(N,), dtype="float32")
+        g.add_tensor(bias_tensor)
+        input_names.append("bias")
+
+    if residual:
+        residual_tensor = Tensor(name="residual", shape=(H_out, W_out, N), dtype="float16")
+        g.add_tensor(residual_tensor)
+        input_names.append("residual")
+
     g.add_op(Conv2DOp(
         name="conv2d",
         input=inp,
         weight=weight,
+        bias=bias_tensor,
+        residual=residual_tensor,
         output=out,
         kernel_size=(kH, kW),
         strides=(stride, stride),
         padding=padding,
         relu=relu,
         mode=mode,
+        groups=groups,
     ))
-    g.set_inputs(["input", "weight"])
+    g.set_inputs(input_names)
     g.set_outputs(["output"])
     return g
 
 
+def compute_conv2d_padding(H, W, kH, kW, stride, padding="valid"):
+    """Compute per-side padding values for conv2d reference."""
+    if padding == "same":
+        pad_h = max((H - 1) * stride + kH - H, 0)
+        pad_w = max((W - 1) * stride + kW - W, 0)
+        return pad_h // 2, pad_h - pad_h // 2, pad_w // 2, pad_w - pad_w // 2
+    return 0, 0, 0, 0
+
+
 def conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
                pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
-               relu=False, clip_max=0.0):
+               relu=False, clip_max=0.0, bias=None, residual=None):
     """CPU reference conv2d at FP16 precision with optional padding.
 
-    This is the superset version supporting all padding modes and activations.
+    Supports optional bias and residual addition matching the DPU pipeline:
+    conv → BS(bias) → BN(activation) → EW(residual).
     """
     inp16 = inp.astype(np.float16).astype(np.float32)
     w16 = weights.astype(np.float16).astype(np.float32)
@@ -227,8 +273,18 @@ def conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
                             val += inp16[hi, wi, c] * w16[n, c, kh, kw_i]
                 ref[ho, wo, n] = val
 
+    # BS stage: add per-channel bias
+    if bias is not None:
+        ref += bias.astype(np.float32).reshape(1, 1, -1)
+
+    # BN stage: activation
     if relu or clip_max > 0:
         ref = np.maximum(ref, 0)
     if clip_max > 0:
         ref = np.minimum(ref, clip_max)
+
+    # EW stage: add residual
+    if residual is not None:
+        ref += residual.astype(np.float16).astype(np.float32)
+
     return ref

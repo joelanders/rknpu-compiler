@@ -18,41 +18,20 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from npu.runtime import CompiledModel
-from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol, compile_and_execute
-
-
-# ---------------------------------------------------------------------------
-# Helpers (local)
-# ---------------------------------------------------------------------------
-
-def _assert_conv2d(npu_out, ref, label, atol=0.5):
-    """Assert conv2d output matches reference within atol."""
-    assert npu_out is not None, f"{label}: no output"
-    assert npu_out.shape == ref.shape, (
-        f"{label}: shape mismatch {npu_out.shape} vs {ref.shape}")
-    diff = np.abs(npu_out - ref)
-    max_diff = float(np.max(diff))
-    assert max_diff < atol, (
-        f"{label}: max_diff={max_diff:.4f} (atol={atol}), "
-        f"ref range=[{ref.min():.4f},{ref.max():.4f}], "
-        f"out range=[{npu_out.min():.4f},{npu_out.max():.4f}]"
-    )
+from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol, assert_close
 
 
 def compile_and_execute_conv2d(H, W, C, N, kH, kW, stride, relu=False, seed=42):
-    """Compile conv2d graph, execute on NPU, compare against CPU reference."""
+    """Compile Mode 6 conv2d, execute on NPU, return (npu_out, ref)."""
     np.random.seed(seed)
-    inp = (np.random.randn(H, W, C).astype(np.float32) * 0.5)
-    weights = (np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1)
-
+    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
+    weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
     ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=relu)
     graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
-
-    ok, out, err = compile_and_execute(graph,
-                                        {"input": inp, "weight": weights})
-    if not ok:
-        return False, None, ref, err
-    return True, out.get("output"), ref, None
+    with CompiledModel(graph, weights={"weight": weights}) as model:
+        out = model(input=inp)
+        npu_out = out["output"]
+    return npu_out, ref
 
 
 # ===================================================================
@@ -106,42 +85,37 @@ class TestConv2DMode6:
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _TRACE_EXACT)
     def test_trace_exact(self, H, W, C, N, kH, kW, stride):
         """Exact RKNN trace dims: C=3, H=W=32."""
-        ok, out, ref, err = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert ok, err
-        _assert_conv2d(out, ref, f"trace k{kH}x{kW} s{stride} N{N}",
-                       atol=conv2d_atol(C, kH, kW))
+        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
+        assert_close(npu_out, ref, f"trace k{kH}x{kW} s{stride} N{N}",
+                     atol=conv2d_atol(C, kH, kW))
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _VARY_N)
     def test_vary_N(self, H, W, C, N, kH, kW, stride):
         """Vary output channels."""
-        ok, out, ref, err = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert ok, err
-        _assert_conv2d(out, ref, f"varyN N={N}",
-                       atol=conv2d_atol(C, kH, kW))
+        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
+        assert_close(npu_out, ref, f"varyN N={N}",
+                     atol=conv2d_atol(C, kH, kW))
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _VARY_SPATIAL)
     def test_vary_spatial(self, H, W, C, N, kH, kW, stride):
         """Vary H, W with trace C and kernel."""
-        ok, out, ref, err = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert ok, err
-        _assert_conv2d(out, ref, f"varySpatial {H}x{W}",
-                       atol=conv2d_atol(C, kH, kW))
+        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
+        assert_close(npu_out, ref, f"varySpatial {H}x{W}",
+                     atol=conv2d_atol(C, kH, kW))
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _VARY_C)
     def test_vary_C(self, H, W, C, N, kH, kW, stride):
         """Vary C (must stay <= 32)."""
-        ok, out, ref, err = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert ok, err
-        _assert_conv2d(out, ref, f"varyC C={C}",
-                       atol=conv2d_atol(C, kH, kW))
+        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
+        assert_close(npu_out, ref, f"varyC C={C}",
+                     atol=conv2d_atol(C, kH, kW))
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _KERNEL_STRIDE)
     def test_kernel_stride_cross(self, H, W, C, N, kH, kW, stride):
         """Kernel x stride cross-product."""
-        ok, out, ref, err = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert ok, err
-        _assert_conv2d(out, ref, f"ks k{kH}x{kW} s{stride}",
-                       atol=conv2d_atol(C, kH, kW))
+        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
+        assert_close(npu_out, ref, f"ks k{kH}x{kW} s{stride}",
+                     atol=conv2d_atol(C, kH, kW))
 
 
 # ===================================================================
@@ -171,7 +145,7 @@ class TestConv2DCompiledModel:
         graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
         with CompiledModel(graph, weights={"weight": weights}) as model:
             out = model(input=inp)
-            _assert_conv2d(out["output"], ref, f"cm k{kH}x{kW} s{stride} N{N}",
+            assert_close(out["output"], ref, f"cm k{kH}x{kW} s{stride} N{N}",
                            atol=conv2d_atol(C, kH, kW))
 
 

@@ -970,5 +970,120 @@ class TestConvMode0Depthwise:
         _assert_close(npu_out, ref, "dw_C384_s2", atol=_conv2d_atol(384, 3, 3))
 
 
+# ===================================================================
+# Phase 10: Projection pw1x1 layers (N < C)
+#
+# MobileNetV2 uses projection 1x1 convolutions where N < C (channel-
+# reducing). The official INT8 runtime processes these with conv_mode=3
+# (CHANNEL_EXT), but hardware testing shows FP16 conv_mode=3 causes
+# immediate timeout on RK1808. Mode 0 handles all projection shapes
+# correctly, so we use mode 0 here.
+#
+# The regcmd_gen.py infrastructure for mode 3 register encoding is
+# tested via register-only tests (no hardware submission).
+# ===================================================================
+
+# MobileNetV2 projection pw1x1 shapes: (H, W, C, N)
+_PROJECTION_SHAPES = [
+    pytest.param(56, 56, 96, 24, id="proj_56x56_C96_N24"),
+    pytest.param(28, 28, 144, 24, id="proj_28x28_C144_N24"),
+    pytest.param(28, 28, 192, 32, id="proj_28x28_C192_N32"),
+    pytest.param(14, 14, 192, 32, id="proj_14x14_C192_N32"),
+    pytest.param(14, 14, 384, 64, id="proj_14x14_C384_N64"),
+    pytest.param(14, 14, 576, 96, id="proj_14x14_C576_N96"),
+    pytest.param(7, 7, 576, 96, id="proj_7x7_C576_N96"),
+    pytest.param(7, 7, 960, 160, id="proj_7x7_C960_N160"),
+    pytest.param(7, 7, 960, 320, id="proj_7x7_C960_N320"),
+]
+
+
+@pytest.mark.hw
+class TestProjectionPW1x1:
+    """Projection pw1x1 layers (N < C) on NPU hardware.
+
+    These layers use mode 0 (conv_mode=3 is not supported in FP16).
+    Tests verify correct results for all MobileNetV2 projection shapes.
+    """
+
+    def test_proj_pw1x1_basic(self):
+        """Simple projection: C=32, H=4, W=4, N=16."""
+        npu_out, ref = compile_and_run(
+            H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, "proj_basic", atol=_conv2d_atol(32, 1, 1))
+
+    def test_proj_pw1x1_larger(self):
+        """Larger projection: C=96, H=8, W=8, N=24."""
+        npu_out, ref = compile_and_run(
+            H=8, W=8, C=96, N=24, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, "proj_larger", atol=_conv2d_atol(96, 1, 1))
+
+    def test_proj_pw1x1_with_bias(self):
+        """Projection with bias: C=32, H=4, W=4, N=16 + bias."""
+        npu_out, ref = compile_and_run_bias(
+            H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, "proj_bias", atol=_conv2d_atol(32, 1, 1))
+
+    def test_proj_pw1x1_with_bias_clip6(self):
+        """Projection with bias + Clip(0,6): C=96, H=8, W=8, N=24."""
+        npu_out, ref = compile_and_run_bias(
+            H=8, W=8, C=96, N=24, kH=1, kW=1, stride=1, relu=True)
+        _assert_close(npu_out, ref, "proj_bias_clip6", atol=_conv2d_atol(96, 1, 1))
+
+    def test_mode3_register_encoding(self):
+        """Verify mode 3 register flags are correctly encoded (no hardware).
+
+        Uses task_transform to force conv_mode=3 since auto-selection is
+        disabled (FP16 mode 3 not supported on this hardware).
+        """
+        graph = _conv2d_bias_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
+        npu_graph = LoweringPass(default_precision="float16").run(graph)
+
+        # Force conv_mode=3 on the task
+        for task in npu_graph.tasks:
+            task.conv_mode = 3
+
+        Allocator(base_addr=0x10000000).allocate(npu_graph)
+        plan = ExecPlanBuilder(base_addr=0x10000000).build(
+            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+
+        reg_map = _extract_regcmd_map(plan.tasks[0])
+
+        # CNA_CONV_CON1 (0x100c): conv_mode should be 3 (bits[3:0])
+        cna_conv_con1 = reg_map.get(0x100c, 0)
+        assert (cna_conv_con1 & 0xF) == 3, (
+            f"CNA_CONV_CON1 conv_mode: {cna_conv_con1 & 0xF}, expected 3")
+
+        # CORE_MISC_CFG (0x3010): bit 1 should be set
+        core_misc_cfg = reg_map.get(0x3010, 0)
+        assert (core_misc_cfg >> 1) & 0x1 == 1, (
+            f"CORE_MISC_CFG bit1: {(core_misc_cfg >> 1) & 0x1}, expected 1")
+
+        # DPU_FEATURE_MODE_CFG (0x400c): conv_mode should be 3 (bits[4:3])
+        dpu_feat = reg_map.get(0x400c, 0)
+        assert (dpu_feat >> 3) & 0x3 == 3, (
+            f"DPU_FEATURE_MODE_CFG conv_mode: {(dpu_feat >> 3) & 0x3}, expected 3")
+
+        # DPU_RDMA_LINE_STRIDE (0x5044): should be 0x17856 (mode 3)
+        rdma_ls = reg_map.get(0x5044, 0)
+        assert rdma_ls == 0x17856, (
+            f"DPU_RDMA_LINE_STRIDE: {rdma_ls:#010x}, expected 0x17856")
+
+    def test_mode0_used_for_all_shapes(self):
+        """Verify conv_mode stays 0 for all shapes (FP16 mode 3 not supported)."""
+        for C, N in [(32, 16), (16, 96), (96, 24), (384, 64)]:
+            graph = _conv2d_bias_graph(H=8, W=8, C=C, N=N, kH=1, kW=1, stride=1)
+            npu_graph = LoweringPass(default_precision="float16").run(graph)
+            for task in npu_graph.tasks:
+                assert task.conv_mode == 0, (
+                    f"C={C} N={N}: expected conv_mode=0, got {task.conv_mode}")
+
+    @pytest.mark.parametrize("H,W,C,N", _PROJECTION_SHAPES)
+    def test_projection_mobilenet_shapes(self, H, W, C, N):
+        """MobileNetV2 projection layer shapes with bias + Clip(0,6)."""
+        npu_out, ref = compile_and_run_bias(
+            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
+        _assert_close(npu_out, ref, f"proj C={C}->N={N}", atol=_conv2d_atol(C, 1, 1))
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

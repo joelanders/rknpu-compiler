@@ -692,6 +692,7 @@ def fill_conv_mode0_descriptors(
     H_tile_out: int | None = None,
     m_offset: int = 0,
     is_depthwise: bool = False,
+    conv_mode: int = 0,
 ):
     """Compute CNA/CORE/DPU descriptors for Mode 0 convolution.
 
@@ -749,7 +750,7 @@ def fill_conv_mode0_descriptors(
 
     # ---- CNA Descriptor ----
     cna = CnaDesc()
-    cna.conv_mode = DIRECT_CONV  # 0 for standard conv (same as matmul)
+    cna.conv_mode = conv_mode  # 0=standard, 3=CHANNEL_EXT (projection pw1x1)
     cna.in_precision = pc.cna_precision
     cna.proc_precision = pc.cna_precision
 
@@ -765,7 +766,7 @@ def fill_conv_mode0_descriptors(
     cna.dataout_height = H_out_eff
     cna.dataout_atomics = M
 
-    # Kernel/weight configuration
+    # Kernel/weight configuration — same for mode 0 and mode 3
     cna.weight_width = kW
     cna.weight_height = kH
     cna.weight_kernels = N
@@ -776,20 +777,24 @@ def fill_conv_mode0_descriptors(
     cna.conv_x_stride = stride
     cna.conv_y_stride = stride
 
-    # Padding
+    # Padding — same for mode 0 and mode 3 (padding is geometric, not mode-dependent)
     cna.pad_left = pad_left
     cna.pad_top = pad_top
     cna.pad_right = pad_right
     cna.pad_bottom = pad_bottom
 
-    # feature_grains: controls how many output positions per CBUF load
-    # For Mode 0, use Mp + 1 (same as matmul, limits to ~1020 spatial positions)
-    if Mp + 1 > 1023:
-        raise ValueError(
-            f"Mode 0: M_padded={Mp}, feature_grains={Mp+1} exceeds 10-bit max (1023). "
-            f"Need spatial tiling for H_out={H_out}×W_out={W_out}."
-        )
-    cna.feature_grains = Mp + 1
+    # feature_grains: controls CNA processing iterations
+    if conv_mode == 3:
+        # Mode 3 (CHANNEL_EXT): feature_grains = N - 1 (iterate over output channels)
+        cna.feature_grains = N - 1
+    else:
+        # Mode 0: feature_grains = Mp + 1 (spatial positions)
+        if Mp + 1 > 1023:
+            raise ValueError(
+                f"Mode 0: M_padded={Mp}, feature_grains={Mp+1} exceeds 10-bit max (1023). "
+                f"Need spatial tiling for H_out={H_out}×W_out={W_out}."
+            )
+        cna.feature_grains = Mp + 1
 
     # CBUF bank allocation — use K_eff_al32 to match packed weight layout
     fd_bytes = Mp * K_eff_al32 * elem_size
@@ -805,7 +810,7 @@ def fill_conv_mode0_descriptors(
     cna.weight_bank = weight_banks
     cna.data_bank = fd_banks
 
-    # kernel_groups: how many weight passes for N
+    # kernel_groups: how many weight passes for N (same for mode 0 and mode 3)
     weight_capacity = weight_banks * NPU_CBUF_BANK_SIZE
     kernels_per_group = weight_capacity // cna.weight_bytes_per_kernel
     if kernels_per_group == 0:
@@ -822,8 +827,9 @@ def fill_conv_mode0_descriptors(
     # The CNA's im2col computes row_stride = data_entries * C2 elements.
     # For spatial conv (kH>1 or kW>1), data_entries must equal W so that
     # row_stride = W * C2, matching the [C/C2, H, W, C2] feature layout.
-    # For 1×1 PW, use K_eff_al32 / c2_divisor (same as matmul).
-    if kH > 1 or kW > 1:
+    # For mode 3 (CHANNEL_EXT), data_entries = W (spatial width stride).
+    # For mode 0 1×1 PW, use K_eff_al32 / c2_divisor (same as matmul).
+    if kH > 1 or kW > 1 or conv_mode == 3:
         cna.data_entries = W
     else:
         cna.data_entries = (K_eff_al32 + pc.c2_divisor - 1) // pc.c2_divisor
@@ -872,7 +878,7 @@ def fill_conv_mode0_descriptors(
     # ---- DPU Descriptor ----
     dpu = DpuDesc()
     dpu.burst_len = 0xF
-    dpu.conv_mode = DIRECT_CONV
+    dpu.conv_mode = conv_mode  # 0=standard, 3=CHANNEL_EXT
     dpu.output_mode = 2
     # Mode 0 always outputs FP16 (DPU converts fp32 accumulation to fp16)
     dpu.out_precision = PREC_FLOAT16
@@ -1042,6 +1048,8 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
 
     # ---- CORE configuration (ops[53..57]) ----
     v = ((core.proc_precision & 0x7) << 8) | ((core.dw_flag & 0x1) << 1) | (core.qd_en & 0x1)
+    if cna.conv_mode == 3:
+        v |= (1 << 1)  # CHANNEL_EXT flag for conv_mode 3
     ops[53] = npuop(OP_REG_CORE, v, CORE_MISC_CFG)
 
     v = ((core.dataout_height & 0xFFFF) << 16) | (core.dataout_width & 0xFFFF)
@@ -1626,7 +1634,8 @@ def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
 
 def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned,
                         bias_dma=0, has_bias=True,
-                        has_residual=False, residual_dma=0, ew_surf_stride=0):
+                        has_residual=False, residual_dma=0, ew_surf_stride=0,
+                        conv_mode: int = 0):
     """Write 17 DPU_RDMA registers for bias and/or fused residual reading.
 
     Configures the DPU_RDMA block to:
@@ -1648,7 +1657,8 @@ def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned,
     ops[i] = npuop(OP_REG_DPU_RDMA, rdma_5034, DPU_RDMA_5034); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, residual_dma if has_residual else 0, DPU_RDMA_EW_SRC_ADDR); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_EW_SURF_STRIDE); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17850, DPU_RDMA_LINE_STRIDE); i += 1
+    rdma_line_stride = 0x17856 if conv_mode == 3 else 0x17850
+    ops[i] = npuop(OP_REG_DPU_RDMA, rdma_line_stride, DPU_RDMA_LINE_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_504C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
@@ -1716,11 +1726,14 @@ class RegCmdGenerator:
             H_tile_out=task.H_tile_out if task.is_mtile else None,
             m_offset=task.m_offset if task.is_mtile else 0,
             is_depthwise=task.is_depthwise,
+            conv_mode=task.conv_mode,
         )
 
         has_bias = task.has_bias and bias_handle is not None
         has_residual = task.has_residual and residual_handle is not None
 
+        # 130-regcmd template for bias/residual (DPU_RDMA block carries LINE_STRIDE)
+        # Mode 3 without bias uses 112-regcmd template (DPU_RDMA LINE_STRIDE not needed)
         if has_bias or has_residual:
             # Generate 112-regcmd template first
             temp_ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
@@ -1751,7 +1764,8 @@ class RegCmdGenerator:
                                 bias_dma=bias_dma, has_bias=has_bias,
                                 has_residual=has_residual,
                                 residual_dma=residual_dma,
-                                ew_surf_stride=ew_surf_stride)
+                                ew_surf_stride=ew_surf_stride,
+                                conv_mode=task.conv_mode)
 
             # PC tail at [126..129]
             ops[126] = npuop(OP_NONE, 0, 0)

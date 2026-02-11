@@ -369,6 +369,7 @@ class AbstractConv2DTask(AbstractTask):
     has_residual: bool = False
     clip_max: float = 0.0
     is_depthwise: bool = False
+    conv_mode: int = 0  # 0=standard, 3=CHANNEL_EXT (projection pw1x1 where N < C)
     core_mask: int | None = None
     allow_fuse: bool = True
     inputs: list['TensorHandle'] = None

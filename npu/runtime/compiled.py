@@ -77,7 +77,7 @@ class CompiledModel:
     """
 
     def __init__(self, graph, weights=None, precision="float16",
-                 core_mask=0x1, trace=False):
+                 core_mask=0x1, trace=False, task_transform=None):
         """Compile graph and allocate persistent device buffers.
 
         Args:
@@ -86,6 +86,8 @@ class CompiledModel:
             precision: Default precision for lowering (default "float16").
             core_mask: NPU cores to use (0x1=core0, 0x7=all).
             trace: Enable execution tracing (or set RKNPU_TRACE=1).
+            task_transform: Optional callable(task) applied to each AbstractTask
+                after lowering but before plan building.
         """
         if weights is None:
             weights = {}
@@ -98,6 +100,9 @@ class CompiledModel:
         # 1. Compile graph → ExecPlan
         # ------------------------------------------------------------------
         npu_graph = LoweringPass(default_precision=precision).run(graph)
+        if task_transform is not None:
+            for task in npu_graph.tasks:
+                task_transform(task)
         total_size = Allocator(base_addr=BASE).allocate(npu_graph)
         plan = ExecPlanBuilder(base_addr=BASE).build(
             npu_graph, RegCmdGenerator(base_addr=BASE))

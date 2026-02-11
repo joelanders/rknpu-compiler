@@ -471,6 +471,12 @@ class Conv2DOp(Op):
             # Bias handled in DPU BS pipeline, residual in DPU EW pipeline
             # DW (is_depthwise=True) uses conv_mode=3 natively
 
+            # conv_mode 3 (CHANNEL_EXT) for projection pw1x1 (N < C):
+            # Hardware testing shows FP16 mode 3 causes immediate timeout on
+            # this NPU (RK1808). The INT8 trace from the official runtime uses
+            # mode 3, but FP16 does not support it. Keep conv_mode=0 for now.
+            # The regcmd_gen.py infrastructure for mode 3 is in place for
+            # future INT8 support.
             compute_task = AbstractConv2DTask(
                 op_name=self.name,
                 C=C,

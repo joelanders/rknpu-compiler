@@ -393,6 +393,27 @@ def _configure_ew_stage(dpu: DpuDesc, *, has_residual: bool = False) -> None:
         dpu.ew_cfg_override = 0x108202C0
 
 
+def _write_pc_tail(ops: np.ndarray, idx: int, enable_mask: int) -> None:
+    """Write the 4-command PC control tail starting at ops[idx].
+
+    Every NPU task ends with this identical tail: a placeholder, PC amounts,
+    an OP_40 marker, and the PC_OPERATION_ENABLE with the task's enable mask.
+    """
+    ops[idx]     = npuop(OP_NONE, 0, 0)
+    ops[idx + 1] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS)
+    ops[idx + 2] = npuop(OP_40, 0, 0)
+    ops[idx + 3] = npuop(OP_ENABLE, enable_mask, PC_OPERATION_ENABLE)
+
+
+# LUT register list shared between gen_cna_dpu_regcmds and gen_ew_op.
+_LUT_REGS = [
+    DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_DATA, DPU_LUT_CFG, DPU_LUT_INFO,
+    DPU_LUT_LE_START, DPU_LUT_LE_END, DPU_LUT_LO_START, DPU_LUT_LO_END,
+    DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SHIFT,
+    DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SHIFT,
+]
+
+
 def _allocate_cbuf(fd_bytes: int, wbpk: int, N: int,
                    fixed_groups: int | None = None,
                    dbl_buf_K: int = 0) -> tuple[int, int, int]:
@@ -1208,10 +1229,7 @@ def gen_cna_dpu_regcmds(ops: np.ndarray, cna: CnaDesc, core: CoreDesc, dpu: DpuD
     ops[107] = npuop(OP_REG_DPU, dpu.lut_lo_slope_shift, DPU_LUT_LO_SLOPE_SHIFT)
 
     # ---- PC control tail (ops[108..111]) ----
-    ops[108] = npuop(OP_NONE, 0, 0)
-    ops[109] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS)
-    ops[110] = npuop(OP_40, 0, 0)
-    ops[111] = npuop(OP_ENABLE, PC_ENABLE_DPU | PC_ENABLE_CNA | PC_ENABLE, PC_OPERATION_ENABLE)
+    _write_pc_tail(ops, 108, PC_ENABLE_DPU | PC_ENABLE_CNA | PC_ENABLE)
 
 
 # =============================================================================
@@ -1431,13 +1449,7 @@ def gen_ew_op(
     ops[i] = npuop(OP_REG_DPU, 0, DPU_40C4); i += 1
 
     # LUT (unused)
-    lut_regs = [
-        DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_DATA, DPU_LUT_CFG, DPU_LUT_INFO,
-        DPU_LUT_LE_START, DPU_LUT_LE_END, DPU_LUT_LO_START, DPU_LUT_LO_END,
-        DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SHIFT,
-        DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SHIFT,
-    ]
-    for reg in lut_regs:
+    for reg in _LUT_REGS:
         ops[i] = npuop(OP_REG_DPU, 0, reg); i += 1
 
     # ---- DPU_RDMA configuration (17 registers) ----
@@ -1460,10 +1472,8 @@ def gen_ew_op(
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
 
     # ---- PC control tail (4 commands) ----
-    ops[i] = npuop(OP_NONE, 0, 0); i += 1
-    ops[i] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS); i += 1
-    ops[i] = npuop(OP_40, 0, 0); i += 1
-    ops[i] = npuop(OP_ENABLE, TASK_EW_ENABLE_MASK, PC_OPERATION_ENABLE); i += 1
+    _write_pc_tail(ops, i, TASK_EW_ENABLE_MASK)
+    i += 4
 
     assert i == REGCMD_COUNT_EW, f"Expected {REGCMD_COUNT_EW} commands, wrote {i}"
 
@@ -1632,10 +1642,7 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     ops[125] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x506c)
 
     # PC control tail
-    ops[126] = npuop(OP_NONE, 0x00000000, 0x0000)
-    ops[127] = npuop(OP_REG_PC, 0x00000000, 0x0014)          # PC_REGISTER_AMOUNTS
-    ops[128] = npuop(OP_40, 0x00000000, 0x0000)
-    ops[129] = npuop(OP_ENABLE, TASK_ENABLE_MASK_MODE6, PC_OPERATION_ENABLE)
+    _write_pc_tail(ops, 126, TASK_ENABLE_MASK_MODE6)
 
 
 def patch_pc_chain_mode6(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = REGCMD_COUNT_MODE6) -> None:
@@ -1822,10 +1829,7 @@ class RegCmdGenerator:
                                 conv_mode=task.conv_mode)
 
             # PC tail at [126..129]
-            ops[126] = npuop(OP_NONE, 0, 0)
-            ops[127] = npuop(OP_REG_PC, 0, PC_REGISTER_AMOUNTS)
-            ops[128] = npuop(OP_40, 0, 0)
-            ops[129] = npuop(OP_ENABLE, TASK_ENABLE_MASK_MODE6, PC_OPERATION_ENABLE)
+            _write_pc_tail(ops, 126, TASK_ENABLE_MASK_MODE6)
 
             regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
 

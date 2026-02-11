@@ -14,6 +14,8 @@ import os
 from .device import Device, MEM_TASK, RknpuTask
 
 from ..npu.alignment import align_up, pad_m
+from .scatter_gather import (scatter_conv2d_feature, scatter_elementwise,
+                             gather_conv2d_output, gather_elementwise)
 
 if TYPE_CHECKING:
     from .exec_plan import ExecPlan
@@ -198,9 +200,7 @@ class Executor:
         try:
             # Import rknpu-py layout functions
             sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-            from rknpu.layout import feature_index
-            from rknpu.compute import _scatter_to_feature, _gather_from_feature
-            from .weight_pack import pack_conv2d_weights, pack_matmul_weights
+            from rknpu.compute import _scatter_to_feature
 
             # Detect operation type from first task's enable_mask
             op_type = plan.tasks[0].op_type if plan.tasks else 'matmul'
@@ -236,8 +236,8 @@ class Executor:
             self._trace('ALLOC', f"task_structs  {num_tasks}×{task_size}B  dma@0x{task_buf.dma_addr:x}")
 
             # Prepare and scatter input data
-            C2_in = 8
             C2_out = 4
+            from .weight_pack import pack_weight
 
             for input_info in plan.inputs:
                 name = input_info.name
@@ -247,47 +247,29 @@ class Executor:
                 data = inputs[name].astype(np.float16)
                 buf = buffers[name]
 
-                if name in conv2d_weight_meta:
-                    desc = pack_conv2d_weights(buf, data, conv2d_weight_meta[name])
+                # Try weight packing first (conv2d weights, matmul weights)
+                desc = pack_weight(buf, inputs[name], name,
+                                   conv2d_weight_meta, shape=data.shape
+                                   if name in weight_tensors else None)
+                if desc:
                     self._trace('DMA →', f"'{name}'  {desc}")
                 elif name in conv2d_input_meta:
-                    # Conv2d feature input — spatial layout [C_aligned/8, H, W, 8]
                     C_in, H_in, W_in, C_al = conv2d_input_meta[name]
-                    C2 = 8
-                    total = C_al * H_in * W_in
-                    inp = buf.as_np(np.float16, count=total)
-                    inp[:] = 0
-                    # data is [H, W, C] — scatter to [C_aligned/8, H, W, 8]
-                    for h in range(H_in):
-                        for w in range(W_in):
-                            for c in range(C_in):
-                                idx = feature_index(C_al, H_in, W_in, C2, c + 1, h + 1, w + 1)
-                                inp[idx] = data[h, w, c]
+                    inp = buf.as_np(np.float16, count=C_al * H_in * W_in)
+                    scatter_conv2d_feature(inp, data, C_in, H_in, W_in, C_al)
                     self._trace('DMA →', f"'{name}'  scatter conv2d {H_in}×{W_in}×{C_in} FP16")
-                elif name in weight_tensors:
-                    K_weights, N_weights = data.shape
-                    desc = pack_matmul_weights(buf, data, K_weights, N_weights)
-                    self._trace('DMA →', f"'{name}'  {desc}")
                 elif op_type == 'elementwise' or input_info.dtype == 'elementwise':
-                    # Elementwise input — scatter using feature_index
                     H, C = data.shape
                     H_aligned = align_up(H, 8)
-                    C_aligned = C
-                    C2 = 8
-                    inp = buf.as_np(np.float16, count=H_aligned * C_aligned)
-                    inp[:] = 0
-                    h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-                    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-                    idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
-                    inp[idx] = data.ravel()
+                    inp = buf.as_np(np.float16, count=H_aligned * C)
+                    scatter_elementwise(inp, data, H, C, H_aligned)
                     self._trace('DMA →', f"'{name}'  scatter {H}×{C} FP16 (elementwise)")
                 elif len(data.shape) == 2:
-                    # Matmul feature input — scatter using feature layout
                     M, K = data.shape
                     K_al = align_up(K, 32)
                     Mp_local = pad_m(M)
                     inp = buf.as_np(np.float16, count=Mp_local * K_al)
-                    _scatter_to_feature(inp, data, M, K, K_al, Mp_local, C2_in)
+                    _scatter_to_feature(inp, data, M, K, K_al, Mp_local, 8)
                     self._trace('DMA →', f"'{name}'  scatter {M}×{K} FP16")
 
                 self.device.sync_to_device(buf)
@@ -372,9 +354,7 @@ class Executor:
     def _execute_single_submission(self, plan, buffers, regcmd_buf, task_buf,
                                     addr_ranges, op_type, Mp, N_aligned, C2_out):
         """Execute with single submission (current behavior for non-tiled ops)."""
-        # Import needed functions
         from rknpu.compute import _gather_from_feature
-        from rknpu.layout import feature_index
 
         # Patch RegCmds with actual DMA addresses (range-based)
         regcmds = []
@@ -432,34 +412,19 @@ class Executor:
 
             conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
             if name in conv2d_output_meta:
-                # Conv2d output: FP16 in [N_aligned/8, M_padded, 1, 8]
                 meta = conv2d_output_meta[name]
                 N_conv, H_out, W_out, N_al, M_pad = meta[0], meta[1], meta[2], meta[3], meta[4]
-                C2 = 8
                 npu_data = buf.as_np(np.float16, count=N_al * M_pad)
-                result = np.zeros((H_out, W_out, N_conv), dtype=np.float32)
-                for h in range(H_out):
-                    for w in range(W_out):
-                        m = h * W_out + w
-                        for n in range(N_conv):
-                            idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
-                            result[h, w, n] = float(npu_data[idx])
-                outputs[name] = result
+                outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
             elif op_type == 'matmul' and len(output_info.shape) == 2:
                 M, N = output_info.shape
                 out = buf.as_np(np.float32, count=Mp * N_aligned)
                 outputs[name] = _gather_from_feature(out, M, N, N_aligned, Mp, C2_out)
             elif op_type == 'elementwise':
                 H, C = output_info.shape
-                C2 = 8
-                H_aligned = ((H + 7) // 8) * 8
-                C_aligned = C
-                npu_data = buf.as_np(np.float16, count=H_aligned * C_aligned)
-                h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-                c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-                idx = feature_index(H_aligned, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
-                gathered = npu_data[idx].reshape(H, C).astype(np.float32)
-                outputs[name] = gathered
+                H_aligned = align_up(H, 8)
+                npu_data = buf.as_np(np.float16, count=H_aligned * C)
+                outputs[name] = gather_elementwise(npu_data, H, C, H_aligned)
             else:
                 outputs[name] = buf.as_np(dtype=np.float32)
 
@@ -476,7 +441,6 @@ class Executor:
         (DPU fp32tofp16_en=1) so no CPU intervention is needed between tasks.
         """
         from rknpu.compute import _gather_from_feature
-        from rknpu.layout import feature_index
 
         num_tasks = len(plan.tasks)
         task_size = ctypes.sizeof(RknpuTask)
@@ -533,6 +497,7 @@ class Executor:
 
         # 6. Gather output data (only graph outputs)
         matmul_outputs = plan.metadata.get('matmul_outputs', set())
+        conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
         C2_out = 4  # FP32 output uses C2=4
         outputs = {}
         for output_info in plan.outputs:
@@ -543,24 +508,22 @@ class Executor:
             buf = buffers[name]
             self.device.sync_from_device(buf)
 
-            if len(output_info.shape) == 2:
+            if name in conv2d_output_meta:
+                N_conv, H_out, W_out, N_al, M_pad = conv2d_output_meta[name][:5]
+                npu_data = buf.as_np(np.float16, count=N_al * M_pad)
+                outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
+            elif len(output_info.shape) == 2:
                 M, N = output_info.shape
                 Mp_local = pad_m(M)
                 N_al = align_up(N, 16)
 
                 if name in matmul_outputs:
-                    # Matmul output: FP32 accumulation in C2=4 layout
                     out = buf.as_np(np.float32, count=Mp_local * N_al)
                     outputs[name] = _gather_from_feature(out, M, N, N_al, Mp_local, C2_out)
                 else:
-                    # Elementwise output: FP16 in C2=8 layout
-                    C2 = 8
                     H_al = align_up(M, 8)
                     npu_data = buf.as_np(np.float16, count=H_al * N)
-                    h_vals = np.arange(M, dtype=np.intp).reshape(M, 1)
-                    c_vals = np.arange(N, dtype=np.intp).reshape(1, N)
-                    idx = feature_index(H_al, 1, N, C2, h_vals + 1, 1, c_vals + 1).ravel()
-                    outputs[name] = npu_data[idx].reshape(M, N).astype(np.float32)
+                    outputs[name] = gather_elementwise(npu_data, M, N, H_al)
 
                 self._trace('DMA ←', f"'{name}'  gather {output_info.shape}  {buf.size}B")
             else:

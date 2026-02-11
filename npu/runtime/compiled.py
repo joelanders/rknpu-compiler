@@ -22,9 +22,11 @@ from ..npu.regcmd_gen import RegCmdGenerator
 
 # rknpu-py layout helpers (loaded lazily)
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.layout import feature_index
 from rknpu.compute import _scatter_to_feature, _gather_from_feature
-from .weight_pack import pack_conv2d_weights, pack_matmul_weights, pack_bias
+from .weight_pack import pack_weight
+from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
+                             scatter_elementwise, gather_conv2d_output,
+                             gather_elementwise)
 
 from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 
@@ -232,20 +234,12 @@ class CompiledModel:
             if wname not in self.tensor_offsets:
                 raise ValueError(f"Weight tensor '{wname}' not found in graph. "
                                  f"Available: {list(self.tensor_offsets.keys())}")
-            wdata_fp16 = wdata.astype(np.float16)
-            info = self.tensor_infos[wname]
             buf_view = self._tensor_buf_view(wname)
-
-            if wname in self._conv2d_weight_meta:
-                desc = pack_conv2d_weights(buf_view, wdata_fp16, self._conv2d_weight_meta[wname])
-                self._trace_log('PACK', f"'{wname}'  {desc}")
-            elif wname in self._conv2d_bias_meta:
-                N_conv, N_al = self._conv2d_bias_meta[wname]
-                desc = pack_bias(buf_view, wdata, N_conv, N_al)
-                self._trace_log('PACK', f"'{wname}'  {desc}")
-            elif len(info.shape) == 2:
-                K_w, N_w = info.shape
-                desc = pack_matmul_weights(buf_view, wdata_fp16, K_w, N_w)
+            info = self.tensor_infos[wname]
+            desc = pack_weight(buf_view, wdata, wname,
+                               self._conv2d_weight_meta, self._conv2d_bias_meta,
+                               info.shape)
+            if desc:
                 self._trace_log('PACK', f"'{wname}'  {desc}")
 
         # Upload entire tensor buffer (weights are now in place)
@@ -340,36 +334,17 @@ class CompiledModel:
 
             buf_view = self._tensor_np(name, np.float16)
             if meta[0] == 'conv2d_residual':
-                # Residual: [H_out, W_out, N] → FP16 [N_al/8, M_pad, 1, 8]
                 _, N_r, H_out, W_out, N_al, M_pad = meta
-                C2 = 8
-                buf_view[:] = 0
-                for h in range(H_out):
-                    for w in range(W_out):
-                        m = h * W_out + w
-                        for n in range(N_r):
-                            idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
-                            buf_view[idx] = data_fp16[h, w, n]
+                scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
             elif meta[0] == 'conv2d':
-                # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
                 _, C_in, H_in, W_in, C_al = meta
-                C2 = 8
-                buf_view[:] = 0
-                for h in range(H_in):
-                    for w in range(W_in):
-                        for c in range(C_in):
-                            idx = feature_index(C_al, H_in, W_in, C2, c + 1, h + 1, w + 1)
-                            buf_view[idx] = data_fp16[h, w, c]
+                scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
             elif meta[0] == 'matmul':
                 _, M, K, K_al, Mp = meta
                 _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
             elif meta[0] == 'ew':
                 _, H, C, H_al, C2 = meta
-                buf_view[:] = 0
-                h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-                c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-                idx = feature_index(H_al, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
-                buf_view[idx] = data_fp16.ravel()
+                scatter_elementwise(buf_view, data_fp16, H, C, H_al)
 
         # 2. Zero output and intermediate regions
         for name, offset, size in self._zero_regions:
@@ -398,18 +373,9 @@ class CompiledModel:
                 continue
 
             if meta[0] == 'conv2d':
-                # Conv2d output: FP16 in [N_aligned/8, M_padded, 1, 8]
                 _, N_conv, H_out, W_out, N_al, M_pad = meta
-                C2 = 8
                 npu_data = self._tensor_np(name, np.float16)
-                result = np.zeros((H_out, W_out, N_conv), dtype=np.float32)
-                for h in range(H_out):
-                    for w in range(W_out):
-                        m = h * W_out + w
-                        for n in range(N_conv):
-                            idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
-                            result[h, w, n] = float(npu_data[idx])
-                outputs[name] = result
+                outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
             elif meta[0] == 'matmul':
                 _, M, N, N_al, Mp, C2 = meta
                 out = self._tensor_np(name, np.float32)
@@ -417,10 +383,7 @@ class CompiledModel:
             elif meta[0] == 'ew':
                 _, H, C, C_al, H_al, C2 = meta
                 npu_data = self._tensor_np(name, np.float16)
-                h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-                c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-                idx = feature_index(H_al, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
-                outputs[name] = npu_data[idx].reshape(H, C).astype(np.float32)
+                outputs[name] = gather_elementwise(npu_data, H, C, H_al)
 
         total_ms = int((time.time() - start) * 1000)
         self._trace_log('DONE', f"inference done  {total_ms}ms")

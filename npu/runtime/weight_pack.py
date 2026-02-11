@@ -62,6 +62,33 @@ def pack_matmul_weights(buf, wdata_fp16: np.ndarray, K: int, N: int) -> str:
     return f"weights {K}x{N} FP16"
 
 
+def pack_weight(buf, wdata: np.ndarray, name: str,
+                conv2d_weight_meta: dict,
+                conv2d_bias_meta: dict | None = None,
+                shape: tuple | None = None) -> str | None:
+    """Dispatch weight packing based on metadata.
+
+    Tries conv2d weight → conv2d bias → matmul (2D shape) in order.
+
+    Returns
+    -------
+    str or None
+        Description of what was packed, or None if *name* did not match
+        any known weight type.
+    """
+    if name in conv2d_weight_meta:
+        wdata_fp16 = wdata.astype(np.float16)
+        return pack_conv2d_weights(buf, wdata_fp16, conv2d_weight_meta[name])
+    if conv2d_bias_meta and name in conv2d_bias_meta:
+        N_conv, N_al = conv2d_bias_meta[name]
+        return pack_bias(buf, wdata, N_conv, N_al)
+    if shape is not None and len(shape) == 2:
+        K, N = shape
+        wdata_fp16 = wdata.astype(np.float16)
+        return pack_matmul_weights(buf, wdata_fp16, K, N)
+    return None
+
+
 def pack_bias(buf, wdata: np.ndarray, N: int, N_al: int) -> str:
     """Pack per-channel bias tensor into *buf* as FP32 zero-padded to N_aligned.
 

@@ -15,27 +15,20 @@ import time
 import numpy as np
 
 from .device import Device, MEM_TASK, MEM_DEFAULT, RknpuTask
-from .exec_plan import ExecPlan, ExecPlanBuilder, TensorInfo
+from .exec_plan import ExecPlan, ExecPlanBuilder, TensorInfo, apply_pc_chaining
 from ..lowering.lower import LoweringPass
 from ..npu.allocator import Allocator
-from ..npu.regcmd_gen import RegCmdGenerator, patch_pc_chain, patch_pc_chain_mode6
-from ..hardware import TASK_ENABLE_MASK_MODE6
+from ..npu.regcmd_gen import RegCmdGenerator
 
 # rknpu-py layout helpers (loaded lazily)
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 from rknpu.layout import feature_index
-from rknpu.compute import (_scatter_to_feature, _gather_from_feature, pack_weights_fp16,
-                           pack_conv2d_weights_mode6_fp16)
+from rknpu.compute import _scatter_to_feature, _gather_from_feature
+from .weight_pack import pack_conv2d_weights, pack_matmul_weights, pack_bias
+
+from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 
 BASE = 0x10000000  # Allocator base address
-
-
-def _align_up(val, align):
-    return ((val + align - 1) // align) * align
-
-
-def _pad_m(M):
-    return M if M <= 1 else ((M + 3) // 4) * 4
 
 
 class _BufferView:
@@ -202,23 +195,7 @@ class CompiledModel:
         # 6. PC-chain consecutive tasks
         # ------------------------------------------------------------------
         if num_tasks > 1:
-            for i in range(num_tasks - 1):
-                meta_i = plan.metadata.get(f'task_{i}', {})
-                meta_next = plan.metadata.get(f'task_{i+1}', {})
-                offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
-                offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
-
-                n_cmds_i = len(plan.tasks[i].regcmds)
-                task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
-
-                next_dma = self.regcmd_buf.dma_addr + offset_next * 8
-                next_n_cmds = len(plan.tasks[i + 1].regcmds)
-
-                if plan.tasks[i].enable_mask == TASK_ENABLE_MASK_MODE6:
-                    patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
-                else:
-                    patch_pc_chain(task_ops, next_dma, next_n_cmds)
-                self._trace_log('CHAIN', f"task_{i} → task_{i+1}  next_dma=0x{next_dma:x}")
+            apply_pc_chaining(plan, regcmd_array, self.regcmd_buf.dma_addr)
 
         # Upload regcmds
         self.device.sync_to_device(self.regcmd_buf)
@@ -260,62 +237,16 @@ class CompiledModel:
             buf_view = self._tensor_buf_view(wname)
 
             if wname in self._conv2d_weight_meta:
-                meta = self._conv2d_weight_meta[wname]
-                # Unpack: (C, kH, kW, N, mode, is_depthwise, conv_mode)
-                C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
-                mode = meta[4] if len(meta) > 4 else 6
-                is_dw = meta[5] if len(meta) > 5 else False
-                conv_mode = meta[6] if len(meta) > 6 else 0
-
-                if mode == 0 and conv_mode == 3:
-                    # Mode 3 (CHANNEL_EXT): virtual 3×3 center-tap packing
-                    # Each output channel n has a 3×3 virtual kernel of C FP16 values.
-                    # Only the center tap (position [1][1]) has actual weight data;
-                    # the other 8 positions are zero-padded.
-                    # Layout: N consecutive blocks of [9 × C] FP16 values.
-                    total_elems = N_conv * C_in * 9
-                    buf_np = buf_view.as_np(dtype=np.float16, count=total_elems)
-                    buf_np[:] = 0  # Zero everything first
-                    center_pos = 4  # Position [1][1] in row-major 3×3 = index 4
-                    for n in range(N_conv):
-                        base = n * C_in * 9
-                        for c in range(C_in):
-                            buf_np[base + center_pos * C_in + c] = wdata_fp16[n, c, 0, 0]
-                    self._trace_log('PACK', f"'{wname}'  conv2d mode3 C={C_in} N={N_conv} virtual 3x3")
-                elif mode == 0:
-                    # Mode 0 weight layout: groups of 16 kernels (the last at N % 16);
-                    # within a group, for each 32-channel block, for each tap, kernels x 32
-                    # values.  C_wt matches the descriptor's 32-aligned channel count.
-                    C_wt = _align_up(C_in, 32)
-                    taps = kH * kW
-                    w = np.zeros((N_conv, taps, C_wt), dtype=np.float16)
-                    w[:, :, :C_in] = wdata_fp16.reshape(N_conv, C_in, taps).transpose(0, 2, 1)
-                    parts = []
-                    for n0 in range(0, N_conv, 16):
-                        grp = w[n0:n0 + 16]
-                        for c0 in range(0, C_wt, 32):
-                            parts.append(grp[:, :, c0:c0 + 32].transpose(1, 0, 2).ravel())
-                    flat = np.concatenate(parts)
-                    buf_view.as_np(np.float16, count=flat.size)[:] = flat
-                    self._trace_log('PACK', f"'{wname}'  conv2d mode0 C_wt={C_wt} k={kH}x{kW} N={N_conv}")
-                else:
-                    # Mode 6: legacy layout
-                    pack_conv2d_weights_mode6_fp16(buf_view, wdata_fp16, C_in, kH, kW, N_conv)
-                    self._trace_log('PACK', f"'{wname}'  conv2d mode6 C={C_in} k={kH}x{kW} N={N_conv}")
+                desc = pack_conv2d_weights(buf_view, wdata_fp16, self._conv2d_weight_meta[wname])
+                self._trace_log('PACK', f"'{wname}'  {desc}")
             elif wname in self._conv2d_bias_meta:
-                # Bias tensor: FP32 per-channel, zero-padded to N_aligned
-                # (DPU_RDMA always reads FP32 from BS source, regardless of BS_OW_CFG size_e)
                 N_conv, N_al = self._conv2d_bias_meta[wname]
-                bias_fp32 = np.zeros(N_al, dtype=np.float32)
-                bias_fp32[:N_conv] = wdata.flatten()[:N_conv].astype(np.float32)
-                buf_np = buf_view.as_np(dtype=np.float32, count=N_al)
-                buf_np[:N_al] = bias_fp32
-                self._trace_log('PACK', f"'{wname}'  bias N={N_conv} N_al={N_al} FP32")
+                desc = pack_bias(buf_view, wdata, N_conv, N_al)
+                self._trace_log('PACK', f"'{wname}'  {desc}")
             elif len(info.shape) == 2:
-                # Matmul weight tensor: K×N shape
                 K_w, N_w = info.shape
-                pack_weights_fp16(buf_view, wdata_fp16, K_w, N_w)
-                self._trace_log('PACK', f"'{wname}'  weights {K_w}×{N_w} FP16")
+                desc = pack_matmul_weights(buf_view, wdata_fp16, K_w, N_w)
+                self._trace_log('PACK', f"'{wname}'  {desc}")
 
         # Upload entire tensor buffer (weights are now in place)
         self.device.sync_to_device(self.mem)

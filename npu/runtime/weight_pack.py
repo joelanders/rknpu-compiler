@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Shared weight packing for NPU conv2d and matmul.
+
+All packing functions write into a *buf* object that supports
+``buf.as_np(dtype, count=...)`` — either a DMA ``Buffer`` (executor) or
+a ``_BufferView`` (compiled model).
+"""
+
+import os
+import numpy as np
+import sys
+
+sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+from rknpu.compute import pack_weights_fp16, pack_conv2d_weights_mode6_fp16
+
+from ..npu.alignment import align_up
+
+
+def pack_conv2d_weights(buf, wdata_fp16: np.ndarray, meta: tuple) -> str:
+    """Pack conv2d weight tensor into *buf* using the correct layout.
+
+    Parameters
+    ----------
+    buf : buffer-like
+        Target buffer (has ``.as_np()``).
+    wdata_fp16 : ndarray
+        Weight data in float16.
+    meta : tuple
+        ``(C, kH, kW, N, mode, is_depthwise, conv_mode)``
+
+    Returns
+    -------
+    str
+        Short description of what was packed (for trace logging).
+    """
+    C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
+    mode = meta[4] if len(meta) > 4 else 6
+    is_dw = meta[5] if len(meta) > 5 else False
+    conv_mode = meta[6] if len(meta) > 6 else 0
+
+    if mode == 0 and conv_mode == 3:
+        return _pack_mode3_weights(buf, wdata_fp16, C_in, N_conv)
+    elif mode == 0:
+        if is_dw:
+            return _pack_dw_weights(buf, wdata_fp16, C_in, kH, kW)
+        else:
+            return _pack_mode0_weights(buf, wdata_fp16, C_in, kH, kW, N_conv)
+    else:
+        pack_conv2d_weights_mode6_fp16(buf, wdata_fp16, C_in, kH, kW, N_conv)
+        return f"conv2d mode6 C={C_in} k={kH}x{kW} N={N_conv}"
+
+
+def pack_matmul_weights(buf, wdata_fp16: np.ndarray, K: int, N: int) -> str:
+    """Pack matmul weight tensor [K, N] into *buf*.
+
+    Returns
+    -------
+    str
+        Short description of what was packed.
+    """
+    pack_weights_fp16(buf, wdata_fp16, K, N)
+    return f"weights {K}x{N} FP16"
+
+
+def pack_bias(buf, wdata: np.ndarray, N: int, N_al: int) -> str:
+    """Pack per-channel bias tensor into *buf* as FP32 zero-padded to N_aligned.
+
+    Returns
+    -------
+    str
+        Short description of what was packed.
+    """
+    bias_fp32 = np.zeros(N_al, dtype=np.float32)
+    bias_fp32[:N] = wdata.flatten()[:N].astype(np.float32)
+    buf_np = buf.as_np(dtype=np.float32, count=N_al)
+    buf_np[:N_al] = bias_fp32
+    return f"bias N={N} N_al={N_al} FP32"
+
+
+# ---------------------------------------------------------------------------
+# Per-layout helpers
+# ---------------------------------------------------------------------------
+
+def mode0_weight_channels(C_in):
+    """Channels per kernel tap in the mode-0 weight layout (C_wt).
+
+    Must agree with the CNA descriptor, which uses a 32-aligned channel
+    count (datain_channel and weight_bytes_per_kernel).
+    """
+    return align_up(C_in, 32)
+
+
+def _pack_mode0_weights(buf, wdata_fp16, C_in, kH, kW, N_conv):
+    """Mode 0 (direct conv) weight layout.
+
+    Kernels are stored in groups of 16, the last group at its real size
+    (N % 16).  Within a group the channels of every tap are split into
+    32-wide blocks, the last block at its real width (C_wt % 32), and the
+    blocks are ordered channel-block-major:
+
+        for each group of up to 16 kernels:
+          for each 32-channel block cb:
+            for each tap (kh, kw):
+              kernels-in-group x width(cb) values
+
+    For a 1x1 kernel with C a multiple of 32 this is the matmul layout
+    ([N/16, K/32, 16, 32]).  Verified on hardware for C = 3..96 with 1x1,
+    3x3 and 5x5 kernels.
+    """
+    C_wt = mode0_weight_channels(C_in)
+    taps = kH * kW
+    # [N, taps, C_wt], zero-padded in C
+    w = np.zeros((N_conv, taps, C_wt), dtype=np.float16)
+    w[:, :, :C_in] = wdata_fp16.reshape(N_conv, C_in, taps).transpose(0, 2, 1)
+    parts = []
+    for n0 in range(0, N_conv, 16):
+        grp = w[n0:n0 + 16]                        # last group may be short
+        for c0 in range(0, C_wt, 32):
+            parts.append(grp[:, :, c0:c0 + 32].transpose(1, 0, 2).ravel())
+    flat = np.concatenate(parts)
+    dst = buf.as_np(np.float16, count=flat.size)
+    dst[:] = flat
+    return f"conv2d mode0 C_wt={C_wt} k={kH}x{kW} N={N_conv}"
+
+
+def _pack_dw_weights(buf, wdata_fp16, C_in, kH, kW):
+    """Depthwise conv_mode=3: group-of-32 position-major flat layout.
+
+    Weight is a flat FP16 buffer (weight_kernels=1, no NK tiling).
+    Layout: hw[g*G*kH*kW + pos*G + c_local] = kernel[g*G+c_local, pos]
+    """
+    G = 32
+    K_eff_dw = C_in * kH * kW
+    K_eff_al = align_up(K_eff_dw, 32)
+    flat = np.zeros(K_eff_al, dtype=np.float16)
+    n_groups = (C_in + G - 1) // G
+    for g in range(n_groups):
+        for pos in range(kH * kW):
+            kh_i = pos // kW
+            kw_i = pos % kW
+            for c_local in range(G):
+                c = g * G + c_local
+                flat_idx = g * G * kH * kW + pos * G + c_local
+                if c < C_in and flat_idx < K_eff_al:
+                    flat[flat_idx] = wdata_fp16[c, 0, kh_i, kw_i]
+    buf_np = buf.as_np(dtype=np.float16, count=K_eff_al)
+    buf_np[:K_eff_al] = flat
+    return f"DW mode3 C={C_in} k={kH}x{kW} K_eff={K_eff_dw}"
+
+
+def _pack_mode3_weights(buf, wdata_fp16, C_in, N_conv):
+    """Mode 3 (CHANNEL_EXT): virtual 3x3 center-tap packing.
+
+    Each output channel n has a 3x3 virtual kernel of C FP16 values.
+    Only the center tap (position [1][1]) has actual weight data;
+    the other 8 positions are zero-padded.
+    Layout: N consecutive blocks of [9 x C] FP16 values.
+    """
+    total_elems = N_conv * C_in * 9
+    buf_np = buf.as_np(dtype=np.float16, count=total_elems)
+    buf_np[:] = 0
+    center_pos = 4  # Position [1][1] in row-major 3x3 = index 4
+    for n in range(N_conv):
+        base = n * C_in * 9
+        for c in range(C_in):
+            buf_np[base + center_pos * C_in + c] = wdata_fp16[n, c, 0, 0]
+    return f"conv2d mode3 C={C_in} N={N_conv} virtual 3x3"

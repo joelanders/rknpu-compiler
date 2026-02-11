@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ..ir.ops import Precision
+from .alignment import align_up, pad_m
 
 if TYPE_CHECKING:
     from .handles import TensorHandle
@@ -18,6 +19,15 @@ if TYPE_CHECKING:
 
 # =============================================================================
 # Abstract Task Base Class
+# Dtype byte sizes used by fix_tensor_sizes across task types.
+_DTYPE_SIZES = {"float32": 4, "float16": 2, "int32": 4, "int16": 2, "int8": 1, "uint8": 1}
+
+
+def _ensure_min_size(tensor: 'TensorHandle', needed: int) -> None:
+    """Set tensor.size_bytes = max(current, needed) — never shrink a shared buffer."""
+    tensor.size_bytes = max(tensor.size_bytes, needed)
+
+
 # =============================================================================
 
 class AbstractTask(ABC):
@@ -126,15 +136,6 @@ class AbstractMatmulTask(AbstractTask):
         For tiled tasks:
             M_tile or N_tile is used instead of M or N for buffer sizing
         """
-        # Helper functions
-        def align_up(val, align):
-            return ((val + align - 1) // align) * align
-
-        def pad_m(M):
-            if M <= 1:
-                return M
-            return ((M + 3) // 4) * 4
-
         # Use tile size if this is a tiled task
         M_actual = self.M_tile if self.is_mtile else self.M
         N_actual = self.N_tile if self.is_ntile else self.N
@@ -144,35 +145,22 @@ class AbstractMatmulTask(AbstractTask):
         K_aligned = align_up(self.K, 32)
         N_aligned = align_up(N_actual, 16)
 
-        # Dtype sizes
-        dtype_sizes = {"float32": 4, "float16": 2, "int32": 4, "int16": 2, "int8": 1, "uint8": 1}
-        dtype = "float16"  # Default
-        if self.inputs:
-            dtype = self.inputs[0].dtype
-        elif self.outputs:
-            dtype = self.outputs[0].dtype
-
         # Fix input A size (M×K -> Mp×K_aligned)
-        # Use max() to never shrink a buffer that was already sized by another task
         if len(self.inputs) >= 1 and self.inputs[0].shape == (self.M, self.K):
-            dtype_size = dtype_sizes.get(self.inputs[0].dtype, 2)
-            needed = Mp * K_aligned * dtype_size
-            self.inputs[0].size_bytes = max(self.inputs[0].size_bytes, needed)
+            dtype_size = _DTYPE_SIZES.get(self.inputs[0].dtype, 2)
+            _ensure_min_size(self.inputs[0], Mp * K_aligned * dtype_size)
 
         # Fix input B size (K×N -> K_aligned×N_full_aligned)
         # Weight buffer holds ALL N-tiles' weights, so always use full N
         if len(self.inputs) >= 2 and self.inputs[1].shape == (self.K, self.N):
-            dtype_size = dtype_sizes.get(self.inputs[1].dtype, 2)
+            dtype_size = _DTYPE_SIZES.get(self.inputs[1].dtype, 2)
             N_full_aligned = align_up(self.N, 16)
             self.inputs[1].size_bytes = K_aligned * N_full_aligned * dtype_size
 
         # Fix output C size (M×N -> Mp×N_aligned)
-        # Use max() to never shrink a buffer that was already sized by another tile
         if self.outputs and self.outputs[0].shape == (self.M, self.N):
-            # FP16 output when DPU converts fp32→fp16 before DRAM write
             dtype_size = 2 if self.output_fp16 else 4
-            needed = Mp * N_aligned * dtype_size
-            self.outputs[0].size_bytes = max(self.outputs[0].size_bytes, needed)
+            _ensure_min_size(self.outputs[0], Mp * N_aligned * dtype_size)
 
     def compute_m_tile_size(self) -> int:
         """Compute optimal M tile size based on CBUF constraints.
@@ -186,14 +174,6 @@ class AbstractMatmulTask(AbstractTask):
             Maximum tile size for M dimension (multiple of 4).
         """
         from .regcmd_gen import compute_m_tile
-
-        def align_up(val, align):
-            return ((val + align - 1) // align) * align
-
-        def pad_m(M):
-            if M <= 1:
-                return M
-            return ((M + 3) // 4) * 4
 
         K_aligned = align_up(self.K, 32)
         Mp = pad_m(self.M)
@@ -279,19 +259,15 @@ class AbstractElementwiseTask(AbstractTask):
         """
         if len(self.shape) == 2:  # [H, C] format
             H, C = self.shape
-            H_aligned = ((H + 7) // 8) * 8
+            H_aligned = align_up(H, 8)
 
-            # Get dtype size from first tensor
-            dtype_sizes = {"float32": 4, "float16": 2, "int32": 4, "int16": 2, "int8": 1, "uint8": 1}
-            # Try to get dtype from first tensor
-            dtype = "float16"  # Default
+            dtype = "float16"
             if self.inputs:
                 dtype = self.inputs[0].dtype
             elif self.outputs:
                 dtype = self.outputs[0].dtype
-            dtype_size = dtype_sizes.get(dtype, 2)
+            dtype_size = _DTYPE_SIZES.get(dtype, 2)
 
-            # Update input and output tensor sizes to account for alignment padding
             for tensor in self.inputs + self.outputs:
                 if tensor.shape == self.shape:
                     tensor.size_bytes = H_aligned * C * dtype_size
@@ -487,50 +463,35 @@ class AbstractConv2DTask(AbstractTask):
         Mp = self.M_padded
 
         # Input: spatial layout [C_aligned/8, H, W, 8], FP16 (same for both modes)
-        input_size = self.C_aligned * self.H * self.W * 2
         if len(self.inputs) >= 1:
-            self.inputs[0].size_bytes = max(self.inputs[0].size_bytes, input_size)
+            _ensure_min_size(self.inputs[0], self.C_aligned * self.H * self.W * 2)
 
         # Weight layout depends on mode
         if self.mode == 0:
             if self.is_depthwise:
-                # DW mode 3: group-of-32 position-major, K_eff = C * kH * kW
-                # Weight shape: [ceil(C/32) * 32 * kH * kW] flat FP16
-                K_eff = self.K_eff
-                K_aligned = ((K_eff + 31) // 32) * 32
-                weight_size = K_aligned * 2  # Single "kernel" (weight_kernels=1)
+                weight_size = align_up(self.K_eff, 32) * 2
             elif self.conv_mode == 3:
-                # Mode 3: virtual 3×3 center-tap, N output channels × C × 9 FP16 values
                 weight_size = self.N * self.C * 2 * 9
             else:
-                # Mode 0: matmul-style packed [K_aligned/16, N_aligned/16, 16, 16]
-                K_eff = self.K_eff
-                K_aligned = ((K_eff + 31) // 32) * 32
-                weight_size = K_aligned * N_al * 2
+                weight_size = align_up(self.K_eff, 32) * N_al * 2
         else:
-            # Mode 6: [kpos, N_aligned, C_aligned8] layout
             weight_size = self.kH * self.kW * N_al * self.C_aligned8 * 2
 
         if len(self.inputs) >= 2:
             self.inputs[1].size_bytes = weight_size
 
         # Output: FP16 feature layout [N_aligned/8, M_padded, 1, 8]
-        output_size = N_al * Mp * 2
         if self.outputs:
-            self.outputs[0].size_bytes = max(self.outputs[0].size_bytes, output_size)
+            _ensure_min_size(self.outputs[0], N_al * Mp * 2)
 
-        # Bias: FP32 per-channel, N_aligned values, zero-padded
-        # (DPU_RDMA always reads FP32 from BS source, regardless of BS_OW_CFG size_e)
+        # Bias: FP32 per-channel, N_aligned values
         if self.has_bias and len(self.inputs) >= 3:
-            bias_size = N_al * 4  # FP32 = 4 bytes per channel
-            self.inputs[2].size_bytes = bias_size
+            self.inputs[2].size_bytes = N_al * 4
 
-        # Residual: FP16 spatial, same layout as output [N_al/8, M_padded, 1, 8]
+        # Residual: FP16 spatial, same layout as output
         residual_idx = 3 if self.has_bias else 2
         if self.has_residual and len(self.inputs) > residual_idx:
-            residual_size = N_al * Mp * 2  # FP16
-            self.inputs[residual_idx].size_bytes = max(
-                self.inputs[residual_idx].size_bytes, residual_size)
+            _ensure_min_size(self.inputs[residual_idx], N_al * Mp * 2)
 
     def __repr__(self) -> str:
         act = "ReLU" if self.relu else "linear"

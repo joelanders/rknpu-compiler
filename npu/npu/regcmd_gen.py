@@ -306,11 +306,153 @@ def npuop(op: int, value: int, reg: int) -> int:
     )
 
 
-def pad_m(M: int) -> int:
-    """Pad M to the next multiple of 4 (NPU processes height in groups of 4)."""
-    if M <= 1:
-        return M
-    return ((M + 3) // 4) * 4
+from .alignment import align_up, pad_m  # noqa: E402 — shared utilities
+
+
+def _set_cna_constants(cna: CnaDesc) -> None:
+    """Set the constant CNA fields shared by all descriptor functions.
+
+    These fields are identical across matmul, depthwise mode 3, and
+    conv mode 0/3 — they configure the CNA data conversion and DMA
+    burst lengths.
+    """
+    cna.data_sign = 1
+    cna.cvt_type = 1
+    cna.cvt_bypass = 1
+    cna.cvt_scale0 = 1
+    cna.cvt_scale1 = 1
+    cna.cvt_scale2 = 1
+    cna.cvt_scale3 = 1
+    cna.fc_skip_en = 0
+    cna.weight_burst_len = 0xF
+    cna.data_burst_len = 0xF
+
+
+def _configure_bs_stage(dpu: DpuDesc, *, has_bias: bool = False,
+                        relu_only: bool = False) -> None:
+    """Configure DPU BS (Batch Scale) pipeline stage.
+
+    - *relu_only*: matmul path — BS does simple ReLU (no ALU).
+    - *has_bias*: conv path — BS ALU adds per-channel bias.
+    - Neither: BS fully bypassed.
+    """
+    if relu_only:
+        dpu.bs_bypass = 0
+        dpu.bs_alu_bypass = 1
+        dpu.bs_mul_bypass = 1
+        dpu.bs_relu_bypass = 0
+    elif has_bias:
+        dpu.bs_bypass = 0
+        dpu.bs_alu_bypass = 0
+        dpu.bs_mul_bypass = 1
+        dpu.bs_relu_bypass = 1
+    else:
+        dpu.bs_bypass = 1
+        dpu.bs_alu_bypass = 1
+        dpu.bs_mul_bypass = 1
+        dpu.bs_relu_bypass = 1
+
+
+def _configure_bn_stage(dpu: DpuDesc, *, relu: bool = False,
+                        clip_max: float = 0.0,
+                        dw_mode: bool = False,
+                        force_clip6: bool = False) -> None:
+    """Configure DPU BN (Batch Norm) pipeline stage for activation.
+
+    - *relu*: enable ReLU in BN stage (conv path).
+    - *clip_max*: enable Clip(0, clip_max) via BN_RELUX_CMP.
+    - *dw_mode*: set bn_dw_mode flag (depthwise mode 3).
+    - *force_clip6*: always-on Clip(0,6) for conv_mode 3 CHANNEL_EXT.
+    """
+    dpu.bn_dw_mode = dw_mode
+    if force_clip6:
+        dpu.bn_bypass = 0
+        dpu.bn_relu_bypass = 0
+        dpu.bn_relux_compare_en = 1
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+        dpu.bn_relux_cmp = 0x40c00000  # float32(6.0)
+    elif relu or clip_max > 0:
+        dpu.bn_bypass = 0
+        dpu.bn_relu_bypass = 0
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+        if clip_max > 0:
+            dpu.bn_relux_compare_en = 1
+            dpu.bn_relux_cmp = _struct.unpack('<I', _struct.pack('<f', clip_max))[0]
+    else:
+        dpu.bn_bypass = 1
+        dpu.bn_relu_bypass = 1
+        dpu.bn_mul_bypass = 1
+        dpu.bn_alu_bypass = 1
+
+
+def _configure_ew_stage(dpu: DpuDesc, *, has_residual: bool = False) -> None:
+    """Configure DPU EW (Element-Wise) stage for fused residual addition."""
+    if has_residual:
+        dpu.ew_cfg_override = 0x108202C0
+
+
+def _allocate_cbuf(fd_bytes: int, wbpk: int, N: int,
+                   fixed_groups: int | None = None,
+                   dbl_buf_K: int = 0) -> tuple[int, int, int]:
+    """Allocate CBUF banks between feature data and weights.
+
+    Feature-driven: compute data banks from *fd_bytes*, give the rest
+    to weights, then determine how many kernel groups are needed.
+
+    Parameters
+    ----------
+    fd_bytes : int
+        Feature data bytes (determines data_banks).
+    wbpk : int
+        Weight bytes per kernel (weight_bytes_per_kernel).
+    N : int
+        Number of output kernels (for kernel group calculation).
+    fixed_groups : int or None
+        If not None, use this value for kernel_groups directly
+        (skip kernel-group and double-buffering checks).
+    dbl_buf_K : int
+        K dimension (element count) for double-buffering check.
+        ``32 * dbl_buf_K + BANK_SIZE/2`` must fit in weight banks.
+        Only checked when *fixed_groups* is ``None``.
+
+    Returns
+    -------
+    (data_banks, weight_banks, kernel_groups)
+
+    Raises
+    ------
+    ValueError
+        On CBUF overflow, zero kernels per group, or double-buffering
+        constraint violations.
+    """
+    fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    if fd_banks > NPU_CBUF_BANKS - 1:
+        raise ValueError(
+            f"Feature data needs {fd_banks} banks, max is {NPU_CBUF_BANKS - 1}"
+        )
+
+    weight_banks = NPU_CBUF_BANKS - fd_banks
+
+    if fixed_groups is not None:
+        return fd_banks, weight_banks, fixed_groups
+
+    if wbpk > NPU_CBUF_BANK_SIZE:
+        raise ValueError("Weight bytes per kernel exceeds one CBUF bank")
+
+    weight_capacity = weight_banks * NPU_CBUF_BANK_SIZE
+    kernels_per_group = weight_capacity // wbpk
+    if kernels_per_group == 0:
+        raise ValueError("Zero kernels per group — N too large for CBUF")
+    num_groups = (N + kernels_per_group - 1) // kernels_per_group
+    kernel_groups = num_groups - 1
+
+    if num_groups > 1:
+        if 32 * dbl_buf_K + NPU_CBUF_BANK_SIZE / 2 > weight_banks * NPU_CBUF_BANK_SIZE:
+            raise ValueError("Multi-pass double-buffering constraint violated")
+
+    return fd_banks, weight_banks, kernel_groups
 
 
 # =============================================================================
@@ -355,43 +497,12 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
 
     # CBUF bank allocation
     fd_bytes = Mp * K * pc.elem_size
-    fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
-    if fd_banks > NPU_CBUF_BANKS - 1:
-        raise ValueError(
-            f"Feature data needs {fd_banks} banks, max is {NPU_CBUF_BANKS - 1}"
-        )
-    if cna.weight_bytes_per_kernel > NPU_CBUF_BANK_SIZE:
-        raise ValueError("Weight bytes per kernel exceeds one CBUF bank")
-    weight_banks = NPU_CBUF_BANKS - fd_banks
-
-    cna.weight_bank = weight_banks
-    cna.data_bank = fd_banks
-
-    # kernel_groups: how many weight passes
-    weight_capacity = weight_banks * NPU_CBUF_BANK_SIZE
-    kernels_per_group = weight_capacity // cna.weight_bytes_per_kernel
-    if kernels_per_group == 0:
-        raise ValueError("Zero kernels per group — N too large for CBUF")
-    num_groups = (N + kernels_per_group - 1) // kernels_per_group
-    cna.kernel_groups = num_groups - 1
-
-    # Multi-pass double-buffering constraint
-    if num_groups > 1:
-        if 32 * K + NPU_CBUF_BANK_SIZE / 2 > weight_banks * NPU_CBUF_BANK_SIZE:
-            raise ValueError("Multi-pass double-buffering constraint violated")
+    cna.data_bank, cna.weight_bank, cna.kernel_groups = _allocate_cbuf(
+        fd_bytes, cna.weight_bytes_per_kernel, N, dbl_buf_K=K)
 
     cna.data_entries = (K + pc.c2_divisor - 1) // pc.c2_divisor
-    cna.data_sign = 1
-    cna.cvt_type = 1
-    cna.cvt_bypass = 1
-    cna.cvt_scale0 = 1
-    cna.cvt_scale1 = 1
-    cna.cvt_scale2 = 1
-    cna.cvt_scale3 = 1
-    cna.fc_skip_en = 0
+    _set_cna_constants(cna)
     cna.feature_base_addr = input_dma
-    cna.weight_burst_len = 0xF
-    cna.data_burst_len = 0xF
     cna.line_stride = 1 * 4  # datain_width * 4
     surf = cna.line_stride * (Mp // 4 - 1)
     if surf < 0:
@@ -422,10 +533,7 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
     dpu.height = core.dataout_height
     dpu.channel = core.dataout_channel
 
-    dpu.bs_bypass = 0 if relu else 1
-    dpu.bs_alu_bypass = 1
-    dpu.bs_mul_bypass = 1
-    dpu.bs_relu_bypass = 0 if relu else 1
+    _configure_bs_stage(dpu, relu_only=relu)
     dpu.out_cvt_scale = 1
 
     if output_fp16:
@@ -558,39 +666,16 @@ def _fill_dw_mode3_descriptors(
 
     # Feature grains: C/32 for large C (verified against trace)
 
-    # CBUF bank allocation: fd_banks = ceil(H * W * C * 2 / BANK_SIZE)
+    # CBUF bank allocation
     fd_bytes = H * W * C * elem_size
-    fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
-    if fd_banks > NPU_CBUF_BANKS - 1:
-        raise ValueError(
-            f"DW mode 3: feature data needs {fd_banks} banks, "
-            f"max is {NPU_CBUF_BANKS - 1}. C={C}, H={H}, W={W}")
-    weight_banks = NPU_CBUF_BANKS - fd_banks
-
-    cna.data_bank = fd_banks
-    cna.weight_bank = weight_banks
-
-    # Kernel groups: always 0 for mode 3 (weight_kernels=1)
-    cna.kernel_groups = 0
+    cna.data_bank, cna.weight_bank, cna.kernel_groups = _allocate_cbuf(
+        fd_bytes, wbpk, 1, fixed_groups=0)
 
     # Data entries: W * ceil(C / 32)
     cna.data_entries = W * ((C + 31) // 32)
     cna.feature_grains = _feature_grains(H, kH, pad_top, cna.data_entries, cna.data_bank)
-    cna.data_sign = 1
-    cna.cvt_type = 1
-    cna.cvt_bypass = 1
-    cna.cvt_scale0 = 1
-    cna.cvt_scale1 = 1
-    cna.cvt_scale2 = 1
-    cna.cvt_scale3 = 1
-    cna.fc_skip_en = 0
-
-    # Input DMA address
+    _set_cna_constants(cna)
     cna.feature_base_addr = input_dma
-
-    # DMA burst lengths
-    cna.weight_burst_len = 0xF
-    cna.data_burst_len = 0xF
 
     # DMA strides: line_stride = W * C2 * elem_size / 4 = W * 4
     cna.line_stride = W * 4
@@ -647,33 +732,10 @@ def _fill_dw_mode3_descriptors(
     dpu.height_wdma = core.dataout_height
     dpu.channel_wdma = core.dataout_channel
 
-    # ---- Activation via BN stage ----
-    # Mode 3 DW: bit 7 in BN_CFG (DW mode flag)
-    dpu.bn_dw_mode = True
-    if relu or clip_max > 0:
-        dpu.bn_bypass = 0
-        dpu.bn_relu_bypass = 0
-        dpu.bn_mul_bypass = 1
-        dpu.bn_alu_bypass = 1
-        if clip_max > 0:
-            dpu.bn_relux_cmp = _struct.unpack('<I', _struct.pack('<f', clip_max))[0]
-    else:
-        dpu.bn_bypass = 1
-        dpu.bn_relu_bypass = 1
-        dpu.bn_mul_bypass = 1
-        dpu.bn_alu_bypass = 1
-
-    # BS stage: bias addition
-    if has_bias:
-        dpu.bs_bypass = 0
-        dpu.bs_alu_bypass = 0
-        dpu.bs_mul_bypass = 1
-        dpu.bs_relu_bypass = 1
-    else:
-        dpu.bs_bypass = 1
-        dpu.bs_alu_bypass = 1
-        dpu.bs_mul_bypass = 1
-        dpu.bs_relu_bypass = 1
+    # ---- Activation via BN stage (DW mode) ----
+    _configure_bn_stage(dpu, relu=relu, clip_max=clip_max, dw_mode=True)
+    # ---- BS stage: bias addition ----
+    _configure_bs_stage(dpu, has_bias=has_bias)
 
     return cna, core, dpu
 
@@ -824,40 +886,17 @@ def fill_conv_mode0_descriptors(
 
     # CBUF bank allocation
     if conv_mode == 3:
-        # Mode 3: single kernel pass (kernel_groups=0), virtual 3×3 weight
+        # Mode 3: weight-driven (single kernel pass, virtual 3×3 weight)
         wt_bytes = cna.weight_bytes_per_kernel  # C * elem_size * 9
         wt_banks = max(1, (wt_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE)
-        data_banks = NPU_CBUF_BANKS - wt_banks
+        cna.data_bank = NPU_CBUF_BANKS - wt_banks
         cna.weight_bank = wt_banks
-        cna.data_bank = data_banks
-        cna.kernel_groups = 0  # single pass
+        cna.kernel_groups = 0
     else:
-        # Mode 0: use K_eff_al32 to match packed weight layout
+        # Mode 0: feature-driven, standard CBUF allocation
         fd_bytes = Mp * K_eff_al32 * elem_size
-        fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
-        if fd_banks > NPU_CBUF_BANKS - 1:
-            raise ValueError(
-                f"Mode 0: feature data needs {fd_banks} banks, max is {NPU_CBUF_BANKS - 1}"
-            )
-        if cna.weight_bytes_per_kernel > NPU_CBUF_BANK_SIZE:
-            raise ValueError("Mode 0: weight bytes per kernel exceeds one CBUF bank")
-        weight_banks = NPU_CBUF_BANKS - fd_banks
-
-        cna.weight_bank = weight_banks
-        cna.data_bank = fd_banks
-
-        # kernel_groups: how many weight passes for N
-        weight_capacity = weight_banks * NPU_CBUF_BANK_SIZE
-        kernels_per_group = weight_capacity // cna.weight_bytes_per_kernel
-        if kernels_per_group == 0:
-            raise ValueError("Mode 0: zero kernels per group — N too large for CBUF")
-        num_groups = (N + kernels_per_group - 1) // kernels_per_group
-        cna.kernel_groups = num_groups - 1
-
-        # Multi-pass double-buffering constraint
-        if num_groups > 1:
-            if 32 * K_eff_al32 + NPU_CBUF_BANK_SIZE / 2 > weight_banks * NPU_CBUF_BANK_SIZE:
-                raise ValueError("Mode 0: multi-pass double-buffering constraint violated")
+        cna.data_bank, cna.weight_bank, cna.kernel_groups = _allocate_cbuf(
+            fd_bytes, cna.weight_bytes_per_kernel, N, dbl_buf_K=K_eff_al32)
 
     # data_entries: CBUF data slices — also determines the im2col row stride.
     # The CNA's im2col computes row_stride = data_entries * C2 elements.
@@ -871,21 +910,8 @@ def fill_conv_mode0_descriptors(
         cna.data_entries = W
     else:
         cna.data_entries = (K_eff_al32 + pc.c2_divisor - 1) // pc.c2_divisor
-    cna.data_sign = 1
-    cna.cvt_type = 1
-    cna.cvt_bypass = 1
-    cna.cvt_scale0 = 1
-    cna.cvt_scale1 = 1
-    cna.cvt_scale2 = 1
-    cna.cvt_scale3 = 1
-    cna.fc_skip_en = 0
-
-    # Input DMA address (offset for M-tiling)
+    _set_cna_constants(cna)
     cna.feature_base_addr = input_dma + m_offset * C2 * elem_size
-
-    # DMA burst lengths
-    cna.weight_burst_len = 0xF
-    cna.data_burst_len = 0xF
 
     # DMA strides for spatial [C/8, H, W, 8] layout
     # line_stride: between consecutive rows (in register units = bytes / 4)
@@ -965,48 +991,12 @@ def fill_conv_mode0_descriptors(
     dpu.height_wdma = core.dataout_height
 
     # ---- Activation via BN stage ----
-    if conv_mode == 3:
-        # Mode 3: BN always active with Clip(0,6) for FP32→FP16 conversion
-        dpu.bn_bypass = 0
-        dpu.bn_relu_bypass = 0
-        dpu.bn_relux_compare_en = 1  # bit 7: clip mode (not simple ReLU)
-        dpu.bn_mul_bypass = 1
-        dpu.bn_alu_bypass = 1
-        dpu.bn_relux_cmp = 0x40c00000  # float32(6.0)
-    elif relu or clip_max > 0:
-        # Mode 0: BN stage handles ReLU and Clip(0,6)
-        dpu.bn_bypass = 0
-        dpu.bn_relu_bypass = 0
-        dpu.bn_mul_bypass = 1
-        dpu.bn_alu_bypass = 1
-        # BN_RELUX_CMP: float32 bit pattern for clip max value
-        # 0x40C00000 = float32(6.0) for Clip(0,6)
-        if clip_max > 0:
-            dpu.bn_relux_compare_en = 1  # clip mode
-            dpu.bn_relux_cmp = _struct.unpack('<I', _struct.pack('<f', clip_max))[0]
-    else:
-        dpu.bn_bypass = 1
-        dpu.bn_relu_bypass = 1
-        dpu.bn_mul_bypass = 1
-        dpu.bn_alu_bypass = 1
-
-    # BS stage: ALU performs per-channel bias addition when bias is present
-    if has_bias:
-        dpu.bs_bypass = 0
-        dpu.bs_alu_bypass = 0      # ALU does bias addition
-        dpu.bs_mul_bypass = 1      # MUL bypassed
-        dpu.bs_relu_bypass = 1     # ReLU not in BS stage
-        # Keep FP16 element size (size_e=1) for conv_mode=0 BS pipeline
-        # (size_e already set to 1 at line 635; no override needed)
-    else:
-        dpu.bs_bypass = 1
-        dpu.bs_alu_bypass = 1
-        dpu.bs_mul_bypass = 1
-        dpu.bs_relu_bypass = 1
-
-    # EW stage: fused residual addition
-    if has_residual:
-        dpu.ew_cfg_override = 0x108202C0  # Same as standalone EW add
+    _configure_bn_stage(dpu, relu=relu, clip_max=clip_max,
+                        force_clip6=(conv_mode == 3))
+    # ---- BS stage: bias addition ----
+    _configure_bs_stage(dpu, has_bias=has_bias)
+    # ---- EW stage: fused residual addition ----
+    _configure_ew_stage(dpu, has_residual=has_residual)
 
     return cna, core, dpu
 

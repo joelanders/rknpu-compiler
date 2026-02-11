@@ -155,6 +155,43 @@ class ExecPlan:
                 f"buffer_size={len(self.regcmd_buffer)}B)")
 
 
+def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None:
+    """Patch PC tails to chain consecutive tasks in a multi-task plan.
+
+    For each consecutive pair of tasks, patches the current task's PC tail
+    so the NPU automatically fetches the next task's regcmds.
+
+    Parameters
+    ----------
+    plan : ExecPlan
+        Execution plan with tasks and metadata (regcmd_offset per task).
+    regcmd_array : numpy uint64 array
+        Mutable regcmd buffer (already DMA-patched).
+    regcmd_buf_dma : int
+        DMA base address of the regcmd buffer.
+    """
+    from ..npu.regcmd_gen import patch_pc_chain, patch_pc_chain_mode6
+    from ..hardware import TASK_ENABLE_MASK_MODE6
+
+    num_tasks = len(plan.tasks)
+    for i in range(num_tasks - 1):
+        meta_i = plan.metadata.get(f'task_{i}', {})
+        meta_next = plan.metadata.get(f'task_{i+1}', {})
+        offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
+        offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
+
+        n_cmds_i = len(plan.tasks[i].regcmds)
+        task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
+
+        next_dma = regcmd_buf_dma + offset_next * 8
+        next_n_cmds = len(plan.tasks[i + 1].regcmds)
+
+        if plan.tasks[i].enable_mask == TASK_ENABLE_MASK_MODE6:
+            patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+        else:
+            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+
+
 @dataclass
 class ExecPlanBuilder:
     """Builds an ExecPlan from an NpuGraph with allocated TensorHandles.

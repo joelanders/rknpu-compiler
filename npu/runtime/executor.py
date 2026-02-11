@@ -13,6 +13,8 @@ import os
 # Import Device from our local copy (copied from rknpu-py)
 from .device import Device, MEM_TASK, RknpuTask
 
+from ..npu.alignment import align_up, pad_m
+
 if TYPE_CHECKING:
     from .exec_plan import ExecPlan
 
@@ -197,18 +199,11 @@ class Executor:
             # Import rknpu-py layout functions
             sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
             from rknpu.layout import feature_index
-            from rknpu.compute import (_scatter_to_feature, _gather_from_feature,
-                                       pack_weights_fp16,
-                                       pack_conv2d_weights_mode6_fp16)
+            from rknpu.compute import _scatter_to_feature, _gather_from_feature
+            from .weight_pack import pack_conv2d_weights, pack_matmul_weights
 
             # Detect operation type from first task's enable_mask
             op_type = plan.tasks[0].op_type if plan.tasks else 'matmul'
-
-            # Alignment helpers
-            def align_up(val, align):
-                return ((val + align - 1) // align) * align
-            def pad_m(M):
-                return M if M <= 1 else ((M + 3) // 4) * 4
 
             # Tensor role classification
             weight_tensors = plan.metadata.get('weight_tensors', set())
@@ -253,30 +248,8 @@ class Executor:
                 buf = buffers[name]
 
                 if name in conv2d_weight_meta:
-                    # Conv2d weight tensor — pack using mode-specific layout
-                    meta = conv2d_weight_meta[name]
-                    C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
-                    mode = meta[4] if len(meta) > 4 else 6
-
-                    if mode == 0:
-                        # Mode 0 weight layout: groups of 16 kernels (the last at N % 16);
-                        # within a group, for each 32-channel block, for each tap, kernels x 32
-                        # values.  C_wt matches the descriptor's 32-aligned channel count.
-                        C_wt = ((C_in + 31) // 32) * 32
-                        taps = kH * kW
-                        w = np.zeros((N_conv, taps, C_wt), dtype=np.float16)
-                        w[:, :, :C_in] = data.reshape(N_conv, C_in, taps).transpose(0, 2, 1)
-                        parts = []
-                        for n0 in range(0, N_conv, 16):
-                            grp = w[n0:n0 + 16]
-                            for c0 in range(0, C_wt, 32):
-                                parts.append(grp[:, :, c0:c0 + 32].transpose(1, 0, 2).ravel())
-                        flat = np.concatenate(parts)
-                        buf.as_np(np.float16, count=flat.size)[:] = flat
-                        self._trace('DMA →', f"'{name}'  pack_conv2d_mode0 C_wt={C_wt} k={kH}x{kW} N={N_conv}")
-                    else:
-                        pack_conv2d_weights_mode6_fp16(buf, data, C_in, kH, kW, N_conv)
-                        self._trace('DMA →', f"'{name}'  pack_conv2d_mode6 C={C_in} k={kH}x{kW} N={N_conv}")
+                    desc = pack_conv2d_weights(buf, data, conv2d_weight_meta[name])
+                    self._trace('DMA →', f"'{name}'  {desc}")
                 elif name in conv2d_input_meta:
                     # Conv2d feature input — spatial layout [C_aligned/8, H, W, 8]
                     C_in, H_in, W_in, C_al = conv2d_input_meta[name]
@@ -292,10 +265,9 @@ class Executor:
                                 inp[idx] = data[h, w, c]
                     self._trace('DMA →', f"'{name}'  scatter conv2d {H_in}×{W_in}×{C_in} FP16")
                 elif name in weight_tensors:
-                    # Matmul weight tensor — pack using weight layout
                     K_weights, N_weights = data.shape
-                    pack_weights_fp16(buf, data, K_weights, N_weights)
-                    self._trace('DMA →', f"'{name}'  pack_weights {K_weights}×{N_weights} FP16")
+                    desc = pack_matmul_weights(buf, data, K_weights, N_weights)
+                    self._trace('DMA →', f"'{name}'  {desc}")
                 elif op_type == 'elementwise' or input_info.dtype == 'elementwise':
                     # Elementwise input — scatter using feature_index
                     H, C = data.shape
@@ -505,13 +477,6 @@ class Executor:
         """
         from rknpu.compute import _gather_from_feature
         from rknpu.layout import feature_index
-        from ..npu.regcmd_gen import patch_pc_chain, patch_pc_chain_mode6
-        from ..hardware import TASK_ENABLE_MASK_MODE6
-
-        def align_up(val, align):
-            return ((val + align - 1) // align) * align
-        def pad_m(M):
-            return M if M <= 1 else ((M + 3) // 4) * 4
 
         num_tasks = len(plan.tasks)
         task_size = ctypes.sizeof(RknpuTask)
@@ -525,26 +490,8 @@ class Executor:
         self._trace('PATCH', f"{total_regcmds} regcmds patched")
 
         # 2. PC-chain consecutive tasks
-        for i in range(num_tasks - 1):
-            meta_i = plan.metadata.get(f'task_{i}', {})
-            meta_next = plan.metadata.get(f'task_{i+1}', {})
-            offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
-            offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
-
-            # View into this task's regcmds
-            n_cmds_i = len(plan.tasks[i].regcmds)
-            task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
-
-            # Next task's DMA address and command count
-            next_dma = regcmd_buf.dma_addr + offset_next * 8
-            next_n_cmds = len(plan.tasks[i + 1].regcmds)
-
-            if plan.tasks[i].enable_mask == TASK_ENABLE_MASK_MODE6:
-                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
-            else:
-                patch_pc_chain(task_ops, next_dma, next_n_cmds)
-            self._trace('CHAIN', f"task_{i} → task_{i+1}  "
-                        f"next_dma=0x{next_dma:x}  next_cmds={next_n_cmds}")
+        from .exec_plan import apply_pc_chaining
+        apply_pc_chaining(plan, regcmd_array, regcmd_buf.dma_addr)
 
         self.device.sync_to_device(regcmd_buf)
         self._trace('UPLOAD', f"{total_regcmds} regcmds uploaded")
@@ -641,10 +588,7 @@ class Executor:
         # Initialize CPU-side result accumulator
         result = np.zeros((M, N), dtype=np.float32)
 
-        def align_up(val, align):
-            return ((val + align - 1) // align) * align
-
-        mp = M if M <= 1 else ((M + 3) // 4) * 4
+        mp = pad_m(M)
 
         for task_idx, hw_task in enumerate(plan.tasks):
             meta = plan.metadata.get(f'task_{task_idx}', {})

@@ -219,7 +219,7 @@ class ExecPlanBuilder:
             if isinstance(abstract_task, AbstractConv2DTask):
                 t = abstract_task
                 if len(t.inputs) >= 2:
-                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N, t.mode, t.is_depthwise)
+                    conv2d_weight_meta[t.inputs[1].name] = (t.C, t.kH, t.kW, t.N, t.mode, t.is_depthwise, t.conv_mode)
                 if len(t.inputs) >= 1:
                     conv2d_input_meta[t.inputs[0].name] = (t.C, t.H, t.W, t.C_aligned)
                 if t.outputs:

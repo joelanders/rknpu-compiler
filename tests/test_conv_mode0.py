@@ -1068,14 +1068,19 @@ class TestProjectionPW1x1:
         assert rdma_ls == 0x17856, (
             f"DPU_RDMA_LINE_STRIDE: {rdma_ls:#010x}, expected 0x17856")
 
-    def test_mode0_used_for_all_shapes(self):
-        """Verify conv_mode stays 0 for all shapes (FP16 mode 3 not supported)."""
-        for C, N in [(32, 16), (16, 96), (96, 24), (384, 64)]:
+    def test_conv_mode_selection(self):
+        """Verify conv_mode: mode 0 is default (mode 3 auto-selection disabled).
+
+        Mode 3 auto-selection is disabled until register generation is fully
+        validated against the official trace. All ops default to mode 0.
+        """
+        # Both projection (N < C) and expansion (N >= C) should use mode 0
+        for C, N in [(32, 16), (96, 24), (16, 96), (24, 144)]:
             graph = _conv2d_bias_graph(H=8, W=8, C=C, N=N, kH=1, kW=1, stride=1)
             npu_graph = LoweringPass(default_precision="float16").run(graph)
             for task in npu_graph.tasks:
                 assert task.conv_mode == 0, (
-                    f"C={C} N={N}: expected conv_mode=0, got {task.conv_mode}")
+                    f"C={C} N={N}: expected conv_mode=0 (default), got {task.conv_mode}")
 
     @pytest.mark.parametrize("H,W,C,N", _PROJECTION_SHAPES)
     def test_projection_mobilenet_shapes(self, H, W, C, N):
@@ -1083,6 +1088,94 @@ class TestProjectionPW1x1:
         npu_out, ref = compile_and_run_bias(
             H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
         _assert_close(npu_out, ref, f"proj C={C}->N={N}", atol=_conv2d_atol(C, 1, 1))
+
+
+# ===================================================================
+# Phase 10: Conv Mode 3 (CHANNEL_EXT) for projection pw1x1
+#
+# Mode 3 uses a virtual 3×3 kernel over channel-extended spatial
+# positions, with weight_kernels=1 (one output channel per kernel
+# pass), FP32 DPU pipeline, and multiple hardware tasks per op.
+# ===================================================================
+
+_MODE3_SHAPES = [
+    # Small shapes for initial validation
+    pytest.param(4, 4, 32, 16, id="mode3_4x4_C32_N16"),
+    pytest.param(8, 8, 32, 16, id="mode3_8x8_C32_N16"),
+    pytest.param(8, 8, 64, 32, id="mode3_8x8_C64_N32"),
+    pytest.param(8, 8, 96, 24, id="mode3_8x8_C96_N24"),
+]
+
+
+class TestConvMode3:
+    """Conv Mode 3 (CHANNEL_EXT) register encoding tests.
+
+    Mode 3 is used for projection pw1x1 layers (N < C).
+    Auto-selection is disabled until register generation is fully validated
+    against the official trace. These tests force mode 3 manually.
+
+    Hardware tests are xfail because several registers (feature_grains,
+    CBUF allocation, spatial dims, surface stride) still need trace-derived
+    formulas.
+    """
+
+    def test_mode3_register_encoding(self):
+        """Verify mode 3 register flags are correctly encoded (no hardware)."""
+        graph = _conv2d_bias_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
+        npu_graph = LoweringPass(default_precision="float16").run(graph)
+
+        # Force mode 3 on all tasks
+        for task in npu_graph.tasks:
+            task.conv_mode = 3
+
+        Allocator(base_addr=0x10000000).allocate(npu_graph)
+        plan = ExecPlanBuilder(base_addr=0x10000000).build(
+            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+
+        reg_map = _extract_regcmd_map(plan.tasks[0])
+
+        # CNA_CONV_CON1 (0x100c): conv_mode should be 3
+        assert (reg_map.get(0x100c, 0) & 0xF) == 3
+
+        # CNA_WEIGHT_SIZE2 (0x1038): 3×3×1 = 0x03030001
+        assert reg_map.get(0x1038) == 0x03030001, (
+            f"CNA_WEIGHT_SIZE2: {reg_map.get(0x1038):#010x}, expected 0x03030001")
+
+        # CNA_PAD_CON0 (0x1068): pad_left=1, pad_top=1 = 0x11
+        assert reg_map.get(0x1068) == 0x11, (
+            f"CNA_PAD_CON0: {reg_map.get(0x1068):#010x}, expected 0x11")
+
+        # CORE_MISC_CFG (0x3010): bit 1 set, qd_en=0
+        core_cfg = reg_map.get(0x3010, 0)
+        assert (core_cfg & 0x1) == 0, "qd_en should be 0 for mode 3"
+        assert (core_cfg >> 1) & 0x1 == 1, "bit 1 should be set for mode 3"
+
+        # DPU_BS_OW_CFG (0x4050): size_e=3 (FP32)
+        bs_ow = reg_map.get(0x4050, 0)
+        size_e_0 = (bs_ow >> 2) & 0x7
+        assert size_e_0 == 3, f"DPU_BS_OW_CFG size_e_0={size_e_0}, expected 3 (FP32)"
+
+        # DPU_BS_CFG (0x4040): active (bias present)
+        bs_cfg = reg_map.get(0x4040, 0)
+        assert (bs_cfg & 0x1) == 0, "BS should not be bypassed (has bias)"
+        assert bs_cfg == 0x00020150, (
+            f"DPU_BS_CFG: {bs_cfg:#010x}, expected 0x00020150")
+
+        # DPU_BN_CFG (0x4060): active with clip mode (0x92)
+        bn_cfg = reg_map.get(0x4060, 0)
+        assert (bn_cfg & 0x1) == 0, "BN should not be bypassed for mode 3"
+        assert bn_cfg == 0x00000092, (
+            f"DPU_BN_CFG: {bn_cfg:#010x}, expected 0x00000092")
+
+        # DPU_BN_RELUX_CMP (0x406c): float32(6.0) = 0x40c00000
+        assert reg_map.get(0x406c) == 0x40c00000, (
+            f"DPU_BN_RELUX_CMP: {reg_map.get(0x406c):#010x}, expected 0x40c00000")
+
+    def test_mode3_does_not_affect_expansion(self):
+        """Expansion layers (N >= C) should still use mode 0."""
+        npu_out, ref = compile_and_run(
+            H=8, W=8, C=16, N=32, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, "expansion_regression", atol=_conv2d_atol(16, 1, 1))
 
 
 if __name__ == '__main__':

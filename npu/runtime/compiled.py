@@ -261,12 +261,28 @@ class CompiledModel:
 
             if wname in self._conv2d_weight_meta:
                 meta = self._conv2d_weight_meta[wname]
-                # Unpack: (C, kH, kW, N, mode, is_depthwise)
+                # Unpack: (C, kH, kW, N, mode, is_depthwise, conv_mode)
                 C_in, kH, kW, N_conv = meta[0], meta[1], meta[2], meta[3]
                 mode = meta[4] if len(meta) > 4 else 6
                 is_dw = meta[5] if len(meta) > 5 else False
+                conv_mode = meta[6] if len(meta) > 6 else 0
 
-                if mode == 0:
+                if mode == 0 and conv_mode == 3:
+                    # Mode 3 (CHANNEL_EXT): virtual 3×3 center-tap packing
+                    # Each output channel n has a 3×3 virtual kernel of C FP16 values.
+                    # Only the center tap (position [1][1]) has actual weight data;
+                    # the other 8 positions are zero-padded.
+                    # Layout: N consecutive blocks of [9 × C] FP16 values.
+                    total_elems = N_conv * C_in * 9
+                    buf_np = buf_view.as_np(dtype=np.float16, count=total_elems)
+                    buf_np[:] = 0  # Zero everything first
+                    center_pos = 4  # Position [1][1] in row-major 3×3 = index 4
+                    for n in range(N_conv):
+                        base = n * C_in * 9
+                        for c in range(C_in):
+                            buf_np[base + center_pos * C_in + c] = wdata_fp16[n, c, 0, 0]
+                    self._trace_log('PACK', f"'{wname}'  conv2d mode3 C={C_in} N={N_conv} virtual 3x3")
+                elif mode == 0:
                     # Mode 0 weight layout: groups of 16 kernels (the last at N % 16);
                     # within a group, for each 32-channel block, for each tap, kernels x 32
                     # values.  C_wt matches the descriptor's 32-aligned channel count.

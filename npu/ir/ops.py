@@ -472,11 +472,13 @@ class Conv2DOp(Op):
             # DW (is_depthwise=True) uses conv_mode=3 natively
 
             # conv_mode 3 (CHANNEL_EXT) for projection pw1x1 (N < C):
-            # Hardware testing shows FP16 mode 3 causes immediate timeout on
-            # this NPU (RK1808). The INT8 trace from the official runtime uses
-            # mode 3, but FP16 does not support it. Keep conv_mode=0 for now.
-            # The regcmd_gen.py infrastructure for mode 3 is in place for
-            # future INT8 support.
+            # RK3588 FP16 trace uses mode 3 for channel-reducing pw1x1 layers.
+            # Virtual 3×3 kernel, weight_kernels=1, FP32 DPU pipeline.
+            # NOTE: Auto-selection disabled until mode 3 register generation
+            # is fully validated against trace. Use conv_mode=3 in
+            # AbstractConv2DTask directly for testing.
+            conv_mode = getattr(self, '_force_conv_mode', 0)
+
             compute_task = AbstractConv2DTask(
                 op_name=self.name,
                 C=C,
@@ -488,6 +490,7 @@ class Conv2DOp(Op):
                 stride=stride,
                 mode=0,
                 groups=self.groups,
+                conv_mode=conv_mode,
                 pad_top=pad_top,
                 pad_bottom=pad_bottom,
                 pad_left=pad_left,
@@ -498,6 +501,32 @@ class Conv2DOp(Op):
                 clip_max=6.0 if self.relu else 0.0,
                 is_depthwise=is_depthwise,
             )
+
+            # Mode 3 (CHANNEL_EXT): generate N tasks, one per output channel
+            if conv_mode == 3:
+                tasks = []
+                for n_idx in range(N):
+                    task = AbstractConv2DTask(
+                        op_name=f"{self.name}_m3ch{n_idx}",
+                        C=C, H=H, W=W, N=N,
+                        kH=kH, kW=kW, stride=stride, mode=0,
+                        conv_mode=3,
+                        pad_top=pad_top, pad_bottom=pad_bottom,
+                        pad_left=pad_left, pad_right=pad_right,
+                        relu=self.relu,
+                        has_bias=self.bias is not None,
+                        has_residual=self.residual is not None,
+                        clip_max=6.0 if self.relu else 0.0,
+                        mode3_n_idx=n_idx,
+                    )
+                    task._ir_inputs = [self.input, self.weight]
+                    if self.bias is not None:
+                        task._ir_inputs.append(self.bias)
+                    if self.residual is not None:
+                        task._ir_inputs.append(self.residual)
+                    task._ir_outputs = [self.output]
+                    tasks.append(task)
+                return tasks
 
             # Check if M-tiling needed (feature_grains 10-bit limit)
             M = compute_task.H_out * compute_task.W_out

@@ -380,6 +380,9 @@ class AbstractConv2DTask(AbstractTask):
     m_offset: int = 0               # offset in linearized M dimension (= h_start * W_out)
     H_tile_out: int | None = None   # output rows for this tile (None = use full H_out)
 
+    # Mode 3 multi-task: which output channel this task computes (0-indexed)
+    mode3_n_idx: int = 0
+
     def __post_init__(self):
         AbstractTask.__init__(
             self,
@@ -496,6 +499,9 @@ class AbstractConv2DTask(AbstractTask):
                 K_eff = self.K_eff
                 K_aligned = ((K_eff + 31) // 32) * 32
                 weight_size = K_aligned * 2  # Single "kernel" (weight_kernels=1)
+            elif self.conv_mode == 3:
+                # Mode 3: virtual 3×3 center-tap, N output channels × C × 9 FP16 values
+                weight_size = self.N * self.C * 2 * 9
             else:
                 # Mode 0: matmul-style packed [K_aligned/16, N_aligned/16, 16, 16]
                 K_eff = self.K_eff

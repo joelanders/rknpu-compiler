@@ -162,6 +162,22 @@ class TestAbstractMatmulTask:
 
         assert task.allow_fuse is True
 
+    @pytest.mark.parametrize("M,K,N", [
+        (1, 64, 128), (1, 128, 256), (4, 64, 128), (32, 128, 256), (1, 32, 16),
+    ])
+    def test_abstract_matmul_dimensions(self, M, K, N):
+        """Test dimension extraction across various M, K, N."""
+        task = AbstractMatmulTask(
+            op_name="matmul_dims",
+            M=M,
+            K=K,
+            N=N,
+        )
+
+        assert task.M == M
+        assert task.K == K
+        assert task.N == N
+
 
 class TestAbstractElementwiseTask:
     """Tests for AbstractElementwiseTask class."""
@@ -180,11 +196,12 @@ class TestAbstractElementwiseTask:
         assert task.n_inputs == 2
         assert task.shape == (1, 128, 768)
 
-    def test_elementwise_unary(self):
-        """Test unary elementwise operation."""
+    @pytest.mark.parametrize("op_type", ["Sigmoid", "Tanh", "ReLU"])
+    def test_elementwise_unary(self, op_type):
+        """Test unary elementwise operations."""
         task = AbstractElementwiseTask(
-            op_name="sigmoid1",
-            op_type="Sigmoid",
+            op_name=f"{op_type.lower()}1",
+            op_type=op_type,
             n_inputs=1,
             shape=(1, 128),
         )
@@ -192,11 +209,12 @@ class TestAbstractElementwiseTask:
         assert task.is_unary
         assert not task.is_binary
 
-    def test_elementwise_binary(self):
-        """Test binary elementwise operation."""
+    @pytest.mark.parametrize("op_type", ["Add", "Sub", "Mul", "Div"])
+    def test_elementwise_binary(self, op_type):
+        """Test binary elementwise operations."""
         task = AbstractElementwiseTask(
-            op_name="add1",
-            op_type="Add",
+            op_name=f"{op_type.lower()}1",
+            op_type=op_type,
             n_inputs=2,
             shape=(1, 128),
         )

@@ -498,7 +498,7 @@ class TestFusionHardware:
     def test_conv2d_relu_fused_matches_direct(self):
         """Conv2D+ReLU via fusion pass matches Conv2D(relu=True) direct."""
         from npu.runtime import CompiledModel
-        from tests.test_conv2d import conv2d_ref, _conv2d_atol
+        from tests.conftest import conv2d_ref, conv2d_atol
 
         H, W, C, N, kH, kW, stride = 32, 32, 3, 16, 3, 3, 1
         np.random.seed(42)
@@ -506,7 +506,7 @@ class TestFusionHardware:
         weights = (np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1)
 
         ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=True)
-        atol = _conv2d_atol(C, kH, kW)
+        atol = conv2d_atol(C, kH, kW)
 
         # Build graph with separate conv2d + relu (fusion pass will merge them)
         graph, _, _ = _make_conv2d_relu_graph(H, W, C, N, kH, kW, stride)

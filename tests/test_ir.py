@@ -107,28 +107,31 @@ class TestMatmulOp:
 class TestElementwiseOp:
     """Tests for ElementwiseOp class."""
 
-    def test_elementwise_binary(self):
-        """Test binary elementwise operation (Add)."""
+    @pytest.mark.parametrize("op_type", ["Add", "Sub", "Mul", "Div"])
+    def test_elementwise_binary(self, op_type):
+        """Test binary elementwise operations."""
         A = Tensor(name="A", shape=(1, 128), dtype="float32")
         B = Tensor(name="B", shape=(1, 128), dtype="float32")
         C = Tensor(name="C", shape=(1, 128), dtype="float32")
 
-        op = ElementwiseOp(name="add1", op_type="Add", inputs=[A, B], output=C)
+        op = ElementwiseOp(name=f"{op_type.lower()}1", op_type=op_type,
+                           inputs=[A, B], output=C)
 
-        assert op.name == "add1"
-        assert op.op_type == "Add"
+        assert op.op_type == op_type
         assert op.n_inputs == 2
         assert op.is_binary
         assert not op.is_unary
 
-    def test_elementwise_unary(self):
-        """Test unary elementwise operation (Sigmoid)."""
+    @pytest.mark.parametrize("op_type", ["Sigmoid", "Tanh", "ReLU"])
+    def test_elementwise_unary(self, op_type):
+        """Test unary elementwise operations."""
         A = Tensor(name="A", shape=(1, 128), dtype="float32")
         B = Tensor(name="B", shape=(1, 128), dtype="float32")
 
-        op = ElementwiseOp(name="sigmoid1", op_type="Sigmoid", inputs=[A], output=B)
+        op = ElementwiseOp(name=f"{op_type.lower()}1", op_type=op_type,
+                           inputs=[A], output=B)
 
-        assert op.op_type == "Sigmoid"
+        assert op.op_type == op_type
         assert op.n_inputs == 1
         assert op.is_unary
         assert not op.is_binary

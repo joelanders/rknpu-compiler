@@ -29,97 +29,7 @@ from npu.ir import Tensor, Conv2DOp, OpGraph
 from npu.lowering import LoweringPass
 from npu.npu import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder, Executor, CompiledModel
-
-
-# ---------------------------------------------------------------------------
-# Tolerances
-# ---------------------------------------------------------------------------
-
-def _conv2d_atol(C, kH, kW):
-    """Compute tolerance scaled by sqrt(kernel area * channels).
-
-    NPU internal FP16 accumulation diverges from FP16 CPU reference
-    proportionally to sqrt(MACs) per output element.
-    """
-    return max(1.0, 0.4 * math.sqrt(C * kH * kW))
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
-               pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
-               relu=False, clip_max=0.0):
-    """CPU reference conv2d at FP16 precision with optional padding."""
-    inp16 = inp.astype(np.float16).astype(np.float32)
-    w16 = weights.astype(np.float16).astype(np.float32)
-
-    # Pad input if needed
-    if pad_top or pad_bottom or pad_left or pad_right:
-        inp16 = np.pad(inp16,
-                       ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
-                       mode='constant', constant_values=0)
-        H_padded = H + pad_top + pad_bottom
-        W_padded = W + pad_left + pad_right
-    else:
-        H_padded, W_padded = H, W
-
-    H_out = (H_padded - kH) // stride + 1
-    W_out = (W_padded - kW) // stride + 1
-    ref = np.zeros((H_out, W_out, N), dtype=np.float32)
-
-    for ho in range(H_out):
-        for wo in range(W_out):
-            for n in range(N):
-                val = 0.0
-                for kh in range(kH):
-                    for kw_i in range(kW):
-                        hi = ho * stride + kh
-                        wi = wo * stride + kw_i
-                        for c in range(C):
-                            val += inp16[hi, wi, c] * w16[n, c, kh, kw_i]
-                ref[ho, wo, n] = val
-
-    if relu or clip_max > 0:
-        ref = np.maximum(ref, 0)
-    if clip_max > 0:
-        ref = np.minimum(ref, clip_max)
-    return ref
-
-
-def _conv2d_graph(H, W, C, N, kH, kW, stride, padding="valid",
-                  relu=False, mode=0):
-    """Build OpGraph for a single Mode 0 conv2d op."""
-    # Compute output shape
-    if padding == "same":
-        H_out = (H + stride - 1) // stride
-        W_out = (W + stride - 1) // stride
-    else:
-        H_out = (H - kH) // stride + 1
-        W_out = (W - kW) // stride + 1
-
-    g = OpGraph()
-    inp = Tensor(name="input", shape=(H, W, C), dtype="float16")
-    weight = Tensor(name="weight", shape=(N, C, kH, kW), dtype="float16")
-    out = Tensor(name="output", shape=(H_out, W_out, N), dtype="float16")
-    g.add_tensor(inp)
-    g.add_tensor(weight)
-    g.add_tensor(out)
-    g.add_op(Conv2DOp(
-        name="conv2d",
-        input=inp,
-        weight=weight,
-        output=out,
-        kernel_size=(kH, kW),
-        strides=(stride, stride),
-        padding=padding,
-        relu=relu,
-        mode=mode,
-    ))
-    g.set_inputs(["input", "weight"])
-    g.set_outputs(["output"])
-    return g
+from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol
 
 
 def compile_and_run(H, W, C, N, kH, kW, stride, padding="valid",
@@ -143,8 +53,8 @@ def compile_and_run(H, W, C, N, kH, kW, stride, padding="valid",
                      pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
                      relu=relu, clip_max=clip_max)
 
-    graph = _conv2d_graph(H, W, C, N, kH, kW, stride, padding=padding,
-                          relu=relu, mode=mode)
+    graph = conv2d_graph(H, W, C, N, kH, kW, stride, padding=padding,
+                         relu=relu, mode=mode)
     with CompiledModel(graph, weights={"weight": weights}) as model:
         out = model(input=inp)
         npu_out = out["output"]
@@ -266,6 +176,12 @@ _PW_SHAPES = [
     pytest.param(4, 4, 32, 32, id="pw_4x4_C32_N32"),
     pytest.param(8, 8, 96, 32, id="pw_8x8_C96_N32"),
     pytest.param(8, 8, 128, 32, id="pw_8x8_C128_N32"),
+    # Phase 3D: larger spatial, boundary channels
+    pytest.param(28, 28, 32, 32, id="pw_28x28_C32_N32"),
+    pytest.param(14, 14, 64, 64, id="pw_14x14_C64_N64"),
+    pytest.param(8, 8, 3, 32, id="pw_8x8_C3_N32"),
+    pytest.param(8, 8, 160, 32, id="pw_8x8_C160_N32"),
+    pytest.param(8, 16, 32, 32, id="pw_8x16_C32_N32"),
 ]
 
 
@@ -277,7 +193,7 @@ class TestConvMode0PW:
     def test_pw_1x1_basic(self, H, W, C, N):
         """1x1 PW conv with various channel sizes."""
         npu_out, ref = compile_and_run(H, W, C, N, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, f"pw C={C} N={N}", atol=_conv2d_atol(C, 1, 1))
+        _assert_close(npu_out, ref, f"pw C={C} N={N}", atol=conv2d_atol(C, 1, 1))
 
     def test_pw_1x1_matches_matmul_output(self):
         """1x1 PW conv should produce same result as equivalent matmul."""
@@ -289,12 +205,12 @@ class TestConvMode0PW:
         weights = np.random.randn(N, C, 1, 1).astype(np.float32) * 0.1
 
         ref = conv2d_ref(inp, weights, H, W, C, N, 1, 1, 1)
-        graph = _conv2d_graph(H, W, C, N, 1, 1, 1, mode=0)
+        graph = conv2d_graph(H, W, C, N, 1, 1, 1, mode=0)
         with CompiledModel(graph, weights={"weight": weights}) as model:
             out = model(input=inp)
             npu_out = out["output"]
 
-        _assert_close(npu_out, ref, "pw_vs_matmul", atol=_conv2d_atol(C, 1, 1))
+        _assert_close(npu_out, ref, "pw_vs_matmul", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -314,7 +230,7 @@ class TestConvMode0Activation:
         npu_out, ref = compile_and_run(H, W, C, N, kH=1, kW=1, stride=1, relu=True)
         # ReLU should clamp negative values to 0
         assert float(np.min(npu_out)) >= -0.01, "ReLU: output has negative values"
-        _assert_close(npu_out, ref, f"pw_relu C={C} N={N}", atol=_conv2d_atol(C, 1, 1))
+        _assert_close(npu_out, ref, f"pw_relu C={C} N={N}", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -327,6 +243,11 @@ _SPATIAL_SHAPES = [
     pytest.param(10, 10, 16, 32, 3, 3, 1, "same", id="3x3_s1_same"),
     pytest.param(8, 8, 16, 32, 3, 3, 2, "valid", id="3x3_s2_nopad"),
     pytest.param(10, 10, 16, 32, 3, 3, 2, "same", id="3x3_s2_same"),
+    # Phase 3E: larger spatial, 5x5 kernel, more channels
+    pytest.param(16, 16, 16, 32, 3, 3, 1, "valid", id="3x3_s1_16x16"),
+    pytest.param(8, 8, 32, 16, 3, 3, 1, "valid", id="3x3_s1_C32"),
+    pytest.param(14, 14, 16, 32, 3, 3, 1, "same", id="3x3_s1_same_14x14"),
+    pytest.param(8, 8, 16, 32, 5, 5, 1, "valid", id="5x5_s1_nopad"),
 ]
 
 
@@ -340,35 +261,43 @@ class TestConvMode0Spatial:
         npu_out, ref = compile_and_run(H, W, C, N, kH, kW, stride,
                                        padding=padding)
         _assert_close(npu_out, ref, f"3x3 s{stride} {padding}",
-                      atol=_conv2d_atol(C, kH, kW))
+                      atol=conv2d_atol(C, kH, kW))
 
 
 # ===================================================================
 # Phase 5: Per-channel bias via DPU BS pipeline
 # ===================================================================
 
+_BIAS_SHAPES = [
+    pytest.param(8, 8, 16, 32, 1, 1, 1, "valid", id="bias_8x8_C16_N32"),
+    pytest.param(8, 8, 32, 32, 1, 1, 1, "valid", id="bias_8x8_C32_N32"),
+    pytest.param(8, 8, 64, 32, 1, 1, 1, "valid", id="bias_8x8_C64_N32"),
+    pytest.param(4, 4, 32, 16, 1, 1, 1, "valid", id="bias_4x4_C32_N16"),
+    # formerly individual tests:
+    pytest.param(8, 8, 32, 16, 1, 1, 1, "valid", id="bias_1x1_C32_N16"),
+    pytest.param(8, 8, 3, 16, 3, 3, 1, "valid", id="bias_3x3_C3_N16"),
+    pytest.param(10, 10, 16, 32, 3, 3, 1, "same", id="bias_3x3_same_C16_N32"),
+]
+
+
 @pytest.mark.hw
 class TestConvMode0Bias:
     """Phase 5: Per-channel bias addition via DPU BS pipeline."""
 
-    def test_1x1_with_bias(self):
-        """1x1 PW conv + per-channel bias, no activation."""
-        npu_out, ref = compile_and_run_bias(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "1x1_bias", atol=_conv2d_atol(32, 1, 1))
-
-    def test_3x3_with_bias(self):
-        """3x3 spatial conv + per-channel bias, no activation."""
-        npu_out, ref = compile_and_run_bias(
-            H=8, W=8, C=3, N=16, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "3x3_bias", atol=_conv2d_atol(3, 3, 3))
+    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride,padding", _BIAS_SHAPES)
+    def test_bias_shapes(self, H, W, C, N, kH, kW, stride, padding):
+        """Conv + per-channel bias across various shapes."""
+        npu_out, ref = compile_and_run_bias(H, W, C, N, kH, kW, stride,
+                                             padding=padding)
+        _assert_close(npu_out, ref, f"bias C={C} N={N} k{kH}x{kW}",
+                      atol=conv2d_atol(C, kH, kW))
 
     def test_1x1_bias_relu(self):
         """1x1 PW conv + bias + ReLU."""
         npu_out, ref = compile_and_run_bias(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True)
         assert float(np.min(npu_out)) >= -0.01, "ReLU: output has negative values"
-        _assert_close(npu_out, ref, "1x1_bias_relu", atol=_conv2d_atol(32, 1, 1))
+        _assert_close(npu_out, ref, "1x1_bias_relu", atol=conv2d_atol(32, 1, 1))
 
     def test_1x1_bias_clip6(self):
         """1x1 PW conv + bias + Clip(0,6)."""
@@ -376,30 +305,13 @@ class TestConvMode0Bias:
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, relu=True)
         assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
         assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "1x1_bias_clip6", atol=_conv2d_atol(32, 1, 1))
-
-    @pytest.mark.parametrize("H,W,C,N", [
-        pytest.param(8, 8, 16, 32, id="bias_8x8_C16_N32"),
-        pytest.param(8, 8, 32, 32, id="bias_8x8_C32_N32"),
-        pytest.param(8, 8, 64, 32, id="bias_8x8_C64_N32"),
-        pytest.param(4, 4, 32, 16, id="bias_4x4_C32_N16"),
-    ])
-    def test_pw_bias_shapes(self, H, W, C, N):
-        """1x1 PW conv + bias across various shapes."""
-        npu_out, ref = compile_and_run_bias(H, W, C, N, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, f"bias C={C} N={N}", atol=_conv2d_atol(C, 1, 1))
-
-    def test_3x3_bias_same_padding(self):
-        """3x3 conv + bias + 'same' padding."""
-        npu_out, ref = compile_and_run_bias(
-            H=10, W=10, C=16, N=32, kH=3, kW=3, stride=1, padding="same")
-        _assert_close(npu_out, ref, "3x3_bias_same", atol=_conv2d_atol(16, 3, 3))
+        _assert_close(npu_out, ref, "1x1_bias_clip6", atol=conv2d_atol(32, 1, 1))
 
     def test_bias_does_not_regress_nobias(self):
         """Verify no-bias path still produces correct results."""
         npu_out, ref = compile_and_run(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "nobias_regression", atol=_conv2d_atol(32, 1, 1))
+        _assert_close(npu_out, ref, "nobias_regression", atol=conv2d_atol(32, 1, 1))
 
 
 # ===================================================================
@@ -419,7 +331,7 @@ class TestConvMode0Executor:
 
         ref = conv2d_ref(inp, weights, H, W, C, N, 1, 1, 1)
 
-        graph = _conv2d_graph(H, W, C, N, 1, 1, 1, mode=0)
+        graph = conv2d_graph(H, W, C, N, 1, 1, 1, mode=0)
         npu_graph = LoweringPass(default_precision="float16").run(graph)
         Allocator(base_addr=0x10000000).allocate(npu_graph)
         plan = ExecPlanBuilder(base_addr=0x10000000).build(
@@ -428,7 +340,7 @@ class TestConvMode0Executor:
                                     inputs={"input": inp, "weight": weights})
         assert result.success, f"Executor failed: {result.error}"
         npu_out = result.output_data.get("output")
-        _assert_close(npu_out, ref, "pw_executor", atol=_conv2d_atol(C, 1, 1))
+        _assert_close(npu_out, ref, "pw_executor", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -503,7 +415,7 @@ class TestMobileNetV2Layers:
             f"{onnx_name}: output has negative values (min={float(np.min(npu_out)):.4f})")
         assert float(np.max(npu_out)) <= 6.1, (
             f"{onnx_name}: output exceeds 6.0 (max={float(np.max(npu_out)):.4f})")
-        _assert_close(npu_out, ref, f"{onnx_name} (L{layer_idx})", atol=_conv2d_atol(C, 1, 1))
+        _assert_close(npu_out, ref, f"{onnx_name} (L{layer_idx})", atol=conv2d_atol(C, 1, 1))
 
     @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
     def test_task_structure(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
@@ -669,42 +581,30 @@ def compile_and_run_residual(H, W, C, N, kH, kW, stride, padding="valid",
     return npu_out, ref
 
 
+_RESIDUAL_SHAPES = [
+    pytest.param(8, 8, 32, 16, False, False, id="res_nobias_norelu"),
+    pytest.param(8, 8, 32, 16, True, False, id="res_bias_norelu"),
+    pytest.param(8, 8, 32, 16, True, True, id="res_bias_clip6"),
+    # original entries:
+    pytest.param(8, 8, 16, 32, True, True, id="res_8x8_C16_N32"),
+    pytest.param(8, 8, 32, 32, True, True, id="res_8x8_C32_N32"),
+    pytest.param(8, 8, 64, 32, True, True, id="res_8x8_C64_N32"),
+    pytest.param(4, 4, 32, 16, True, True, id="res_4x4_C32_N16"),
+    pytest.param(14, 14, 64, 64, True, True, id="res_14x14_C64_N64"),
+]
+
+
 @pytest.mark.hw
 class TestConvMode0Residual:
     """Phase 7: Fused residual addition via DPU EW pipeline."""
 
-    def test_1x1_residual_only(self):
-        """1x1 conv + residual, no bias, no activation."""
+    @pytest.mark.parametrize("H,W,C,N,has_bias,relu", _RESIDUAL_SHAPES)
+    def test_residual_shapes(self, H, W, C, N, has_bias, relu):
+        """Fused residual across various (H, W, C, N) shapes and options."""
         npu_out, ref = compile_and_run_residual(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "1x1_residual_only", atol=_conv2d_atol(32, 1, 1))
-
-    def test_1x1_bias_residual(self):
-        """1x1 conv + bias + residual, no activation."""
-        npu_out, ref = compile_and_run_residual(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, has_bias=True)
-        _assert_close(npu_out, ref, "1x1_bias_residual", atol=_conv2d_atol(32, 1, 1))
-
-    def test_1x1_bias_residual_clip6(self):
-        """1x1 conv + bias + Clip(0,6) + residual."""
-        npu_out, ref = compile_and_run_residual(
-            H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1,
-            relu=True, has_bias=True)
-        _assert_close(npu_out, ref, "1x1_bias_residual_clip6", atol=_conv2d_atol(32, 1, 1))
-
-    @pytest.mark.parametrize("H,W,C,N", [
-        pytest.param(8, 8, 16, 32, id="res_8x8_C16_N32"),
-        pytest.param(8, 8, 32, 32, id="res_8x8_C32_N32"),
-        pytest.param(8, 8, 64, 32, id="res_8x8_C64_N32"),
-        pytest.param(4, 4, 32, 16, id="res_4x4_C32_N16"),
-        pytest.param(14, 14, 64, 64, id="res_14x14_C64_N64"),
-    ])
-    def test_residual_shapes(self, H, W, C, N):
-        """Fused residual across various (H, W, C, N) shapes."""
-        npu_out, ref = compile_and_run_residual(
-            H, W, C, N, kH=1, kW=1, stride=1, has_bias=True, relu=True)
+            H, W, C, N, kH=1, kW=1, stride=1, has_bias=has_bias, relu=relu)
         # Extra tolerance for residual: FP16 add introduces additional rounding
-        atol = _conv2d_atol(C, 1, 1) + 0.5
+        atol = conv2d_atol(C, 1, 1) + 0.5
         _assert_close(npu_out, ref, f"residual C={C} N={N}", atol=atol)
 
     def test_residual_register_values(self):
@@ -735,42 +635,38 @@ class TestConvMode0Residual:
         """Verify bias-only path still produces correct results."""
         npu_out, ref = compile_and_run_bias(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "bias_regression", atol=_conv2d_atol(32, 1, 1))
+        _assert_close(npu_out, ref, "bias_regression", atol=conv2d_atol(32, 1, 1))
 
 
 # ===================================================================
 # Phase 8: M-tiling (spatial tiling along H)
 # ===================================================================
 
+_MTILE_SHAPES = [
+    pytest.param(28, 28, 32, 192, id="mtile_28x28_C32_N192"),
+    pytest.param(56, 56, 24, 144, id="mtile_56x56_C24_N144"),
+    pytest.param(112, 112, 16, 96, id="mtile_112x112_C16_N96"),
+]
+
+
 @pytest.mark.hw
 class TestConvMode0MTiling:
     """M-tiling tests for large spatial dimensions."""
 
-    def test_mtile_baseline_28x28(self):
-        """28x28 (M=784, no tiling needed) — baseline."""
+    @pytest.mark.parametrize("H,W,C,N", _MTILE_SHAPES)
+    def test_mtile_bias_clip(self, H, W, C, N):
+        """M-tiling with bias + Clip(0,6)."""
         npu_out, ref = compile_and_run_bias(
-            H=28, W=28, C=32, N=192, kH=1, kW=1, stride=1, relu=True)
-        _assert_close(npu_out, ref, "mtile_28x28", atol=_conv2d_atol(32, 1, 1))
-
-    def test_mtile_56x56(self):
-        """56x56 (M=3136, requires M-tiling)."""
-        npu_out, ref = compile_and_run_bias(
-            H=56, W=56, C=24, N=144, kH=1, kW=1, stride=1, relu=True)
-        _assert_close(npu_out, ref, "mtile_56x56", atol=_conv2d_atol(24, 1, 1))
-
-    def test_mtile_112x112(self):
-        """112x112 (M=12544, requires M-tiling)."""
-        npu_out, ref = compile_and_run_bias(
-            H=112, W=112, C=16, N=96, kH=1, kW=1, stride=1, relu=True)
-        _assert_close(npu_out, ref, "mtile_112x112", atol=_conv2d_atol(16, 1, 1))
+            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
+        _assert_close(npu_out, ref, f"mtile_{H}x{W}", atol=conv2d_atol(C, 1, 1))
 
     def test_mtile_no_bias(self):
         """56x56 M-tiling without bias."""
         npu_out, ref = compile_and_run(
             H=56, W=56, C=24, N=144, kH=1, kW=1, stride=1, relu=False)
-        # Large spatial (3136 outputs × 144 channels) — wider tolerance for
+        # Large spatial (3136 outputs x 144 channels) — wider tolerance for
         # statistical tail of FP16 accumulation across many output positions
-        _assert_close(npu_out, ref, "mtile_no_bias", atol=_conv2d_atol(24, 1, 1) * 1.5)
+        _assert_close(npu_out, ref, "mtile_no_bias", atol=conv2d_atol(24, 1, 1) * 1.5)
 
 
 # ===================================================================
@@ -910,6 +806,15 @@ def compile_and_run_dw(H, W, C, kH, kW, stride, padding="same",
     return npu_out, ref
 
 
+_DW_SHAPES = [
+    pytest.param(14, 14, 192, 1, id="dw_C192_14x14"),
+    pytest.param(14, 14, 384, 1, id="dw_C384_14x14"),
+    pytest.param(14, 14, 576, 1, id="dw_C576_14x14"),
+    pytest.param(7, 7, 960, 1, id="dw_C960_7x7"),
+    pytest.param(14, 14, 384, 2, id="dw_C384_14x14_s2"),
+]
+
+
 @pytest.mark.hw
 class TestConvMode0Depthwise:
     """Depthwise 3x3 convolution via native conv_mode=3.
@@ -918,56 +823,22 @@ class TestConvMode0Depthwise:
     position-major weight format. Currently supports C >= 192 (large C).
     """
 
-    def test_dw_C192_14x14(self):
-        """Core MobileNetV2 pattern: C=192, 14x14, stride=1, bias + Clip(0,6)."""
+    @pytest.mark.parametrize("H,W,C,stride", _DW_SHAPES)
+    def test_dw_bias_clip(self, H, W, C, stride):
+        """DW conv + bias + Clip(0,6) across MobileNetV2 shapes."""
         npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=192, kH=3, kW=3, stride=1,
+            H=H, W=W, C=C, kH=3, kW=3, stride=stride,
             relu=True, has_bias=True)
         assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
         assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "dw_C192_14x14", atol=_conv2d_atol(192, 3, 3))
-
-    def test_dw_C384_14x14(self):
-        """MobileNetV2 pattern: C=384, 14x14, stride=1, bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=384, kH=3, kW=3, stride=1,
-            relu=True, has_bias=True)
-        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
-        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "dw_C384_14x14", atol=_conv2d_atol(384, 3, 3))
-
-    def test_dw_C576_14x14(self):
-        """MobileNetV2 pattern: C=576, 14x14, stride=1, bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=576, kH=3, kW=3, stride=1,
-            relu=True, has_bias=True)
-        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
-        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "dw_C576_14x14", atol=_conv2d_atol(576, 3, 3))
-
-    def test_dw_C960_7x7(self):
-        """MobileNetV2 pattern: C=960, 7x7, stride=1, bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_dw(
-            H=7, W=7, C=960, kH=3, kW=3, stride=1,
-            relu=True, has_bias=True)
-        assert float(np.min(npu_out)) >= -0.01, "Clip: output has negative values"
-        assert float(np.max(npu_out)) <= 6.1, "Clip: output exceeds 6.0"
-        _assert_close(npu_out, ref, "dw_C960_7x7", atol=_conv2d_atol(960, 3, 3))
+        _assert_close(npu_out, ref, f"dw_C{C}_{H}x{W}_s{stride}",
+                      atol=conv2d_atol(C, 3, 3))
 
     def test_dw_C192_no_bias(self):
         """DW without bias: C=192, 14x14, stride=1, no activation."""
         npu_out, ref = compile_and_run_dw(
             H=14, W=14, C=192, kH=3, kW=3, stride=1)
-        _assert_close(npu_out, ref, "dw_C192_no_bias", atol=_conv2d_atol(192, 3, 3))
-
-    def test_dw_C384_stride2(self):
-        """Strided DW: C=384, 14x14, stride=2, bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_dw(
-            H=14, W=14, C=384, kH=3, kW=3, stride=2,
-            relu=True, has_bias=True)
-        assert float(np.min(npu_out)) >= -0.01
-        assert float(np.max(npu_out)) <= 6.1
-        _assert_close(npu_out, ref, "dw_C384_s2", atol=_conv2d_atol(384, 3, 3))
+        _assert_close(npu_out, ref, "dw_C192_no_bias", atol=conv2d_atol(192, 3, 3))
 
 
 # ===================================================================
@@ -983,17 +854,22 @@ class TestConvMode0Depthwise:
 # tested via register-only tests (no hardware submission).
 # ===================================================================
 
-# MobileNetV2 projection pw1x1 shapes: (H, W, C, N)
+# MobileNetV2 projection pw1x1 shapes: (H, W, C, N, has_bias, relu)
 _PROJECTION_SHAPES = [
-    pytest.param(56, 56, 96, 24, id="proj_56x56_C96_N24"),
-    pytest.param(28, 28, 144, 24, id="proj_28x28_C144_N24"),
-    pytest.param(28, 28, 192, 32, id="proj_28x28_C192_N32"),
-    pytest.param(14, 14, 192, 32, id="proj_14x14_C192_N32"),
-    pytest.param(14, 14, 384, 64, id="proj_14x14_C384_N64"),
-    pytest.param(14, 14, 576, 96, id="proj_14x14_C576_N96"),
-    pytest.param(7, 7, 576, 96, id="proj_7x7_C576_N96"),
-    pytest.param(7, 7, 960, 160, id="proj_7x7_C960_N160"),
-    pytest.param(7, 7, 960, 320, id="proj_7x7_C960_N320"),
+    pytest.param(4, 4, 32, 16, False, False, id="proj_basic"),
+    pytest.param(8, 8, 96, 24, False, False, id="proj_larger"),
+    pytest.param(4, 4, 32, 16, True, False, id="proj_bias"),
+    pytest.param(8, 8, 96, 24, True, True, id="proj_bias_clip6"),
+    # original MobileNetV2 entries (all bias + clip6):
+    pytest.param(56, 56, 96, 24, True, True, id="proj_56x56_C96_N24"),
+    pytest.param(28, 28, 144, 24, True, True, id="proj_28x28_C144_N24"),
+    pytest.param(28, 28, 192, 32, True, True, id="proj_28x28_C192_N32"),
+    pytest.param(14, 14, 192, 32, True, True, id="proj_14x14_C192_N32"),
+    pytest.param(14, 14, 384, 64, True, True, id="proj_14x14_C384_N64"),
+    pytest.param(14, 14, 576, 96, True, True, id="proj_14x14_C576_N96"),
+    pytest.param(7, 7, 576, 96, True, True, id="proj_7x7_C576_N96"),
+    pytest.param(7, 7, 960, 160, True, True, id="proj_7x7_C960_N160"),
+    pytest.param(7, 7, 960, 320, True, True, id="proj_7x7_C960_N320"),
 ]
 
 
@@ -1005,29 +881,17 @@ class TestProjectionPW1x1:
     Tests verify correct results for all MobileNetV2 projection shapes.
     """
 
-    def test_proj_pw1x1_basic(self):
-        """Simple projection: C=32, H=4, W=4, N=16."""
-        npu_out, ref = compile_and_run(
-            H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "proj_basic", atol=_conv2d_atol(32, 1, 1))
-
-    def test_proj_pw1x1_larger(self):
-        """Larger projection: C=96, H=8, W=8, N=24."""
-        npu_out, ref = compile_and_run(
-            H=8, W=8, C=96, N=24, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "proj_larger", atol=_conv2d_atol(96, 1, 1))
-
-    def test_proj_pw1x1_with_bias(self):
-        """Projection with bias: C=32, H=4, W=4, N=16 + bias."""
-        npu_out, ref = compile_and_run_bias(
-            H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "proj_bias", atol=_conv2d_atol(32, 1, 1))
-
-    def test_proj_pw1x1_with_bias_clip6(self):
-        """Projection with bias + Clip(0,6): C=96, H=8, W=8, N=24."""
-        npu_out, ref = compile_and_run_bias(
-            H=8, W=8, C=96, N=24, kH=1, kW=1, stride=1, relu=True)
-        _assert_close(npu_out, ref, "proj_bias_clip6", atol=_conv2d_atol(96, 1, 1))
+    @pytest.mark.parametrize("H,W,C,N,has_bias,relu", _PROJECTION_SHAPES)
+    def test_projection_shapes(self, H, W, C, N, has_bias, relu):
+        """Projection pw1x1 across various shapes and pipeline variants."""
+        if has_bias:
+            npu_out, ref = compile_and_run_bias(
+                H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=relu)
+        else:
+            npu_out, ref = compile_and_run(
+                H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1)
+        _assert_close(npu_out, ref, f"proj C={C}->N={N}",
+                      atol=conv2d_atol(C, 1, 1))
 
     def test_mode3_register_encoding(self):
         """Verify mode 3 register flags are correctly encoded (no hardware).
@@ -1082,12 +946,6 @@ class TestProjectionPW1x1:
                 assert task.conv_mode == 0, (
                     f"C={C} N={N}: expected conv_mode=0 (default), got {task.conv_mode}")
 
-    @pytest.mark.parametrize("H,W,C,N", _PROJECTION_SHAPES)
-    def test_projection_mobilenet_shapes(self, H, W, C, N):
-        """MobileNetV2 projection layer shapes with bias + Clip(0,6)."""
-        npu_out, ref = compile_and_run_bias(
-            H=H, W=W, C=C, N=N, kH=1, kW=1, stride=1, relu=True)
-        _assert_close(npu_out, ref, f"proj C={C}->N={N}", atol=_conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -1175,7 +1033,7 @@ class TestConvMode3:
         """Expansion layers (N >= C) should still use mode 0."""
         npu_out, ref = compile_and_run(
             H=8, W=8, C=16, N=32, kH=1, kW=1, stride=1)
-        _assert_close(npu_out, ref, "expansion_regression", atol=_conv2d_atol(16, 1, 1))
+        _assert_close(npu_out, ref, "expansion_regression", atol=conv2d_atol(16, 1, 1))
 
 
 if __name__ == '__main__':

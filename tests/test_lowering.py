@@ -72,23 +72,31 @@ class TestLoweringPass:
         assert len(task.inputs) == 2
         assert len(task.outputs) == 1
 
-    def test_elementwise_lowering(self):
+    @pytest.mark.parametrize("op_type,n_inputs", [
+        ("Add", 2), ("Sub", 2), ("Mul", 2),
+        ("Sigmoid", 1), ("Tanh", 1),
+    ])
+    def test_elementwise_lowering(self, op_type, n_inputs):
         """Test lowering elementwise operation."""
-        # Create OpGraph with elementwise op
         graph = OpGraph()
 
         A = Tensor(name="A", shape=(1, 128), dtype="float16")
-        B = Tensor(name="B", shape=(1, 128), dtype="float16")
         C = Tensor(name="C", shape=(1, 128), dtype="float16")
-
         graph.add_tensor(A)
-        graph.add_tensor(B)
         graph.add_tensor(C)
 
-        op = ElementwiseOp(name="add1", op_type="Add", inputs=[A, B], output=C)
-        graph.add_op(op)
+        if n_inputs == 2:
+            B = Tensor(name="B", shape=(1, 128), dtype="float16")
+            graph.add_tensor(B)
+            op = ElementwiseOp(name="ew1", op_type=op_type,
+                               inputs=[A, B], output=C)
+            graph.set_inputs(["A", "B"])
+        else:
+            op = ElementwiseOp(name="ew1", op_type=op_type,
+                               inputs=[A], output=C)
+            graph.set_inputs(["A"])
 
-        graph.set_inputs(["A", "B"])
+        graph.add_op(op)
         graph.set_outputs(["C"])
 
         # Run lowering
@@ -99,9 +107,9 @@ class TestLoweringPass:
         assert len(npu_graph.tasks) == 1
         task = npu_graph.tasks[0]
         assert isinstance(task, AbstractElementwiseTask)
-        assert task.op_name == "add1"
-        assert task.op_type == "Add"
-        assert task.n_inputs == 2
+        assert task.op_name == "ew1"
+        assert task.op_type == op_type
+        assert task.n_inputs == n_inputs
         assert task.shape == (1, 128)
 
     def test_chain_lowering(self):

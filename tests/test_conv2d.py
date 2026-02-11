@@ -13,64 +13,39 @@ Usage:
 import os
 import sys
 import pytest
-import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from npu.runtime import CompiledModel
-from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol, assert_close
-
-
-def compile_and_execute_conv2d(H, W, C, N, kH, kW, stride, relu=False, seed=42):
-    """Compile Mode 6 conv2d, execute on NPU, return (npu_out, ref)."""
-    np.random.seed(seed)
-    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
-    weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
-    ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=relu)
-    graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
-    with CompiledModel(graph, weights={"weight": weights}) as model:
-        out = model(input=inp)
-        npu_out = out["output"]
-    return npu_out, ref
+from tests.conftest import conv2d_atol, assert_close, compile_and_run
 
 
 # ===================================================================
 # Conv2D Mode 6 tests — Executor path
 # ===================================================================
 
+# Mode 6 shape lists, concatenated into _MODE6_SHAPES below.
+
 # Exact trace dimensions: C=3, H=W=32, various kernel/stride/N
-_TRACE_EXACT = [
+_MODE6_SHAPES = [
     pytest.param(32, 32, 3, N, kH, kW, s, id=f"trace_k{kH}x{kW}_s{s}_N{N}")
     for kH, kW, s in [(1, 1, 1), (3, 3, 1), (5, 5, 1), (3, 3, 2)]
     for N in [16, 32]
-]
-
-# Vary N
-_VARY_N = [
+] + [
+    # Vary N
     pytest.param(32, 32, 3, N, 3, 3, 1, id=f"varyN_N{N}")
     for N in [1, 4, 8, 16, 32, 48]
-]
-
-# Vary spatial
-# Note: Mode 6 register formulas were decoded from square H=W=32 traces.
-# Non-square inputs (H != W) may not work correctly due to undecoded
-# register fields in data_size0 / cbuf_con1.
-_VARY_SPATIAL = []
-for H, W in [(8, 8), (16, 16), (16, 8), (24, 24), (32, 32)]:
-    p = pytest.param(H, W, 3, 16, 3, 3, 1, id=f"varySpatial_{H}x{W}")
-    if H != W:
-        p = pytest.param(H, W, 3, 16, 3, 3, 1, id=f"varySpatial_{H}x{W}",
-                         marks=pytest.mark.xfail(reason="Non-square spatial dims not yet decoded"))
-    _VARY_SPATIAL.append(p)
-
-# Vary C (must stay <= 32)
-_VARY_C = [
+] + [
+    # Vary spatial (non-square xfail: register formulas decoded from square traces)
+    pytest.param(H, W, 3, 16, 3, 3, 1, id=f"varySpatial_{H}x{W}",
+                 **({} if H == W else
+                    {"marks": pytest.mark.xfail(reason="Non-square spatial dims not yet decoded")}))
+    for H, W in [(8, 8), (16, 16), (16, 8), (24, 24), (32, 32)]
+] + [
+    # Vary C (must stay <= 32)
     pytest.param(32, 32, C, 16, 3, 3, 1, id=f"varyC_C{C}")
     for C in [1, 3, 8, 16, 32]
-]
-
-# Kernel x stride cross-product
-_KERNEL_STRIDE = [
+] + [
+    # Kernel x stride cross-product
     pytest.param(32, 32, 3, 16, kH, kW, s, id=f"ks_k{kH}x{kW}_s{s}")
     for kH, kW in [(1, 1), (3, 3), (5, 5), (7, 7)]
     for s in [1, 2]
@@ -82,39 +57,11 @@ _KERNEL_STRIDE = [
 class TestConv2DMode6:
     """Conv2D Mode 6 tests through the compiler stack."""
 
-    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _TRACE_EXACT)
-    def test_trace_exact(self, H, W, C, N, kH, kW, stride):
-        """Exact RKNN trace dims: C=3, H=W=32."""
-        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert_close(npu_out, ref, f"trace k{kH}x{kW} s{stride} N{N}",
-                     atol=conv2d_atol(C, kH, kW))
-
-    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _VARY_N)
-    def test_vary_N(self, H, W, C, N, kH, kW, stride):
-        """Vary output channels."""
-        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert_close(npu_out, ref, f"varyN N={N}",
-                     atol=conv2d_atol(C, kH, kW))
-
-    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _VARY_SPATIAL)
-    def test_vary_spatial(self, H, W, C, N, kH, kW, stride):
-        """Vary H, W with trace C and kernel."""
-        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert_close(npu_out, ref, f"varySpatial {H}x{W}",
-                     atol=conv2d_atol(C, kH, kW))
-
-    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _VARY_C)
-    def test_vary_C(self, H, W, C, N, kH, kW, stride):
-        """Vary C (must stay <= 32)."""
-        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert_close(npu_out, ref, f"varyC C={C}",
-                     atol=conv2d_atol(C, kH, kW))
-
-    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _KERNEL_STRIDE)
-    def test_kernel_stride_cross(self, H, W, C, N, kH, kW, stride):
-        """Kernel x stride cross-product."""
-        npu_out, ref = compile_and_execute_conv2d(H, W, C, N, kH, kW, stride)
-        assert_close(npu_out, ref, f"ks k{kH}x{kW} s{stride}",
+    @pytest.mark.parametrize("H,W,C,N,kH,kW,stride", _MODE6_SHAPES)
+    def test_mode6(self, H, W, C, N, kH, kW, stride):
+        npu_out, ref = compile_and_run(H, W, C, N, kH, kW, stride, mode=6)
+        assert_close(npu_out, ref,
+                     f"mode6 {H}x{W} C{C} N{N} k{kH}x{kW} s{stride}",
                      atol=conv2d_atol(C, kH, kW))
 
 
@@ -137,16 +84,9 @@ class TestConv2DCompiledModel:
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride,relu", _COMPILED_CONV2D)
     def test_conv2d(self, H, W, C, N, kH, kW, stride, relu):
-        np.random.seed(42)
-        inp = (np.random.randn(H, W, C).astype(np.float32) * 0.5)
-        weights = (np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1)
-        ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=relu)
-
-        graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
-        with CompiledModel(graph, weights={"weight": weights}) as model:
-            out = model(input=inp)
-            assert_close(out["output"], ref, f"cm k{kH}x{kW} s{stride} N{N}",
-                           atol=conv2d_atol(C, kH, kW))
+        npu_out, ref = compile_and_run(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
+        assert_close(npu_out, ref, f"cm k{kH}x{kW} s{stride} N{N}",
+                     atol=conv2d_atol(C, kH, kW))
 
 
 if __name__ == '__main__':

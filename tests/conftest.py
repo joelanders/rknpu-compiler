@@ -115,6 +115,21 @@ def compile_and_execute(graph, inputs):
         return False, None, f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
 
 
+def lower_graph(graph):
+    """Lower an OpGraph to NPU graph."""
+    from npu.lowering import LoweringPass
+    return LoweringPass(default_precision="float16").run(graph)
+
+
+def build_plan(npu_graph):
+    """Allocate and build execution plan from a lowered NPU graph."""
+    from npu.npu import Allocator, RegCmdGenerator
+    from npu.runtime import ExecPlanBuilder
+    Allocator(base_addr=0x10000000).allocate(npu_graph)
+    return ExecPlanBuilder(base_addr=0x10000000).build(
+        npu_graph, RegCmdGenerator(base_addr=0x10000000))
+
+
 # ---------------------------------------------------------------------------
 # Graph builders
 # ---------------------------------------------------------------------------
@@ -288,3 +303,110 @@ def conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride,
         ref += residual.astype(np.float16).astype(np.float32)
 
     return ref
+
+
+def conv2d_depthwise_ref(inp, weight, bias=None, stride=1,
+                          pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
+                          relu=False, clip_max=0.0):
+    """CPU reference depthwise conv2d.
+
+    Args:
+        inp: [H, W, C] input
+        weight: [C, 1, kH, kW] depthwise kernel
+        bias: optional [C] per-channel bias (FP32)
+        stride: spatial stride
+        pad_top, pad_bottom, pad_left, pad_right: per-side padding
+        relu: apply ReLU
+        clip_max: 0=no clip, 6.0=Clip(0,6)
+
+    Returns:
+        [H_out, W_out, C] output (FP32)
+    """
+    inp16 = inp.astype(np.float16).astype(np.float32)
+    w16 = weight.astype(np.float16).astype(np.float32)
+    C = inp.shape[2]
+    kH, kW = weight.shape[2], weight.shape[3]
+
+    if pad_top or pad_bottom or pad_left or pad_right:
+        inp16 = np.pad(inp16,
+                       ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+                       mode='constant', constant_values=0)
+
+    H_padded, W_padded = inp16.shape[0], inp16.shape[1]
+    H_out = (H_padded - kH) // stride + 1
+    W_out = (W_padded - kW) // stride + 1
+    output = np.zeros((H_out, W_out, C), dtype=np.float32)
+
+    for h in range(H_out):
+        for w in range(W_out):
+            for c in range(C):
+                window = inp16[h*stride:h*stride+kH, w*stride:w*stride+kW, c]
+                output[h, w, c] = np.sum(window * w16[c, 0])
+
+    if bias is not None:
+        output += bias.astype(np.float32).reshape(1, 1, -1)
+
+    if relu or clip_max > 0:
+        output = np.maximum(output, 0)
+    if clip_max > 0:
+        output = np.minimum(output, clip_max)
+
+    return output
+
+
+def compile_and_run(H, W, C, N, kH, kW, stride, padding="valid",
+                    relu=False, has_bias=False, has_residual=False,
+                    groups=1, seed=42, mode=0):
+    """Compile conv2d graph, execute on NPU, return (npu_out, ref)."""
+    from npu.runtime import CompiledModel
+
+    np.random.seed(seed)
+    C_per_group = C // groups
+    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
+    weights = np.random.randn(N, C_per_group, kH, kW).astype(np.float32) * 0.1
+
+    pt, pb, pl, pr = compute_conv2d_padding(H, W, kH, kW, stride, padding)
+
+    # Generate residual before bias to preserve random sequence from
+    # the original compile_and_run_residual function.
+    residual = None
+    model_inputs = {"input": inp}
+    if has_residual:
+        if padding == "same":
+            H_out = (H + stride - 1) // stride
+            W_out = (W + stride - 1) // stride
+        else:
+            H_out = (H - kH) // stride + 1
+            W_out = (W - kW) // stride + 1
+        residual = np.random.randn(H_out, W_out, N).astype(np.float32) * 0.3
+        model_inputs["residual"] = residual
+
+    bias = None
+    weight_dict = {"weight": weights}
+    if has_bias:
+        bias = np.random.randn(N).astype(np.float32) * 0.5
+        weight_dict["bias"] = bias
+
+    clip_max = 6.0 if relu else 0.0
+
+    # Compute reference
+    if groups > 1:
+        ref = conv2d_depthwise_ref(
+            inp, weights, bias=bias, stride=stride,
+            pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
+            relu=relu, clip_max=clip_max)
+    else:
+        ref = conv2d_ref(
+            inp, weights, H, W, C, N, kH, kW, stride,
+            pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
+            relu=relu, clip_max=clip_max,
+            bias=bias, residual=residual)
+
+    graph = conv2d_graph(H, W, C, N, kH, kW, stride, padding=padding,
+                         relu=relu, mode=mode, bias=has_bias,
+                         residual=has_residual, groups=groups)
+    with CompiledModel(graph, weights=weight_dict) as model:
+        out = model(**model_inputs)
+        npu_out = out["output"]
+
+    return npu_out, ref

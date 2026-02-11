@@ -19,73 +19,16 @@ Usage:
 
 import os
 import sys
-import math
 import pytest
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from npu.lowering import LoweringPass
-from npu.npu import Allocator, RegCmdGenerator
-from npu.runtime import ExecPlanBuilder, Executor, CompiledModel
-from tests.conftest import conv2d_ref, conv2d_graph, conv2d_atol, compute_conv2d_padding, assert_close
-
-
-def compile_and_run(H, W, C, N, kH, kW, stride, padding="valid",
-                    relu=False, has_bias=False, has_residual=False,
-                    groups=1, seed=42, mode=0):
-    """Compile conv2d graph, execute on NPU, return (npu_out, ref)."""
-    np.random.seed(seed)
-    C_per_group = C // groups
-    inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
-    weights = np.random.randn(N, C_per_group, kH, kW).astype(np.float32) * 0.1
-
-    pt, pb, pl, pr = compute_conv2d_padding(H, W, kH, kW, stride, padding)
-
-    # Generate residual before bias to preserve random sequence from
-    # the original compile_and_run_residual function.
-    residual = None
-    model_inputs = {"input": inp}
-    if has_residual:
-        if padding == "same":
-            H_out = (H + stride - 1) // stride
-            W_out = (W + stride - 1) // stride
-        else:
-            H_out = (H - kH) // stride + 1
-            W_out = (W - kW) // stride + 1
-        residual = np.random.randn(H_out, W_out, N).astype(np.float32) * 0.3
-        model_inputs["residual"] = residual
-
-    bias = None
-    weight_dict = {"weight": weights}
-    if has_bias:
-        bias = np.random.randn(N).astype(np.float32) * 0.5
-        weight_dict["bias"] = bias
-
-    clip_max = 6.0 if relu else 0.0
-
-    # Compute reference
-    if groups > 1:
-        ref = conv2d_depthwise_ref(
-            inp, weights, bias=bias, stride=stride,
-            pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
-            relu=relu, clip_max=clip_max)
-    else:
-        ref = conv2d_ref(
-            inp, weights, H, W, C, N, kH, kW, stride,
-            pad_top=pt, pad_bottom=pb, pad_left=pl, pad_right=pr,
-            relu=relu, clip_max=clip_max,
-            bias=bias, residual=residual)
-
-    graph = conv2d_graph(H, W, C, N, kH, kW, stride, padding=padding,
-                         relu=relu, mode=mode, bias=has_bias,
-                         residual=has_residual, groups=groups)
-    with CompiledModel(graph, weights=weight_dict) as model:
-        out = model(**model_inputs)
-        npu_out = out["output"]
-
-    return npu_out, ref
-
+from npu.runtime import CompiledModel
+from tests.conftest import (
+    conv2d_ref, conv2d_graph, conv2d_atol, assert_close,
+    compile_and_run, compile_and_execute, lower_graph, build_plan,
+)
 
 
 # ===================================================================
@@ -259,15 +202,9 @@ class TestConvMode0Executor:
         ref = conv2d_ref(inp, weights, H, W, C, N, 1, 1, 1)
 
         graph = conv2d_graph(H, W, C, N, 1, 1, 1, mode=0)
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
-        result = Executor().execute(plan, synchronous=True,
-                                    inputs={"input": inp, "weight": weights})
-        assert result.success, f"Executor failed: {result.error}"
-        npu_out = result.output_data.get("output")
-        assert_close(npu_out, ref, "pw_executor", atol=conv2d_atol(C, 1, 1))
+        ok, out, err = compile_and_execute(graph, {"input": inp, "weight": weights})
+        assert ok, f"Executor failed: {err}"
+        assert_close(out["output"], ref, "pw_executor", atol=conv2d_atol(C, 1, 1))
 
 
 # ===================================================================
@@ -348,10 +285,8 @@ class TestMobileNetV2Layers:
     def test_task_structure(self, layer_idx, onnx_name, H, W, C, N, num_tasks):
         """Verify task structure: all tasks use 130-regcmd bias template."""
         graph = conv2d_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True, bias=True)
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+        npu_graph = lower_graph(graph)
+        plan = build_plan(npu_graph)
 
         assert len(plan.tasks) >= 1, f"{onnx_name}: no tasks generated"
         for i, task in enumerate(plan.tasks):
@@ -371,10 +306,8 @@ class TestMobileNetV2Layers:
         official INT8 trace because the bias mechanism is data-format agnostic.
         """
         graph = conv2d_graph(H, W, C, N, kH=1, kW=1, stride=1, relu=True, bias=True)
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+        npu_graph = lower_graph(graph)
+        plan = build_plan(npu_graph)
 
         # Check first task's registers against trace
         reg_map = _extract_regcmd_map(plan.tasks[0])
@@ -429,10 +362,8 @@ class TestConvMode0Residual:
         """Verify DPU_EW_CFG and RDMA_5034 register values for fused residual."""
         graph = conv2d_graph(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, bias=True, residual=True, relu=True)
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+        npu_graph = lower_graph(graph)
+        plan = build_plan(npu_graph)
 
         assert len(plan.tasks) >= 1
         reg_map = _extract_regcmd_map(plan.tasks[0])
@@ -490,55 +421,6 @@ class TestConvMode0MTiling:
 # ===================================================================
 # Phase 9: Depthwise 3x3 convolution (groups=C)
 # ===================================================================
-
-def conv2d_depthwise_ref(inp, weight, bias=None, stride=1,
-                          pad_top=0, pad_bottom=0, pad_left=0, pad_right=0,
-                          relu=False, clip_max=0.0):
-    """CPU reference depthwise conv2d.
-
-    Args:
-        inp: [H, W, C] input
-        weight: [C, 1, kH, kW] depthwise kernel
-        bias: optional [C] per-channel bias (FP32)
-        stride: spatial stride
-        pad_top, pad_bottom, pad_left, pad_right: per-side padding
-        relu: apply ReLU
-        clip_max: 0=no clip, 6.0=Clip(0,6)
-
-    Returns:
-        [H_out, W_out, C] output (FP32)
-    """
-    inp16 = inp.astype(np.float16).astype(np.float32)
-    w16 = weight.astype(np.float16).astype(np.float32)
-    C = inp.shape[2]
-    kH, kW = weight.shape[2], weight.shape[3]
-
-    if pad_top or pad_bottom or pad_left or pad_right:
-        inp16 = np.pad(inp16,
-                       ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
-                       mode='constant', constant_values=0)
-
-    H_padded, W_padded = inp16.shape[0], inp16.shape[1]
-    H_out = (H_padded - kH) // stride + 1
-    W_out = (W_padded - kW) // stride + 1
-    output = np.zeros((H_out, W_out, C), dtype=np.float32)
-
-    for h in range(H_out):
-        for w in range(W_out):
-            for c in range(C):
-                window = inp16[h*stride:h*stride+kH, w*stride:w*stride+kW, c]
-                output[h, w, c] = np.sum(window * w16[c, 0])
-
-    if bias is not None:
-        output += bias.astype(np.float32).reshape(1, 1, -1)
-
-    if relu or clip_max > 0:
-        output = np.maximum(output, 0)
-    if clip_max > 0:
-        output = np.minimum(output, clip_max)
-
-    return output
-
 
 _DW_SHAPES = [
     pytest.param(14, 14, 192, 1, id="dw_C192_14x14"),
@@ -632,15 +514,13 @@ class TestProjectionPW1x1:
         disabled (FP16 mode 3 not supported on this hardware).
         """
         graph = conv2d_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1, bias=True)
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
+        npu_graph = lower_graph(graph)
 
         # Force conv_mode=3 on the task
         for task in npu_graph.tasks:
             task.conv_mode = 3
 
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+        plan = build_plan(npu_graph)
 
         reg_map = _extract_regcmd_map(plan.tasks[0])
 
@@ -673,7 +553,7 @@ class TestProjectionPW1x1:
         # Both projection (N < C) and expansion (N >= C) should use mode 0
         for C, N in [(32, 16), (96, 24), (16, 96), (24, 144)]:
             graph = conv2d_graph(H=8, W=8, C=C, N=N, kH=1, kW=1, stride=1, bias=True)
-            npu_graph = LoweringPass(default_precision="float16").run(graph)
+            npu_graph = lower_graph(graph)
             for task in npu_graph.tasks:
                 assert task.conv_mode == 0, (
                     f"C={C} N={N}: expected conv_mode=0 (default), got {task.conv_mode}")
@@ -712,15 +592,13 @@ class TestConvMode3:
     def test_mode3_register_encoding(self):
         """Verify mode 3 register flags are correctly encoded (no hardware)."""
         graph = conv2d_graph(H=4, W=4, C=32, N=16, kH=1, kW=1, stride=1, bias=True)
-        npu_graph = LoweringPass(default_precision="float16").run(graph)
+        npu_graph = lower_graph(graph)
 
         # Force mode 3 on all tasks
         for task in npu_graph.tasks:
             task.conv_mode = 3
 
-        Allocator(base_addr=0x10000000).allocate(npu_graph)
-        plan = ExecPlanBuilder(base_addr=0x10000000).build(
-            npu_graph, RegCmdGenerator(base_addr=0x10000000))
+        plan = build_plan(npu_graph)
 
         reg_map = _extract_regcmd_map(plan.tasks[0])
 

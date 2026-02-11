@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from npu.runtime import CompiledModel
 from tests.conftest import (
     randn_fp16, assert_close, compile_and_execute, matmul_graph, mlp_graph,
-    conv2d_graph, conv2d_ref, elementwise_graph,
+    conv2d_graph, conv2d_ref, conv2d_atol, elementwise_graph,
 )
 
 
@@ -312,26 +312,17 @@ class TestConv2D:
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride,relu", _CONV2D_CORE)
     def test_conv2d(self, H, W, C, N, kH, kW, stride, relu):
-        import math
         seed = H + W + C + N
         np.random.seed(seed)
-        inp = (np.random.randn(H, W, C).astype(np.float32) * 0.5)
-        weights = (np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1)
+        inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
+        weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
         ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=relu)
         graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
-        ok, out, err = compile_and_execute(graph,
-                                            {"input": inp, "weight": weights})
+        ok, out, err = compile_and_execute(graph, {"input": inp, "weight": weights})
         assert ok, err
-        npu_out = out["output"]
-        assert npu_out is not None, "no output"
-        diff = np.abs(npu_out - ref)
-        max_diff = float(np.max(diff))
-        atol = max(1.0, 0.4 * math.sqrt(C * kH * kW))
-        assert max_diff < atol, (
-            f"max_diff={max_diff:.4f} (atol={atol:.2f}), "
-            f"ref=[{ref.min():.4f},{ref.max():.4f}], "
-            f"out=[{npu_out.min():.4f},{npu_out.max():.4f}]"
-        )
+        assert_close(out["output"], ref,
+                     f"conv {H}x{W} C{C} N{N} k{kH}x{kW} s{stride}",
+                     atol=conv2d_atol(C, kH, kW))
 
 
 if __name__ == '__main__':

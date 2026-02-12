@@ -1609,131 +1609,117 @@ def gen_conv_fp16_mode6(ops, M, K, N, input_dma, weights_dma, output_dma,
     cbuf_con1 = W_in * (W_in - stride + 1)
 
     # CNA registers
-    ops[0] = npuop(OP_REG_CNA, 0x000000b1, 0x1040)           # CBUF_CON0
-    ops[1] = npuop(OP_REG_CNA, 0x00000000, 0x1104)           # DCOMP_REGNUM
-    ops[2] = npuop(OP_REG_CNA, 0x00000000, 0x1100)           # DCOMP_CTRL
-    ops[3] = npuop(OP_REG_CNA, 0x6000a120, 0x100c)           # CONV_CON1 (constant for C_aligned=32)
-    ops[4] = npuop(OP_REG_DPU, 0x0000000e, 0x4004)           # DPU S_POINTER
-    ops[5] = npuop(OP_REG_DPU_RDMA, 0x0000000e, 0x5004)      # DPU_RDMA S_POINTER
-    ops[6] = npuop(OP_REG_CNA, 0x6000a120, 0x100c)           # CONV_CON1 repeat
-    ops[7] = npuop(OP_REG_CNA, conv_con2, 0x1010)            # CONV_CON2
-    ops[8] = npuop(OP_REG_CNA, conv_con3, 0x1014)            # CONV_CON3
-    ops[9] = npuop(OP_REG_CNA, data_size0, 0x1020)           # DATA_SIZE0
-    ops[10] = npuop(OP_REG_CNA, 0x00020008, 0x1024)          # DATA_SIZE1 (constant for C_aligned=32)
-    ops[11] = npuop(OP_REG_CNA, H_out, 0x1028)               # DATA_SIZE2
-    ops[12] = npuop(OP_REG_CNA, M, 0x102c)                   # DATA_SIZE3
-    ops[13] = npuop(OP_REG_CNA, N * K // 2, 0x1030)          # WEIGHT_SIZE0
-    ops[14] = npuop(OP_REG_CNA, K // 2, 0x1034)              # WEIGHT_SIZE1
-    ops[15] = npuop(OP_REG_CNA, (kH << 24) | (kW << 16) | N, 0x1038)  # WEIGHT_SIZE2
-    ops[16] = npuop(OP_REG_CNA, 0x000000b1, 0x1040)          # CBUF_CON0 repeat
-    ops[17] = npuop(OP_REG_CNA, cbuf_con1, 0x1044)           # CBUF_CON1
-    ops[18] = npuop(OP_REG_CNA, 0x0000000b, 0x104c)          # CVT_CON0
-    ops[19] = npuop(OP_REG_CNA, 0x00010000, 0x1050)
-    ops[20] = npuop(OP_REG_CNA, 0x00010000, 0x1054)
-    ops[21] = npuop(OP_REG_CNA, 0x00010000, 0x1058)
-    ops[22] = npuop(OP_REG_CNA, 0x00010000, 0x105c)
-    ops[23] = npuop(OP_REG_CNA, 0x00000000, 0x1060)
-    ops[24] = npuop(OP_REG_CNA, 0x00000000, 0x1064)
-    ops[25] = npuop(OP_REG_CNA, 0x00000000, 0x1068)
-    ops[26] = npuop(OP_REG_CNA, input_dma & 0xFFFFFFFF, 0x1070)   # FEATURE_DATA_ADDR
-    ops[27] = npuop(OP_REG_CNA, 0x00000000, 0x1074)
-    ops[28] = npuop(OP_REG_CNA, 0x000f000f, 0x1078)
-    ops[29] = npuop(OP_REG_CNA, 0x00000020, 0x107c)
-    ops[30] = npuop(OP_REG_CNA, 0x000003e0, 0x1080)
-    ops[31] = npuop(OP_REG_CNA, data_size0, 0x1084)          # mirrors DATA_SIZE0
-    ops[32] = npuop(OP_REG_CNA, 0x00000008, 0x1088)
-    ops[33] = npuop(OP_REG_CNA, 0x00000000, 0x1100)          # DCOMP_CTRL repeat
-    ops[34] = npuop(OP_REG_CNA, 0x00000000, 0x1104)          # DCOMP_REGNUM repeat
-    ops[35] = npuop(OP_REG_CNA, weights_dma & 0xFFFFFFFF, 0x1110)  # WEIGHT_ADDR
+    ops[0] = npuop(OP_REG_CNA, 0xB1, CNA_CBUF_CON0)                  # trace-frozen
+    ops[1] = npuop(OP_REG_CNA, 0, CNA_DCOMP_REGNUM)
+    ops[2] = npuop(OP_REG_CNA, 0, CNA_DCOMP_CTRL)
+    ops[3] = npuop(OP_REG_CNA, 0x6000A120, CNA_CONV_CON1)            # lower bits: C=32, mode=0; upper 0x6000 from trace
+    ops[4] = npuop(OP_REG_DPU, 0x0E, DPU_S_POINTER)
+    ops[5] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER)
+    ops[6] = npuop(OP_REG_CNA, 0x6000A120, CNA_CONV_CON1)            # repeat
+    ops[7] = npuop(OP_REG_CNA, conv_con2, CNA_CONV_CON2)
+    ops[8] = npuop(OP_REG_CNA, conv_con3, CNA_CONV_CON3)
+    ops[9] = npuop(OP_REG_CNA, data_size0, CNA_DATA_SIZE0)
+    ops[10] = npuop(OP_REG_CNA, 0x00020008, CNA_DATA_SIZE1)           # constant for C_aligned=32
+    ops[11] = npuop(OP_REG_CNA, H_out, CNA_DATA_SIZE2)
+    ops[12] = npuop(OP_REG_CNA, M, CNA_DATA_SIZE3)
+    ops[13] = npuop(OP_REG_CNA, N * K // 2, CNA_WEIGHT_SIZE0)
+    ops[14] = npuop(OP_REG_CNA, K // 2, CNA_WEIGHT_SIZE1)
+    ops[15] = npuop(OP_REG_CNA, (kH << 24) | (kW << 16) | N, CNA_WEIGHT_SIZE2)
+    ops[16] = npuop(OP_REG_CNA, 0xB1, CNA_CBUF_CON0)                 # repeat
+    ops[17] = npuop(OP_REG_CNA, cbuf_con1, CNA_CBUF_CON1)
+    ops[18] = npuop(OP_REG_CNA, 0x0B, CNA_CVT_CON0)                  # data_sign=1, cvt_type=1, cvt_bypass=1
+    ops[19] = npuop(OP_REG_CNA, 0x00010000, CNA_CVT_CON1)             # scale=1, offset=0
+    ops[20] = npuop(OP_REG_CNA, 0x00010000, CNA_CVT_CON2)
+    ops[21] = npuop(OP_REG_CNA, 0x00010000, CNA_CVT_CON3)
+    ops[22] = npuop(OP_REG_CNA, 0x00010000, CNA_CVT_CON4)
+    ops[23] = npuop(OP_REG_CNA, 0, CNA_FC_CON0)
+    ops[24] = npuop(OP_REG_CNA, 0, CNA_FC_CON1)
+    ops[25] = npuop(OP_REG_CNA, 0, CNA_PAD_CON0)                     # no padding for mode 6
+    ops[26] = npuop(OP_REG_CNA, input_dma & 0xFFFFFFFF, CNA_FEATURE_DATA_ADDR)
+    ops[27] = npuop(OP_REG_CNA, 0, CNA_FC_CON2)
+    ops[28] = npuop(OP_REG_CNA, 0x000F000F, CNA_DMA_CON0)            # burst_len=15
+    ops[29] = npuop(OP_REG_CNA, 0x20, CNA_DMA_CON1)                  # trace-frozen: line stride
+    ops[30] = npuop(OP_REG_CNA, 0x3E0, CNA_DMA_CON2)                 # trace-frozen: surf stride
+    ops[31] = npuop(OP_REG_CNA, data_size0, CNA_FC_DATA_SIZE0)        # mirrors DATA_SIZE0
+    ops[32] = npuop(OP_REG_CNA, 0x08, CNA_FC_DATA_SIZE1)              # trace-frozen: channel=8
+    ops[33] = npuop(OP_REG_CNA, 0, CNA_DCOMP_CTRL)                    # repeat
+    ops[34] = npuop(OP_REG_CNA, 0, CNA_DCOMP_REGNUM)                  # repeat
+    ops[35] = npuop(OP_REG_CNA, weights_dma & 0xFFFFFFFF, CNA_DCOMP_ADDR0)
     for i in range(36, 52):
-        ops[i] = npuop(OP_REG_CNA, 0x00000000, 0x1140 + (i - 36) * 4)
-    ops[52] = npuop(OP_REG_CNA, 0x00000000, 0x1180)
-    ops[53] = npuop(OP_REG_CNA, 0x00000000, 0x1184)
+        ops[i] = npuop(OP_REG_CNA, 0, CNA_DCOMP_AMOUNT + (i - 36) * 4)
+    ops[52] = npuop(OP_REG_CNA, 0, CNA_CVT_CON5)
+    ops[53] = npuop(OP_REG_CNA, 0, CNA_PAD_CON1)
 
     # CORE registers
-    ops[54] = npuop(OP_REG_CORE, 0x00000200, 0x3010)
-    ops[55] = npuop(OP_REG_CORE, ((H_out - 1) << 16) | (H_out - 1), 0x3014)
-    ops[56] = npuop(OP_REG_CORE, N_aligned - 1, 0x3018)
-    ops[57] = npuop(OP_REG_CORE, 0x00000000, 0x301c)
-    ops[58] = npuop(OP_REG_CORE, 0x00000000, 0x3030)
+    ops[54] = npuop(OP_REG_CORE, 0x200, CORE_MISC_CFG)                # trace-frozen: mode 6 core config
+    ops[55] = npuop(OP_REG_CORE, ((H_out - 1) << 16) | (H_out - 1), CORE_DATAOUT_SIZE_0)
+    ops[56] = npuop(OP_REG_CORE, N_aligned - 1, CORE_DATAOUT_SIZE_1)
+    ops[57] = npuop(OP_REG_CORE, 0, CORE_CLIP_TRUNCATE)
+    ops[58] = npuop(OP_REG_CORE, 0, CORE_3030)
 
     # DPU registers
-    ops[59] = npuop(OP_REG_DPU, 0x000001e4, 0x400c)
-    ops[60] = npuop(OP_REG_DPU, 0x48000002, 0x4010)
-    ops[61] = npuop(OP_REG_DPU, 0x00000000, 0x4014)
-    ops[62] = npuop(OP_REG_DPU, output_dma & 0xFFFFFFFF, 0x4020)  # DPU_DST_BASE_ADD
-    ops[63] = npuop(OP_REG_DPU, M_padded * 16, 0x4024)       # DPU output stride
-    ops[64] = npuop(OP_REG_DPU, W_out - 1, 0x4030)           # COL_O_THD
-    ops[65] = npuop(OP_REG_DPU, H_out - 1, 0x4034)           # ROW_O_THD
-    ops[66] = npuop(OP_REG_DPU, 0x00000000, 0x4038)
-    ops[67] = npuop(OP_REG_DPU, ((N - 1) << 16) | (N_aligned - 1), 0x403c)
+    ops[59] = npuop(OP_REG_DPU, 0x1E4, DPU_FEATURE_MODE_CFG)         # conv_mode=0, flying=1, output_mode=2, fp16
+    ops[60] = npuop(OP_REG_DPU, 0x48000002, DPU_DATA_FORMAT)          # FP16 output format
+    ops[61] = npuop(OP_REG_DPU, 0, DPU_OFFSET_PEND)
+    ops[62] = npuop(OP_REG_DPU, output_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD)
+    ops[63] = npuop(OP_REG_DPU, M_padded * 16, DPU_DST_SURF_STRIDE)
+    ops[64] = npuop(OP_REG_DPU, W_out - 1, DPU_DATA_CUBE_WIDTH)
+    ops[65] = npuop(OP_REG_DPU, H_out - 1, DPU_DATA_CUBE_HEIGHT)
+    ops[66] = npuop(OP_REG_DPU, 0, DPU_DATA_CUBE_NOTCH)
+    ops[67] = npuop(OP_REG_DPU, ((N - 1) << 16) | (N_aligned - 1), DPU_DATA_CUBE_CHANNEL)
 
     # BS config — ReLU fusion
     if relu:
-        ops[68] = npuop(OP_REG_DPU, 0x00020110, 0x4040)     # BS active, ReLU enabled
+        ops[68] = npuop(OP_REG_DPU, 0x00020110, DPU_BS_CFG)          # BS active + ReLU
     else:
-        ops[68] = npuop(OP_REG_DPU, 0x00020150, 0x4040)     # BS bypassed
+        ops[68] = npuop(OP_REG_DPU, 0x00020150, DPU_BS_CFG)          # BS bypassed
 
-    ops[69] = npuop(OP_REG_DPU, 0x00000000, 0x4044)
-    ops[70] = npuop(OP_REG_DPU, 0x00000000, 0x4048)
-    ops[71] = npuop(OP_REG_DPU, 0x00000000, 0x404c)
-    ops[72] = npuop(OP_REG_DPU, 0x00000126, 0x4050)
-    ops[73] = npuop(OP_REG_DPU, 0x00000000, 0x4054)
-    ops[74] = npuop(OP_REG_DPU, N_aligned - 1, 0x4058)
-    ops[75] = npuop(OP_REG_DPU, ((H_out - 1) << 16) | (H_out - 1), 0x405c)
-    ops[76] = npuop(OP_REG_DPU, 0x00000053, 0x4060)
-    ops[77] = npuop(OP_REG_DPU, 0x00000000, 0x4064)
-    ops[78] = npuop(OP_REG_DPU, 0x00000000, 0x4068)
-    ops[79] = npuop(OP_REG_DPU, 0x00000000, 0x406c)
-    ops[80] = npuop(OP_REG_DPU, 0x00000383, 0x4070)
-    ops[81] = npuop(OP_REG_DPU, 0x00000000, 0x4074)
-    ops[82] = npuop(OP_REG_DPU, 0x00000001, 0x4078)
-    ops[83] = npuop(OP_REG_DPU, 0x00000000, 0x407c)
-    ops[84] = npuop(OP_REG_DPU, 0x00000000, 0x4080)
-    ops[85] = npuop(OP_REG_DPU, 0x00010001, 0x4084)          # fp32tofp16_en=1, scale=1
-    ops[86] = npuop(OP_REG_DPU, 0x00000000, 0x4088)
-    ops[87] = npuop(OP_REG_DPU, 0x00000000, 0x4090)
-    ops[88] = npuop(OP_REG_DPU, 0x00000000, 0x4094)
-    ops[89] = npuop(OP_REG_DPU, 0x00000000, 0x4098)
-    ops[90] = npuop(OP_REG_DPU, 0x00000000, 0x409c)
-    ops[91] = npuop(OP_REG_DPU, 0x00000000, 0x40a0)
-    ops[92] = npuop(OP_REG_DPU, 0x00000000, 0x40a4)
-    ops[93] = npuop(OP_REG_DPU, 0x00000000, 0x40a8)
-    ops[94] = npuop(OP_REG_DPU, 0x00000000, 0x40ac)
-    ops[95] = npuop(OP_REG_DPU, M_padded * 32, 0x40c0)      # C_aligned=32
-    ops[96] = npuop(OP_REG_DPU, 0x00000000, 0x40c4)
-    ops[97] = npuop(OP_REG_DPU, 0x00000000, 0x4100)
-    ops[98] = npuop(OP_REG_DPU, 0x00000000, 0x4104)
-    ops[99] = npuop(OP_REG_DPU, 0x00000000, 0x4108)
-    ops[100] = npuop(OP_REG_DPU, 0x00000000, 0x410c)
-    ops[101] = npuop(OP_REG_DPU, 0x00000000, 0x4110)
-    ops[102] = npuop(OP_REG_DPU, 0x00000000, 0x4114)
-    ops[103] = npuop(OP_REG_DPU, 0x00000000, 0x4118)
-    ops[104] = npuop(OP_REG_DPU, 0x00000000, 0x411c)
-    ops[105] = npuop(OP_REG_DPU, 0x00000000, 0x4120)
-    ops[106] = npuop(OP_REG_DPU, 0x00000000, 0x4124)
-    ops[107] = npuop(OP_REG_DPU, 0x00000000, 0x4128)
-    ops[108] = npuop(OP_REG_DPU, 0x00000000, 0x412c)
+    ops[69] = npuop(OP_REG_DPU, 0, DPU_BS_ALU_CFG)
+    ops[70] = npuop(OP_REG_DPU, 0, DPU_BS_MUL_CFG)
+    ops[71] = npuop(OP_REG_DPU, 0, DPU_BS_RELUX_CMP)
+    ops[72] = npuop(OP_REG_DPU, 0x126, DPU_BS_OW_CFG)                # trace-frozen: size_e + od_bypass
+    ops[73] = npuop(OP_REG_DPU, 0, DPU_BS_OW_OP)
+    ops[74] = npuop(OP_REG_DPU, N_aligned - 1, DPU_WDMA_SIZE_0)
+    ops[75] = npuop(OP_REG_DPU, ((H_out - 1) << 16) | (H_out - 1), DPU_WDMA_SIZE_1)
+    ops[76] = npuop(OP_REG_DPU, 0x53, DPU_BN_CFG)                    # BN bypassed
+    ops[77] = npuop(OP_REG_DPU, 0, DPU_BN_ALU_CFG)
+    ops[78] = npuop(OP_REG_DPU, 0, DPU_BN_MUL_CFG)
+    ops[79] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP)
+    ops[80] = npuop(OP_REG_DPU, 0x383, DPU_EW_CFG)                   # EW bypassed
+    ops[81] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET)
+    ops[82] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE)
+    ops[83] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP)
+    ops[84] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_OFFSET)
+    ops[85] = npuop(OP_REG_DPU, 0x00010001, DPU_OUT_CVT_SCALE)       # fp32tofp16_en=1, scale=1
+    ops[86] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_SHIFT)
+    # EW operand values (all zero)
+    for i, reg in enumerate(range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4)):
+        ops[87 + i] = npuop(OP_REG_DPU, 0, reg)
+    ops[95] = npuop(OP_REG_DPU, M_padded * 32, DPU_SURFACE_ADD)      # C_aligned=32
+    ops[96] = npuop(OP_REG_DPU, 0, DPU_40C4)
+    # LUT configuration (all zero)
+    for i, reg in enumerate(_LUT_REGS):
+        ops[97 + i] = npuop(OP_REG_DPU, 0, reg)
 
     # DPU_RDMA registers
-    ops[109] = npuop(OP_REG_DPU_RDMA, W_out - 1, 0x500c)
-    ops[110] = npuop(OP_REG_DPU_RDMA, H_out - 1, 0x5010)
-    ops[111] = npuop(OP_REG_DPU_RDMA, N_aligned - 1, 0x5014)
-    ops[112] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5018)
-    ops[113] = npuop(OP_REG_DPU_RDMA, 0x00000002, 0x501c)
+    ops[109] = npuop(OP_REG_DPU_RDMA, W_out - 1, DPU_RDMA_500C)
+    ops[110] = npuop(OP_REG_DPU_RDMA, H_out - 1, DPU_RDMA_5010)
+    ops[111] = npuop(OP_REG_DPU_RDMA, N_aligned - 1, DPU_RDMA_5014)
+    ops[112] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SRC_A_ADDR)
+    ops[113] = npuop(OP_REG_DPU_RDMA, 0x02, DPU_RDMA_501C)
     _rdma = (rdma_dma if rdma_dma is not None else output_dma) & 0xFFFFFFFF
-    ops[114] = npuop(OP_REG_DPU_RDMA, _rdma, 0x5020)
-    ops[115] = npuop(OP_REG_DPU_RDMA, M_padded * 16, 0x5028)    # line stride
-    ops[116] = npuop(OP_REG_DPU_RDMA, M_padded * 16, 0x502c)    # surf stride
-    ops[117] = npuop(OP_REG_DPU_RDMA, 0x00000001, 0x5034)
-    ops[118] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5038)
-    ops[119] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5040)
-    ops[120] = npuop(OP_REG_DPU_RDMA, 0x00017850, 0x5044)
-    ops[121] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5048)
-    ops[122] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x504c)
-    ops[123] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x5064)
-    ops[124] = npuop(OP_REG_DPU_RDMA, 0x01010101, 0x5068)
-    ops[125] = npuop(OP_REG_DPU_RDMA, 0x00000000, 0x506c)
+    ops[114] = npuop(OP_REG_DPU_RDMA, _rdma, DPU_RDMA_5020)
+    ops[115] = npuop(OP_REG_DPU_RDMA, M_padded * 16, DPU_RDMA_5028)  # line stride
+    ops[116] = npuop(OP_REG_DPU_RDMA, M_padded * 16, DPU_RDMA_502C)  # surf stride
+    ops[117] = npuop(OP_REG_DPU_RDMA, 0x01, DPU_RDMA_5034)           # trace-frozen
+    ops[118] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SRC_ADDR)
+    ops[119] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SURF_STRIDE)
+    ops[120] = npuop(OP_REG_DPU_RDMA, 0x17850, DPU_RDMA_LINE_STRIDE) # trace-frozen
+    ops[121] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE)
+    ops[122] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C)
+    ops[123] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064)
+    ops[124] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG)
+    ops[125] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C)
 
     # PC control tail
     _write_pc_tail(ops, 126, TASK_ENABLE_MASK_MODE6)

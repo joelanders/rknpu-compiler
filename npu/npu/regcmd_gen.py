@@ -85,6 +85,13 @@ def _make_task(regcmds, mode='standard'):
     return Task(regcmds=regcmds, enable_mask=en, int_mask=im, int_clear=ic)
 
 
+def _emit_task(n_cmds: int, kind: str, fill_fn) -> Task:
+    """Allocate ops array, call fill_fn(ops), convert to Task."""
+    ops = np.zeros(n_cmds, dtype=np.uint64)
+    fill_fn(ops)
+    return _make_task(_numpy_to_regcmds(ops, n_cmds), kind)
+
+
 # =============================================================================
 # Block IDs and Op Codes
 # =============================================================================
@@ -1808,24 +1815,6 @@ class RegCmdGenerator:
         # 130-regcmd template for bias/residual (DPU_RDMA block carries LINE_STRIDE)
         # Mode 3 without bias uses 112-regcmd template (DPU_RDMA LINE_STRIDE not needed)
         if has_bias or has_residual:
-            # Generate 112-regcmd template first
-            temp_ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
-            gen_cna_dpu_regcmds(temp_ops, cna, core, dpu)
-
-            # Build 130-regcmd array: insert DPU_RDMA S_POINTER at [5] (before DPU
-            # registers configure BS pipeline), then 17 DPU_RDMA + 4 PC tail.
-            # Layout: [0..4] preamble, [5] RDMA S_PTR, [6..108] CNA/CORE/DPU,
-            # [109..125] RDMA block, [126..129] PC tail.
-            ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
-            ops[0:5] = temp_ops[0:5]      # CNA preamble + DPU S_POINTER
-            ops[5] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER)  # init RDMA block
-            ops[6:109] = temp_ops[5:108]   # remaining CNA + CORE + DPU (103 regs)
-
-            # Apply EW_CFG override at ops[80] (position 79+1 due to RDMA S_PTR insertion)
-            if has_residual and dpu.ew_cfg_override is not None:
-                ops[80] = npuop(OP_REG_DPU, dpu.ew_cfg_override, DPU_EW_CFG)
-
-            # DPU_RDMA block at [109..125]
             H_out_eff = task.H_tile_out if task.is_mtile and task.H_tile_out else task.H_out
             W_out = task.W_out
             N_aligned = align_up(task.N, 16)
@@ -1833,27 +1822,37 @@ class RegCmdGenerator:
             Mp = pad_m(H_out * W_out)
             ew_surf_stride = Mp * 16  # 8 channels × 2 bytes per FP16 surface atom
 
-            gen_bias_rdma_block(ops, 109, W_out, H_out_eff, N_aligned,
-                                bias_dma=bias_dma, has_bias=has_bias,
-                                has_residual=has_residual,
-                                residual_dma=residual_dma,
-                                ew_surf_stride=ew_surf_stride,
-                                conv_mode=task.conv_mode)
+            def fill_130(ops):
+                # Generate 112-regcmd template first
+                temp_ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
+                gen_cna_dpu_regcmds(temp_ops, cna, core, dpu)
 
-            # PC tail at [126..129]
-            _write_pc_tail(ops, 126, TASK_ENABLE_MASK_MODE6)
+                # Build 130-regcmd array: insert DPU_RDMA S_POINTER at [5]
+                # Layout: [0..4] preamble, [5] RDMA S_PTR, [6..108] CNA/CORE/DPU,
+                # [109..125] RDMA block, [126..129] PC tail.
+                ops[0:5] = temp_ops[0:5]
+                ops[5] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER)
+                ops[6:109] = temp_ops[5:108]
 
-            regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
+                # Apply EW_CFG override at ops[80] (position 79+1 due to RDMA S_PTR insertion)
+                if has_residual and dpu.ew_cfg_override is not None:
+                    ops[80] = npuop(OP_REG_DPU, dpu.ew_cfg_override, DPU_EW_CFG)
 
-            return _make_task(regcmds, 'mode6')
+                gen_bias_rdma_block(ops, 109, W_out, H_out_eff, N_aligned,
+                                    bias_dma=bias_dma, has_bias=has_bias,
+                                    has_residual=has_residual,
+                                    residual_dma=residual_dma,
+                                    ew_surf_stride=ew_surf_stride,
+                                    conv_mode=task.conv_mode)
+
+                _write_pc_tail(ops, 126, TASK_ENABLE_MASK_MODE6)
+
+            return _emit_task(REGCMD_COUNT_MODE6, 'mode6', fill_130)
         else:
             # No bias or residual: existing 112-regcmd path
-            ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
-            gen_cna_dpu_regcmds(ops, cna, core, dpu)
-
-            regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
-
-            return _make_task(regcmds, 'standard')
+            def fill_112(ops):
+                gen_cna_dpu_regcmds(ops, cna, core, dpu)
+            return _emit_task(REGCMD_COUNT, 'standard', fill_112)
 
     def generate_matmul(
         self,
@@ -1935,13 +1934,10 @@ class RegCmdGenerator:
             print(f"  CORE: dataout_channel={core.dataout_channel}")
             print(f"  DPU: channel={dpu.channel}, dst_base_addr=0x{dpu.dst_base_addr:x}")
 
-        # Generate register commands into numpy array
-        ops = np.zeros(REGCMD_COUNT, dtype=np.uint64)
-        gen_cna_dpu_regcmds(ops, cna, core, dpu)
-
-        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT)
-
-        return _make_task(regcmds, 'standard')
+        # Generate register commands
+        def fill(ops):
+            gen_cna_dpu_regcmds(ops, cna, core, dpu)
+        return _emit_task(REGCMD_COUNT, 'standard', fill)
 
     def generate_elementwise(
         self,
@@ -1997,13 +1993,10 @@ class RegCmdGenerator:
             raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'Add' or 'Mul'")
 
         # Generate register commands
-        ops = np.zeros(REGCMD_COUNT_EW, dtype=np.uint64)
-        gen_ew_op(ops, op_type, cube_w, cube_h, cube_c,
-                  src_a_dma, src_b_dma, dst_dma, surf_stride)
-
-        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_EW)
-
-        return _make_task(regcmds, 'ew')
+        def fill(ops):
+            gen_ew_op(ops, op_type, cube_w, cube_h, cube_c,
+                      src_a_dma, src_b_dma, dst_dma, surf_stride)
+        return _emit_task(REGCMD_COUNT_EW, 'ew', fill)
 
     def generate_conv2d(
         self,
@@ -2035,25 +2028,13 @@ class RegCmdGenerator:
         M_padded = task.M_padded
 
         # Generate 130 register commands
-        ops = np.zeros(REGCMD_COUNT_MODE6, dtype=np.uint64)
-        gen_conv_fp16_mode6(
-            ops,
-            M=M,
-            K=K_eff,
-            N=task.N,
-            input_dma=input_dma,
-            weights_dma=weights_dma,
-            output_dma=output_dma,
-            kH=task.kH,
-            kW=task.kW,
-            stride=task.stride,
-            H_out=task.H_out,
-            W_out=task.W_out,
-            H_in=task.H,
-            W_in=task.W,
-            relu=task.relu,
-        )
-
-        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_MODE6)
-
-        return _make_task(regcmds, 'mode6')
+        def fill(ops):
+            gen_conv_fp16_mode6(
+                ops, M=M, K=K_eff, N=task.N,
+                input_dma=input_dma, weights_dma=weights_dma,
+                output_dma=output_dma,
+                kH=task.kH, kW=task.kW, stride=task.stride,
+                H_out=task.H_out, W_out=task.W_out,
+                H_in=task.H, W_in=task.W, relu=task.relu,
+            )
+        return _emit_task(REGCMD_COUNT_MODE6, 'mode6', fill)

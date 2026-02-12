@@ -781,8 +781,146 @@ def _fill_dw_mode3_descriptors(
 
 
 # =============================================================================
-# fill_conv_mode0_descriptors
+# fill_conv_mode0_descriptors (and mode 3 helper)
 # =============================================================================
+
+def _fill_conv_mode3_descriptors(
+    C: int, H: int, W: int, N: int,
+    stride: int,
+    input_dma: int, weights_dma: int, output_dma: int,
+    relu: bool, clip_max: float,
+    has_bias: bool, bias_dma: int,
+    has_residual: bool,
+    H_tile_out: int | None,
+    m_offset: int,
+    mode3_n_idx: int,
+):
+    """Compute CNA/CORE/DPU descriptors for Mode 3 (CHANNEL_EXT) convolution.
+
+    Mode 3 uses a virtual 3x3 kernel over channel-extended spatial positions,
+    with weight_kernels=1 and FP32 DPU pipeline.  mode3_n_idx selects which
+    output channel this task computes.
+
+    Returns (cna, core, dpu).
+    """
+    pc = PREC_FP16_CFG
+    elem_size = pc.elem_size  # 2 for FP16
+    C2 = 8  # FP16 channel group size
+
+    N_aligned = align_up(N, 16)
+
+    # Output spatial dimensions (mode 3 uses virtual 3x3 with pad=1, stride=1)
+    H_out = (H + 1 + 0 - 3) // stride + 1  # pad_top=1, pad_bottom=0
+    W_out = (W + 1 + 0 - 3) // stride + 1  # pad_left=1, pad_right=0
+    M_full = H_out * W_out
+    M_padded_full = pad_m(M_full)
+
+    H_out_eff = H_tile_out if H_tile_out is not None else H_out
+
+    # ---- CNA Descriptor ----
+    cna = CnaDesc()
+    cna.conv_mode = 3
+    cna.in_precision = pc.cna_precision
+    cna.proc_precision = pc.cna_precision
+
+    cna.datain_width = W
+    cna.datain_height = H
+    cna.datain_channel = C  # Mode 3: unaligned C
+    cna.datain_channel_upper = min(C, 64) - 1  # Clamped at 63 for C > 32
+
+    cna.dataout_width = W_out
+    cna.dataout_height = H_out_eff
+    cna.dataout_atomics = H_out_eff * W_out
+
+    # Virtual 3x3 kernel, one output channel per kernel pass
+    cna.weight_width = 3
+    cna.weight_height = 3
+    cna.weight_kernels = 1
+    cna.weight_bytes_per_kernel = C * elem_size * 9  # 3x3 x C channels
+    cna.weight_bytes = cna.weight_bytes_per_kernel    # x 1 kernel
+
+    cna.conv_x_stride = stride
+    cna.conv_y_stride = stride
+
+    # Virtual 3x3 padding (PAD_CON0 = 0x11)
+    cna.pad_left = 1
+    cna.pad_top = 1
+    cna.pad_right = 0
+    cna.pad_bottom = 0
+
+    # Feature grains = N - 1 (iterate over output channels)
+    cna.feature_grains = N - 1
+
+    # CBUF: weight-driven (single kernel pass, virtual 3x3 weight)
+    wt_bytes = cna.weight_bytes_per_kernel  # C * elem_size * 9
+    wt_banks = max(1, (wt_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE)
+    cna.data_bank = NPU_CBUF_BANKS - wt_banks
+    cna.weight_bank = wt_banks
+    cna.kernel_groups = 0
+
+    # Data entries: channel-extended spatial
+    cna.data_entries = W * (C // 32)
+    _set_cna_constants(cna)
+    cna.feature_base_addr = input_dma + m_offset * C2 * elem_size
+
+    # DMA strides for spatial [C/8, H, W, 8] layout
+    cna.line_stride = W * 4
+    surf = cna.line_stride * (H // 4 - 1)
+    if surf < 0:
+        surf += 1
+    cna.surf_stride = surf
+
+    cna.dma_width = W
+    cna.dma_height = H
+    cna.dma_channel = align_up(C, 32)
+
+    # Mode 3 multi-task: offset to this output channel's virtual 3x3 weights
+    cna.decompress_addr0 = weights_dma + mode3_n_idx * C * elem_size * 9
+
+    # ---- CORE Descriptor ----
+    core = CoreDesc()
+    core.proc_precision = pc.cna_precision
+    core.qd_en = 0  # Mode 3: quantize-disable off (FP32 DPU pipeline)
+    core.dataout_channel = C - 1  # Channel dim = input channels, not output
+    core.dataout_height = H_out_eff - 1
+    core.dataout_width = W_out - 1
+
+    # ---- DPU Descriptor ----
+    dpu = DpuDesc()
+    dpu.burst_len = 0xF
+    dpu.conv_mode = 3
+    dpu.output_mode = 2
+    dpu.out_precision = PREC_FLOAT16
+    dpu.in_precision = pc.cna_precision
+    dpu.proc_precision = pc.cna_precision
+    dpu.fp32tofp16_en = 1
+
+    dpu.dst_base_addr = output_dma + m_offset * C2 * elem_size
+    dpu.dst_surf_stride = M_padded_full
+
+    dpu.width = W_out - 1
+    dpu.height = H_out_eff - 1
+
+    # Mode 3: channel dim = C (input channels), FP32 pipeline, half surface stride
+    dpu.channel = C - 1
+    dpu.size_e_2 = 3  # FP32: element_size - 1 = 4 - 1 = 3
+    dpu.size_e_1 = 3
+    dpu.size_e_0 = 3
+    dpu.surf_add = M_padded_full  # Half stride (FP32->FP16 internal)
+    dpu.channel_wdma = C - 1
+
+    dpu.out_cvt_scale = 1
+
+    dpu.width_wdma = core.dataout_width
+    dpu.height_wdma = core.dataout_height
+
+    # Activation: always Clip(0,6) for mode 3 CHANNEL_EXT
+    _configure_bn_stage(dpu, relu=relu, clip_max=clip_max, force_clip6=True)
+    _configure_bs_stage(dpu, has_bias=has_bias)
+    _configure_ew_stage(dpu, has_residual=has_residual)
+
+    return cna, core, dpu
+
 
 def fill_conv_mode0_descriptors(
     C: int, H: int, W: int, N: int,
@@ -807,7 +945,7 @@ def fill_conv_mode0_descriptors(
     For depthwise (is_depthwise=True), delegates to conv_mode=3 native DW
     where the CNA does depthwise im2col with weight_kernels=1 and K_eff=C*kH*kW.
 
-    Mode 3 (CHANNEL_EXT) uses a virtual 3×3 kernel over channel-extended
+    Mode 3 (CHANNEL_EXT) uses a virtual 3x3 kernel over channel-extended
     spatial positions, with weight_kernels=1 and FP32 DPU pipeline.
     mode3_n_idx selects which output channel this task computes.
 
@@ -827,11 +965,22 @@ def fill_conv_mode0_descriptors(
             has_bias=has_bias, bias_dma=bias_dma,
             H_tile_out=H_tile_out, m_offset=m_offset,
         )
+
+    if conv_mode == 3:
+        return _fill_conv_mode3_descriptors(
+            C=C, H=H, W=W, N=N, stride=stride,
+            input_dma=input_dma, weights_dma=weights_dma, output_dma=output_dma,
+            relu=relu, clip_max=clip_max,
+            has_bias=has_bias, bias_dma=bias_dma,
+            has_residual=has_residual,
+            H_tile_out=H_tile_out, m_offset=m_offset,
+            mode3_n_idx=mode3_n_idx,
+        )
+
     C2 = 8  # FP16 channel group size
 
     # Aligned dimensions
     C_aligned = align_up(C, 32)
-    C_aligned8 = align_up(C, 8)
     N_aligned = align_up(N, 16)
 
     # Output spatial dimensions (with padding)
@@ -846,33 +995,25 @@ def fill_conv_mode0_descriptors(
     Mp = pad_m(M)
 
     # Effective K dimension for weight packing
-    # The CNA processes channels in groups of c2_divisor (32 for FP16).
-    # For spatial conv, K_eff must use C_aligned (align32) as the channel stride
-    # within each kernel position, since the CNA's im2col pads channels to 32.
     if kH == 1 and kW == 1:
         K_eff = C_aligned  # 1x1: same as matmul K
     else:
         K_eff = C_aligned * kH * kW  # Spatial: C_aligned32 per kernel position
 
-    # K_eff aligned to 32 — must match pack_weights_fp16 K alignment
+    # K_eff aligned to 32
     K_eff_al32 = align_up(K_eff, 32)
 
     # ---- CNA Descriptor ----
     cna = CnaDesc()
-    cna.conv_mode = conv_mode  # 0=standard, 3=CHANNEL_EXT (projection pw1x1)
+    cna.conv_mode = 0
     cna.in_precision = pc.cna_precision
     cna.proc_precision = pc.cna_precision
 
-    # Spatial input dimensions (differs from matmul which uses width=1, height=Mp)
-    # For M-tiling with 1x1 conv, CNA reads only tile rows of input
+    # Spatial input dimensions
     H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
     cna.datain_width = W
     cna.datain_height = H_in_eff
-    if conv_mode == 3:
-        cna.datain_channel = C  # Mode 3: unaligned C
-        cna.datain_channel_upper = min(C, 64) - 1  # Clamped at 63 for C > 32
-    else:
-        cna.datain_channel = C_aligned  # Must be aligned to 32 (CNA processes in 32-channel groups)
+    cna.datain_channel = C_aligned  # Must be aligned to 32
 
     # Spatial output dimensions (use tile dimensions)
     cna.dataout_width = W_out
@@ -880,73 +1021,35 @@ def fill_conv_mode0_descriptors(
     cna.dataout_atomics = M
 
     # Kernel/weight configuration
-    if conv_mode == 3:
-        # Mode 3 (CHANNEL_EXT): virtual 3×3 kernel, one output channel per kernel pass
-        cna.weight_width = 3
-        cna.weight_height = 3
-        cna.weight_kernels = 1
-        cna.weight_bytes_per_kernel = C * elem_size * 9  # 3×3 × C channels
-        cna.weight_bytes = cna.weight_bytes_per_kernel    # × 1 kernel
-    else:
-        cna.weight_width = kW
-        cna.weight_height = kH
-        cna.weight_kernels = N
-        cna.weight_bytes_per_kernel = K_eff_al32 * elem_size
-        cna.weight_bytes = cna.weight_bytes_per_kernel * N
+    cna.weight_width = kW
+    cna.weight_height = kH
+    cna.weight_kernels = N
+    cna.weight_bytes_per_kernel = K_eff_al32 * elem_size
+    cna.weight_bytes = cna.weight_bytes_per_kernel * N
 
-    # Strides (for spatial convolution)
     cna.conv_x_stride = stride
     cna.conv_y_stride = stride
 
-    # Padding
-    if conv_mode == 3:
-        # Mode 3: virtual 3×3 padding (PAD_CON0 = 0x11)
-        cna.pad_left = 1
-        cna.pad_top = 1
-        cna.pad_right = 0
-        cna.pad_bottom = 0
-    else:
-        cna.pad_left = pad_left
-        cna.pad_top = pad_top
-        cna.pad_right = pad_right
-        cna.pad_bottom = pad_bottom
+    cna.pad_left = pad_left
+    cna.pad_top = pad_top
+    cna.pad_right = pad_right
+    cna.pad_bottom = pad_bottom
 
-    # feature_grains: controls CNA processing iterations
-    if conv_mode == 3:
-        # Mode 3 (CHANNEL_EXT): feature_grains = N - 1 (iterate over output channels)
-        cna.feature_grains = N - 1
-    else:
-        # Mode 0: feature_grains = Mp + 1 (spatial positions)
-        if Mp + 1 > 1023:
-            raise ValueError(
-                f"Mode 0: M_padded={Mp}, feature_grains={Mp+1} exceeds 10-bit max (1023). "
-                f"Need spatial tiling for H_out={H_out}×W_out={W_out}."
-            )
-        cna.feature_grains = Mp + 1
+    # feature_grains = Mp + 1 (spatial positions)
+    if Mp + 1 > 1023:
+        raise ValueError(
+            f"Mode 0: M_padded={Mp}, feature_grains={Mp+1} exceeds 10-bit max (1023). "
+            f"Need spatial tiling for H_out={H_out}×W_out={W_out}."
+        )
+    cna.feature_grains = Mp + 1
 
-    # CBUF bank allocation
-    if conv_mode == 3:
-        # Mode 3: weight-driven (single kernel pass, virtual 3×3 weight)
-        wt_bytes = cna.weight_bytes_per_kernel  # C * elem_size * 9
-        wt_banks = max(1, (wt_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE)
-        cna.data_bank = NPU_CBUF_BANKS - wt_banks
-        cna.weight_bank = wt_banks
-        cna.kernel_groups = 0
-    else:
-        # Mode 0: feature-driven, standard CBUF allocation
-        fd_bytes = Mp * K_eff_al32 * elem_size
-        cna.data_bank, cna.weight_bank, cna.kernel_groups = _allocate_cbuf(
-            fd_bytes, cna.weight_bytes_per_kernel, N, dbl_buf_K=K_eff_al32)
+    # CBUF bank allocation: feature-driven
+    fd_bytes = Mp * K_eff_al32 * elem_size
+    cna.data_bank, cna.weight_bank, cna.kernel_groups = _allocate_cbuf(
+        fd_bytes, cna.weight_bytes_per_kernel, N, dbl_buf_K=K_eff_al32)
 
-    # data_entries: CBUF data slices — also determines the im2col row stride.
-    # The CNA's im2col computes row_stride = data_entries * C2 elements.
-    # For spatial conv (kH>1 or kW>1), data_entries must equal W so that
-    # row_stride = W * C2, matching the [C/C2, H, W, C2] feature layout.
-    # For mode 3 (CHANNEL_EXT), data_entries = W * (C/32) — channel-extended spatial.
-    # For mode 0 1×1 PW, use K_eff_al32 / c2_divisor (same as matmul).
-    if conv_mode == 3:
-        cna.data_entries = W * (C // 32)
-    elif kH > 1 or kW > 1:
+    # data_entries
+    if kH > 1 or kW > 1:
         cna.data_entries = W
     else:
         cna.data_entries = (K_eff_al32 + pc.c2_divisor - 1) // pc.c2_divisor
@@ -954,85 +1057,57 @@ def fill_conv_mode0_descriptors(
     cna.feature_base_addr = input_dma + m_offset * C2 * elem_size
 
     # DMA strides for spatial [C/8, H, W, 8] layout
-    # line_stride: between consecutive rows (in register units = bytes / 4)
-    # For spatial: one row = W pixels × C2 channels × elem_size bytes
-    cna.line_stride = W * 4  # W * C2 * elem_size / 4 = W * 8 * 2 / 4 = W * 4
-    # surf_stride: between channel surfaces
+    cna.line_stride = W * 4
     surf = cna.line_stride * (H // 4 - 1)
     if surf < 0:
         surf += 1
     cna.surf_stride = surf
 
-    # DMA dimensions (match datain dimensions)
     cna.dma_width = W
     cna.dma_height = H_in_eff
     cna.dma_channel = C_aligned
 
-    # Weight address (decompress channel used as weight DMA)
-    if conv_mode == 3:
-        # Mode 3 multi-task: offset to this output channel's virtual 3×3 weights
-        cna.decompress_addr0 = weights_dma + mode3_n_idx * C * elem_size * 9
-    else:
-        cna.decompress_addr0 = weights_dma
+    cna.decompress_addr0 = weights_dma
 
     # ---- CORE Descriptor ----
     core = CoreDesc()
     core.proc_precision = pc.cna_precision
-    if conv_mode == 3:
-        core.qd_en = 0  # Mode 3: quantize-disable off (FP32 DPU pipeline)
-        core.dataout_channel = C - 1  # Channel dim = input channels, not output
-    else:
-        core.qd_en = pc.core_qd_en
-        core.dataout_channel = N_aligned - 1
+    core.qd_en = pc.core_qd_en
+    core.dataout_channel = N_aligned - 1
     core.dataout_height = H_out_eff - 1
     core.dataout_width = W_out - 1
 
     # ---- DPU Descriptor ----
     dpu = DpuDesc()
     dpu.burst_len = 0xF
-    dpu.conv_mode = conv_mode  # 0=standard, 3=CHANNEL_EXT
+    dpu.conv_mode = 0
     dpu.output_mode = 2
-    # Mode 0 always outputs FP16 (DPU converts fp32 accumulation to fp16)
     dpu.out_precision = PREC_FLOAT16
     dpu.in_precision = pc.cna_precision
     dpu.proc_precision = pc.cna_precision
     dpu.fp32tofp16_en = 1
 
-    # Output DMA address (offset for M-tiling)
     dpu.dst_base_addr = output_dma + m_offset * C2 * elem_size
-    # surf_stride uses FULL M so output N-groups are spaced correctly in shared buffer
     dpu.dst_surf_stride = M_padded_full
 
-    # DPU data cube dimensions (0-based, use tile height)
     dpu.width = W_out - 1
     dpu.height = H_out_eff - 1
 
-    if conv_mode == 3:
-        # Mode 3: channel dim = C (input channels), FP32 pipeline, half surface stride
-        dpu.channel = C - 1
-        dpu.size_e_2 = 3  # FP32: element_size - 1 = 4 - 1 = 3
-        dpu.size_e_1 = 3
-        dpu.size_e_0 = 3
-        dpu.surf_add = M_padded_full  # Half stride (FP32→FP16 internal)
-        dpu.channel_wdma = C - 1
-    else:
-        # Mode 0: channel dim = N, FP16 output
-        dpu.channel = N_aligned - 1
-        dpu.size_e_2 = 1  # FP16: elem_size - 1 = 2 - 1 = 1
-        dpu.size_e_1 = 1
-        dpu.size_e_0 = 1
-        dpu.surf_add = M_padded_full * 2  # FP16 surface stride
-        dpu.channel_wdma = core.dataout_channel
+    # Mode 0: channel dim = N, FP16 output
+    dpu.channel = N_aligned - 1
+    dpu.size_e_2 = 1  # FP16: elem_size - 1 = 2 - 1 = 1
+    dpu.size_e_1 = 1
+    dpu.size_e_0 = 1
+    dpu.surf_add = M_padded_full * 2  # FP16 surface stride
+    dpu.channel_wdma = core.dataout_channel
 
     dpu.out_cvt_scale = 1
 
-    # WDMA dimensions (use tile height)
     dpu.width_wdma = core.dataout_width
     dpu.height_wdma = core.dataout_height
 
     # ---- Activation via BN stage ----
-    _configure_bn_stage(dpu, relu=relu, clip_max=clip_max,
-                        force_clip6=(conv_mode == 3))
+    _configure_bn_stage(dpu, relu=relu, clip_max=clip_max)
     # ---- BS stage: bias addition ----
     _configure_bs_stage(dpu, has_bias=has_bias)
     # ---- EW stage: fused residual addition ----

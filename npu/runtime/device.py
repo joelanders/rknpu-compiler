@@ -519,7 +519,13 @@ class Device:
             sub.subcore_task[i].task_number = 0
 
         # Assign tasks to cores.
+        #
+        # The kernel driver (rknpu_job.c) uses different subcore_task indices
+        # depending on how many cores are active (use_core_num):
+        #   1 or 2 cores: subcore_task[core_index]        (indices 0..1)
+        #   3 cores:      subcore_task[core_index + 2]    (indices 2..4)
         if core_mask in (1, 2, 4):
+            # Single core: use_core_num=1, driver reads subcore_task[core_idx]
             core_idx = {1: 0, 2: 1, 4: 2}[core_mask]
             sub.subcore_task[core_idx].task_start = task_start
             sub.subcore_task[core_idx].task_number = num_tasks
@@ -529,11 +535,14 @@ class Device:
             count = len(active)
             per_core = num_tasks // count
             remainder = num_tasks % count
+            # Kernel quirk: for 3-core mode the driver reads
+            # subcore_task[core_index + 2], so we must write to indices 2..4.
+            idx_offset = 2 if count == 3 else 0
             offset = task_start
             for i, core_idx in enumerate(active):
                 n = per_core + (1 if i < remainder else 0)
-                sub.subcore_task[core_idx].task_start = offset
-                sub.subcore_task[core_idx].task_number = n
+                sub.subcore_task[core_idx + idx_offset].task_start = offset
+                sub.subcore_task[core_idx + idx_offset].task_number = n
                 offset += n
 
         # Log before submitting

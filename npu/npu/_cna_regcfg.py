@@ -661,23 +661,39 @@ def fill_conv_mode0_descriptors(
         K_eff = C_aligned * kH * kW
     K_eff_al32 = align_up(K_eff, 32)
 
-    # Weight bytes per kernel uses CNA alignment (C_cna = align_up(C, 16)).
-    # Verified against sweep traces: wbpk = C_cna * kH * kW * elem_size.
-    wbpk = C_cna * kH * kW * elem_size
+    # C_wt: channel count per kernel tap for the weight registers and epl
+    # (align8 when C % 32 is in [1, 8], else align16).  It must agree with
+    # weight_pack._pack_mode0_weights, which packs each tap's channels in
+    # 32-wide blocks with a final block of width C_wt % 32.  Weights packed
+    # at 32 channels per kernel while this says C_wt would put kernel n on
+    # kernel n-1's padding (zeros in alternate output lanes).
+    C_wt = align_up(C, 8) if 0 < (C % 32) <= 8 else C_cna  # == weight_pack.mode0_weight_channels
+
+    wbpk = C_wt * kH * kW * elem_size
 
     H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
     fd_bytes = H_in_eff * W * C_cna * elem_size  # CBUF allocation uses C_cna
     data_bank, weight_bank, kernel_groups = _allocate_cbuf(
         fd_bytes, wbpk, N, dbl_buf_K=K_eff_al32)
 
-    # data_entries = entries per line, uses C_cna alignment.
-    # Verified against sweep traces: epl = W * C_cna / 32.
-    data_entries = max(1, W * C_cna // 32)
+    # data_entries (epl) = entries per line, using C_wt.
+    data_entries = max(1, -(-W * C_wt // 32))  # ceil(W * C_wt / 32)
 
     # feature_grains: H-dimension tiling in CBUF.
-    # Constraint 1: spatial — cannot exceed actual input height + kernel overhang.
-    # Constraint 2: CBUF capacity — fg * data_entries must fit in data banks.
-    fg = min(H + kH + pad_top, data_bank * 512 // data_entries + 1, 1023)
+    # Reverse-engineered from 102 hardware traces (sweeps 1-13).
+    # Three regimes based on CBUF data bank pressure:
+    #   R1 (unconstrained): fg = fg_max when data fits comfortably
+    #   R2 (slightly constrained): fg = fg_max - 1
+    #   R3 (heavily constrained): fg = max(9, ceil(1120/epl))
+    fg_max = H_in_eff + kH + pad_top
+    if data_bank <= 1:
+        fg = fg_max
+    elif fg_max * data_entries <= 768:
+        fg = fg_max  # R1: data small enough for unconstrained operation
+    else:
+        cap = max(9, -(-1120 // data_entries))  # ceil(1120/epl)
+        fg = min(fg_max - 1, cap)
+    fg = min(fg, 1023)
 
     line_stride = W * 4
     # Input surfaces hold pad_m(H*W) positions (the layout conv outputs are
@@ -692,8 +708,8 @@ def fill_conv_mode0_descriptors(
         proc_precision=pc.cna_precision,
         datain_width=W,
         datain_height=H_in_eff,
-        datain_channel=C,             # raw C (not aligned)
-        datain_channel_upper=(C - 1) % 64,  # per-64-channel group remainder
+        datain_channel=align_up(C, 8),  # 8-aligned per trace
+        datain_channel_upper=(C - 1) % 64,  # per-64-channel group remainder (uses raw C)
         dataout_width=W_out,
         dataout_height=H_out_eff,
         dataout_atomics=M,
@@ -716,7 +732,7 @@ def fill_conv_mode0_descriptors(
         surf_stride=surf,
         dma_width=W,
         dma_height=H_in_eff,
-        dma_channel=C,                # raw C (not aligned)
+        dma_channel=align_up(C, 8),   # 8-aligned per trace
         decompress_addr0=weights_dma,
     )
 

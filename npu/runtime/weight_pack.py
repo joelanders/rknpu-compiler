@@ -114,7 +114,7 @@ def mode0_weight_channels(C_in):
     Must agree with the CNA descriptor: weight_bytes_per_kernel is
     C_wt * kH * kW * 2.
     """
-    return align_up(C_in, 16)
+    return align_up(C_in, 8) if 0 < (C_in % 32) <= 8 else align_up(C_in, 16)
 
 
 def _pack_mode0_weights(buf, wdata_fp16, C_in, kH, kW, N_conv):

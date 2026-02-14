@@ -236,11 +236,16 @@ def _allocate_cbuf(fd_bytes: int, wbpk: int, N: int,
         constraint violations.
     """
     fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
-    # When feature data exceeds CBUF capacity, cap at max and let
-    # feature_grains handle internal H-dimension tiling (confirmed by
-    # Rockchip traces: db=11/wb=1 with fg<<H for large spatial dims).
     if fd_banks > NPU_CBUF_BANKS - 1:
-        fd_banks = NPU_CBUF_BANKS - 1
+        # Overflow: feature data exceeds CBUF capacity.
+        # Weight-first: if all N kernels fit in ≤11 banks, allocate that
+        # many weight banks and give the remainder to data.  Otherwise
+        # fall back to maximum data banks (wb=1).
+        wb_all = (N * wbpk + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+        if wb_all <= NPU_CBUF_BANKS - 1:
+            fd_banks = NPU_CBUF_BANKS - wb_all
+        else:
+            fd_banks = NPU_CBUF_BANKS - 1
 
     weight_banks = NPU_CBUF_BANKS - fd_banks
 
@@ -673,11 +678,28 @@ def fill_conv_mode0_descriptors(
 
     H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
     fd_bytes = H_in_eff * W * C_cna * elem_size  # CBUF allocation uses C_cna
+    # Trace always uses kernel_groups=0; hardware handles weight multi-pass
+    # automatically when N > weight_bank_capacity / wbpk.
     data_bank, weight_bank, kernel_groups = _allocate_cbuf(
-        fd_bytes, wbpk, N, dbl_buf_K=K_eff_al32)
+        fd_bytes, wbpk, N, fixed_groups=0)
 
     # data_entries (epl) = entries per line, using C_wt.
     data_entries = max(1, -(-W * C_wt // 32))  # ceil(W * C_wt / 32)
+
+    # H-tiling: when full spatial input exceeds CBUF data capacity,
+    # reduce effective H to the max rows fitting in data banks.
+    # Confirmed by 9 hardware traces: H_tile = floor(db * 512 / epl).
+    if H_tile_out is None and data_entries > 0:
+        max_h_tile = data_bank * 512 // data_entries
+        if H > max_h_tile:
+            H_in_eff = max_h_tile
+            if kH == 1 and kW == 1:
+                H_out_eff = max_h_tile
+            else:
+                # 3x3: first tile has pad_top but no pad_bottom
+                H_out_eff = (max_h_tile + pad_top - kH) // stride + 1
+            M = H_out_eff * W_out
+            Mp = pad_m(M)
 
     # feature_grains: H-dimension tiling in CBUF.
     # Reverse-engineered from 102 hardware traces (sweeps 1-13).

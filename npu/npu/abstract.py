@@ -462,9 +462,12 @@ class AbstractConv2DTask(AbstractTask):
         N_al = self.N_aligned
         Mp = self.M_padded
 
-        # Input: spatial layout [C_aligned/8, H, W, 8], FP16 (same for both modes)
+        # Input: spatial layout [C_aligned/8, S, 8] with S = pad_m(H*W)
+        # positions per surface -- the same surface size a conv/DW output is
+        # written with, so a conv can read the previous conv's output.
         if len(self.inputs) >= 1:
-            _ensure_min_size(self.inputs[0], self.C_aligned * self.H * self.W * 2)
+            S = pad_m(self.H * self.W)
+            _ensure_min_size(self.inputs[0], self.C_aligned * S * 2)
 
         # Weight layout depends on mode
         if self.mode == 0:

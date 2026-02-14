@@ -21,13 +21,19 @@ C2 = 8  # FP16 channel group size (used by all scatter/gather functions)
 # ---------------------------------------------------------------------------
 
 def scatter_conv2d_feature(buf_np, data_fp16, C, H, W, C_al):
-    """Scatter [H, W, C] FP16 data into NPU spatial [C_al/8, H, W, 8] layout."""
-    buf_np[:] = 0
-    for h in range(H):
-        for w in range(W):
-            for c in range(C):
-                idx = feature_index(C_al, H, W, C2, c + 1, h + 1, w + 1)
-                buf_np[idx] = data_fp16[h, w, c]
+    """Scatter [H, W, C] FP16 data into NPU spatial [C_al/8, S, 8] layout.
+
+    Each 8-channel surface holds S = pad_m(H*W) positions, matching the
+    layout conv outputs are written in (see AbstractConv2DTask).
+    """
+    M = H * W
+    S = ((M + 3) // 4) * 4 if M > 1 else M
+    G = C_al // 8
+    full = np.zeros((M, C_al), dtype=np.float16)
+    full[:, :C] = data_fp16.reshape(M, C)
+    padded = np.zeros((G, S, 8), dtype=np.float16)
+    padded[:, :M, :] = full.reshape(M, G, 8).transpose(1, 0, 2)
+    np.copyto(buf_np[:padded.size], padded.ravel())
 
 
 def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):

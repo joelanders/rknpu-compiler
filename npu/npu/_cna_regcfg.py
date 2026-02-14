@@ -48,7 +48,7 @@ class PrecisionConfig:
 PREC_FP16_CFG = PrecisionConfig(
     cna_precision=PREC_FLOAT16, out_precision=PREC_FLOAT32,
     elem_size=2, k_align=32, n_align=16, c2_divisor=32,
-    core_qd_en=1, size_e=3, surf_multiplier=4,
+    core_qd_en=0, size_e=3, surf_multiplier=4,
 )
 
 PREC_I8_CFG = PrecisionConfig(
@@ -236,10 +236,11 @@ def _allocate_cbuf(fd_bytes: int, wbpk: int, N: int,
         constraint violations.
     """
     fd_banks = (fd_bytes + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+    # When feature data exceeds CBUF capacity, cap at max and let
+    # feature_grains handle internal H-dimension tiling (confirmed by
+    # Rockchip traces: db=11/wb=1 with fg<<H for large spatial dims).
     if fd_banks > NPU_CBUF_BANKS - 1:
-        raise ValueError(
-            f"Feature data needs {fd_banks} banks, max is {NPU_CBUF_BANKS - 1}"
-        )
+        fd_banks = NPU_CBUF_BANKS - 1
 
     weight_banks = NPU_CBUF_BANKS - fd_banks
 
@@ -417,7 +418,8 @@ def _fill_dw_mode3_descriptors(
         fd_bytes, wbpk, 1, fixed_groups=0)
 
     line_stride = W * 4
-    surf_stride = (H * W - 4 * W) & 0xFFFFFFF   # S - 4*W, S = H*W (as mode 0)
+    # Same encoding as mode 0 (S - 4*W, S = pad_m(H*W)).
+    surf_stride = (pad_m(H * W) - 4 * W) & 0xFFFFFFF   # see mode 0
 
     cna = CnaDesc(
         conv_mode=DW_MODE3,
@@ -641,6 +643,7 @@ def fill_conv_mode0_descriptors(
 
     C2 = 8  # FP16 channel group size
     C_aligned = align_up(C, 32)
+    C_cna = align_up(C, 16)  # CNA register fields use 16-element alignment
     N_aligned = align_up(N, 16)
 
     H_out = (H + pad_top + pad_bottom - kH) // stride + 1
@@ -651,33 +654,37 @@ def fill_conv_mode0_descriptors(
     M = H_out_eff * W_out
     Mp = pad_m(M)
 
+    # K_eff_al32 retained for double-buffering constraint in _allocate_cbuf
     if kH == 1 and kW == 1:
         K_eff = C_aligned
     else:
         K_eff = C_aligned * kH * kW
     K_eff_al32 = align_up(K_eff, 32)
 
-    if Mp + 1 > 1023:
-        raise ValueError(
-            f"Mode 0: M_padded={Mp}, feature_grains={Mp+1} exceeds 10-bit max (1023). "
-            f"Need spatial tiling for H_out={H_out}×W_out={W_out}."
-        )
+    # Weight bytes per kernel uses CNA alignment (C_cna = align_up(C, 16)).
+    # Verified against sweep traces: wbpk = C_cna * kH * kW * elem_size.
+    wbpk = C_cna * kH * kW * elem_size
 
-    wbpk = K_eff_al32 * elem_size
-    fd_bytes = Mp * K_eff_al32 * elem_size
+    H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
+    fd_bytes = H_in_eff * W * C_cna * elem_size  # CBUF allocation uses C_cna
     data_bank, weight_bank, kernel_groups = _allocate_cbuf(
         fd_bytes, wbpk, N, dbl_buf_K=K_eff_al32)
 
-    if kH > 1 or kW > 1:
-        data_entries = W
-    else:
-        data_entries = (K_eff_al32 + pc.c2_divisor - 1) // pc.c2_divisor
+    # data_entries = entries per line, uses C_cna alignment.
+    # Verified against sweep traces: epl = W * C_cna / 32.
+    data_entries = max(1, W * C_cna // 32)
 
-    H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
+    # feature_grains: H-dimension tiling in CBUF.
+    # Constraint 1: spatial — cannot exceed actual input height + kernel overhang.
+    # Constraint 2: CBUF capacity — fg * data_entries must fit in data banks.
+    fg = min(H + kH + pad_top, data_bank * 512 // data_entries + 1, 1023)
+
     line_stride = W * 4
-    surf = line_stride * (H // 4 - 1)
-    if surf < 0:
-        surf += 1
+    # Input surfaces hold pad_m(H*W) positions (the layout conv outputs are
+    # written in).  The register is S - 4*W in 16-byte atoms; for the
+    # matmul case (W=1, S=Mp) this is rknpu-py's Mp - 4.  Negative values
+    # (H < 4) wrap.
+    surf = (pad_m(H * W) - 4 * W) & 0xFFFFFFF
 
     cna = CnaDesc(
         conv_mode=0,
@@ -685,7 +692,8 @@ def fill_conv_mode0_descriptors(
         proc_precision=pc.cna_precision,
         datain_width=W,
         datain_height=H_in_eff,
-        datain_channel=C_aligned,
+        datain_channel=C,             # raw C (not aligned)
+        datain_channel_upper=(C - 1) % 64,  # per-64-channel group remainder
         dataout_width=W_out,
         dataout_height=H_out_eff,
         dataout_atomics=M,
@@ -698,7 +706,7 @@ def fill_conv_mode0_descriptors(
         conv_y_stride=stride,
         pad_left=pad_left, pad_top=pad_top,
         pad_right=pad_right, pad_bottom=pad_bottom,
-        feature_grains=Mp + 1,
+        feature_grains=fg,
         data_bank=data_bank,
         weight_bank=weight_bank,
         kernel_groups=kernel_groups,
@@ -708,7 +716,7 @@ def fill_conv_mode0_descriptors(
         surf_stride=surf,
         dma_width=W,
         dma_height=H_in_eff,
-        dma_channel=C_aligned,
+        dma_channel=C,                # raw C (not aligned)
         decompress_addr0=weights_dma,
     )
 

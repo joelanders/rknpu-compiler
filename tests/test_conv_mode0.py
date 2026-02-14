@@ -223,12 +223,11 @@ _MOBILENET_LAYERS = [
 
 # Official trace register values (constant across all 6 layers).
 #
-# NOTE: The official MobileNetV2 trace uses INT8 quantized mode while our
-# compiler operates in FP16.  We only compare registers that should match
-# regardless of data format: the BS pipeline (bias addition via ALU),
-# DPU_RDMA (bias data reading), and EW bypass configuration.
-# BN/activation registers differ because the official runtime handles
-# Clip(0,6) through INT8 quantization, not the BN pipeline.
+# NOTE: The official MobileNetV2 trace uses FP16 mode (do_quantization=False).
+# Rockchip performs cross-op activation fusion: Clip(0,6) from expansion ops
+# is fused into the preceding projection op's BN writeback. We compare only
+# the BS pipeline, DPU_RDMA, and EW registers which are unaffected by this
+# fusion and by the Mode 0 vs Mode 3 choice.
 _TRACE_BIAS_REGS = {
     # BS pipeline (bias addition) — same mechanism in INT8 and FP16
     0x4040: 0x00020150,   # DPU_BS_CFG: bs_bypass=0, alu_bypass=0, mul_bypass=1,

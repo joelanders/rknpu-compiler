@@ -111,10 +111,10 @@ def pack_bias(buf, wdata: np.ndarray, N: int, N_al: int) -> str:
 def mode0_weight_channels(C_in):
     """Channels per kernel tap in the mode-0 weight layout (C_wt).
 
-    Must agree with the CNA descriptor, which uses a 32-aligned channel
-    count (datain_channel and weight_bytes_per_kernel).
+    Must agree with the CNA descriptor: weight_bytes_per_kernel is
+    C_wt * kH * kW * 2.
     """
-    return align_up(C_in, 32)
+    return align_up(C_in, 16)
 
 
 def _pack_mode0_weights(buf, wdata_fp16, C_in, kH, kW, N_conv):

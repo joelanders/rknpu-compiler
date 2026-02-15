@@ -185,7 +185,7 @@ TASK_INT_MASK         = 0x0300 # Interrupt mask (DPU group 0+1)
 TASK_INT_CLEAR        = 0x1FFFF # Clear all interrupts
 
 # PPU task (pooling, activation)
-REGCMD_COUNT_PPU      = 32     # Regcmds per PPU task
+REGCMD_COUNT_PPU      = 30     # Regcmds per PPU task (26 data + 4 PC tail)
 REGCFG_AMOUNT_PPU     = 26     # Data commands for PPU
 TASK_PPU_ENABLE_MASK  = 0x0060 # PPU + PPU_RDMA
 TASK_PPU_INT_MASK     = 0x0C00 # PPU interrupt

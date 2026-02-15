@@ -282,12 +282,12 @@ class TestMobileNetV2Layers:
 
         assert len(plan.tasks) >= 1, f"{onnx_name}: no tasks generated"
         for i, task in enumerate(plan.tasks):
-            # Bias path uses 130-regcmd template (Mode 6 layout with DPU_RDMA)
-            assert len(task.regcmds) == 130, (
-                f"{onnx_name} task[{i}]: expected 130 regcmds (bias), got {len(task.regcmds)}")
-            # Enable mask should include DPU_RDMA (0x001D)
-            assert task.enable_mask == 0x001D, (
-                f"{onnx_name} task[{i}]: enable_mask={task.enable_mask:#06x}, expected 0x001D")
+            # 3-task pipeline: ping=130, pong=126, PPU=30
+            assert len(task.regcmds) in (130, 126, 30), (
+                f"{onnx_name} task[{i}]: expected 130/126/30 regcmds, got {len(task.regcmds)}")
+            # CNA+DPU tasks use 0x001D, PPU tasks use 0x0060
+            assert task.enable_mask in (0x001D, 0x0060), (
+                f"{onnx_name} task[{i}]: enable_mask={task.enable_mask:#06x}, expected 0x001D or 0x0060")
 
     @pytest.mark.parametrize("layer_idx,onnx_name,H,W,C,N,num_tasks", _MOBILENET_LAYERS)
     def test_bias_registers_match_trace(self, layer_idx, onnx_name, H, W, C, N, num_tasks):

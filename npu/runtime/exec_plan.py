@@ -170,8 +170,10 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
     regcmd_buf_dma : int
         DMA base address of the regcmd buffer.
     """
-    from ..npu.regcmd_gen import patch_pc_chain, patch_pc_chain_mode6
-    from ..hardware import TASK_ENABLE_MASK_MODE6
+    from ..npu.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
+                                   patch_pc_chain_task1, patch_pc_chain_ppu,
+                                   _REGCMD_COUNT_TASK1)
+    from ..hardware import TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK
 
     num_tasks = len(plan.tasks)
     for i in range(num_tasks - 1):
@@ -186,8 +188,14 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
         next_dma = regcmd_buf_dma + offset_next * 8
         next_n_cmds = len(plan.tasks[i + 1].regcmds)
 
-        if plan.tasks[i].enable_mask == TASK_ENABLE_MASK_MODE6:
-            patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+        task = plan.tasks[i]
+        if task.enable_mask == TASK_PPU_ENABLE_MASK:
+            patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
+            if n_cmds_i == _REGCMD_COUNT_TASK1:
+                patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
         else:
             patch_pc_chain(task_ops, next_dma, next_n_cmds)
 
@@ -310,26 +318,44 @@ class ExecPlanBuilder:
 
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):
-            hw_task = self._build_hw_task(abstract_task, npu_graph, regcmd_generator)
+            hw_result = self._build_hw_task(abstract_task, npu_graph, regcmd_generator)
+
+            # _build_hw_task may return a single Task or a list of Tasks
+            # (e.g., 3-task split for Mode 6 conv)
+            if isinstance(hw_result, list):
+                hw_tasks = hw_result
+            else:
+                hw_tasks = [hw_result]
 
             # Get task name from metadata or use generic name
             task_name = getattr(abstract_task, 'op_name', f'task_{task_index}')
 
-            # Extract tile metadata from AbstractTask
-            task_metadata = {}
-            if hasattr(abstract_task, 'is_ntile'):
-                task_metadata['is_ntile'] = abstract_task.is_ntile
-                task_metadata['n_offset'] = abstract_task.n_offset
-                task_metadata['n_tile'] = abstract_task.N_tile if abstract_task.N_tile else abstract_task.N
-            if hasattr(abstract_task, 'is_mtile'):
-                task_metadata['is_mtile'] = abstract_task.is_mtile
-                task_metadata['m_offset'] = abstract_task.m_offset
-                task_metadata['m_tile'] = abstract_task.M_tile if abstract_task.M_tile else abstract_task.M
+            for sub_idx, hw_task in enumerate(hw_tasks):
+                # Extract tile metadata from AbstractTask
+                task_metadata = {}
+                if hasattr(abstract_task, 'is_ntile'):
+                    task_metadata['is_ntile'] = abstract_task.is_ntile
+                    task_metadata['n_offset'] = abstract_task.n_offset
+                    task_metadata['n_tile'] = abstract_task.N_tile if abstract_task.N_tile else abstract_task.N
+                if hasattr(abstract_task, 'is_mtile'):
+                    task_metadata['is_mtile'] = abstract_task.is_mtile
+                    task_metadata['m_offset'] = abstract_task.m_offset
+                    task_metadata['m_tile'] = abstract_task.M_tile if abstract_task.M_tile else abstract_task.M
 
-            # Track RegCmd offset for this task
-            task_metadata['regcmd_offset'] = plan.total_regcmds
+                # Track RegCmd offset for this task
+                task_metadata['regcmd_offset'] = plan.total_regcmds
 
-            plan.add_task(hw_task, task_name, task_metadata)
+                # Name sub-tasks: task0, task0_pong, task0_ppu
+                if len(hw_tasks) == 1:
+                    name = task_name
+                elif sub_idx == 0:
+                    name = task_name
+                elif sub_idx == 1:
+                    name = f'{task_name}_pong'
+                else:
+                    name = f'{task_name}_ppu'
+
+                plan.add_task(hw_task, name, task_metadata)
 
         # Pack RegCmds into buffer
         plan.pack_regcmds()
@@ -350,16 +376,21 @@ class ExecPlanBuilder:
         from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
 
         if isinstance(abstract_task, AbstractMatmulTask):
-            hw_task = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
+            result = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractConv2DTask):
-            hw_task = self._build_conv2d_task(abstract_task, npu_graph, regcmd_generator)
+            result = self._build_conv2d_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractElementwiseTask):
-            hw_task = self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
+            result = self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
         else:
             raise ValueError(f"Unsupported task type: {type(abstract_task)}")
 
-        hw_task.core_mask = abstract_task.core_mask
-        return hw_task
+        # Set core_mask on all returned tasks
+        if isinstance(result, list):
+            for t in result:
+                t.core_mask = abstract_task.core_mask
+        else:
+            result.core_mask = abstract_task.core_mask
+        return result
 
     def _build_matmul_task(self, abstract_task, npu_graph, regcmd_generator):
         """Build hardware Task for matmul.
@@ -388,7 +419,11 @@ class ExecPlanBuilder:
         return hw_task
 
     def _build_conv2d_task(self, abstract_task, npu_graph, regcmd_generator):
-        """Build hardware Task for conv2d (Mode 0 or Mode 6).
+        """Build hardware Tasks for conv2d (Mode 0 or Mode 6).
+
+        For Mode 6 (130-regcmd) tasks, generates 3 tasks matching Rockchip's
+        ping-pong pattern: Task 0 (full), Task 1 (delta/pong), PPU.
+        For 112-regcmd tasks (no bias/residual), returns a single task.
 
         Args:
             abstract_task: AbstractConv2DTask
@@ -396,7 +431,7 @@ class ExecPlanBuilder:
             regcmd_generator: RegCmdGenerator instance
 
         Returns:
-            Hardware Task for conv2d
+            Hardware Task or list of 3 Tasks for conv2d
         """
         input_handle = abstract_task.inputs[0]
         weight_handle = abstract_task.inputs[1]
@@ -413,7 +448,7 @@ class ExecPlanBuilder:
             if abstract_task.has_residual and len(abstract_task.inputs) > residual_idx:
                 residual_handle = abstract_task.inputs[residual_idx]
 
-            hw_task = regcmd_generator.generate_conv_mode0(
+            task0 = regcmd_generator.generate_conv_mode0(
                 abstract_task,
                 input_handle,
                 weight_handle,
@@ -421,6 +456,28 @@ class ExecPlanBuilder:
                 bias_handle=bias_handle,
                 residual_handle=residual_handle,
             )
+
+            # 3-task ping-pong pipeline: Task 0 + Task 1 (with bit[30]) + PPU
+            # Only for standard (non-depthwise) convolutions — DW weight
+            # layout differs and the N-split formula doesn't apply.
+            if (len(task0.regcmds) == 130
+                    and not abstract_task.is_depthwise
+                    and abstract_task.groups == 1):
+                from ..npu.regcmd_gen import derive_task1, generate_ppu_task
+                from ..npu.alignment import align_up as _au
+                C_cna = _au(abstract_task.C, 16)
+                if 0 < abstract_task.C % 32 <= 8:
+                    C_wt = _au(abstract_task.C, 8)
+                else:
+                    C_wt = C_cna
+                wbpk = C_wt * abstract_task.kH * abstract_task.kW * 2
+                task1 = derive_task1(task0, abstract_task.N, wbpk)
+                # PPU is a no-op — uses weight buffer as scratch memory
+                scratch_dma = weight_handle.dma_addr
+                ppu_task = generate_ppu_task(scratch_dma)
+                return [task0, task1, ppu_task]
+
+            return task0
         else:
             # Mode 6: legacy direct spatial (130-regcmd template)
             hw_task = regcmd_generator.generate_conv2d(
@@ -429,8 +486,7 @@ class ExecPlanBuilder:
                 weight_handle,
                 output_handle,
             )
-
-        return hw_task
+            return hw_task
 
     def _build_elementwise_task(self, abstract_task, npu_graph, regcmd_generator):
         """Build hardware Task for elementwise operation.

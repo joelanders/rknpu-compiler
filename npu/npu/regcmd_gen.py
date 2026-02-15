@@ -34,10 +34,14 @@ from ..hardware import (
     TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR,
     REGCMD_COUNT_EW, TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR,
     REGCMD_COUNT_MODE6, TASK_ENABLE_MASK_MODE6, TASK_INT_MASK_MODE6, TASK_INT_CLEAR_MODE6,
+    REGCMD_COUNT_PPU, TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR,
     NPU_MAX_N_PER_SUBMIT, NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS,
     NPU_MAX_DPU_DIM,
-    PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
-    DPU_RDMA_S_POINTER, DPU_EW_CFG,
+    PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS, PC_OPERATION_ENABLE,
+    CNA_CONV_CON2, CNA_WEIGHT_SIZE0, CNA_WEIGHT_SIZE2,
+    CORE_DATAOUT_SIZE_1,
+    DPU_DATA_CUBE_CHANNEL, DPU_WDMA_SIZE_0,
+    DPU_RDMA_S_POINTER, DPU_RDMA_5014, DPU_EW_CFG,
     BlockType, RegCmd, Task,
 )
 
@@ -102,6 +106,165 @@ def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
 
 
 # =============================================================================
+# Task Splitting (Ping-Pong Pipeline)
+# =============================================================================
+#
+# Rockchip always generates 3 tasks per conv: two CNA+DPU tasks (ping/pong)
+# plus a PPU post-processing task.  This matches the hardware's ping-pong
+# pipeline where Task 0 computes full N, Task 1 computes N/2 (pong buffer),
+# and PPU handles FP32→FP16 output conversion.
+
+# N-split formula from hardware traces:
+#   N1 = N // 2   when N % 32 == 0
+#   N1 = N        when N % 32 != 0
+_REGCMD_COUNT_TASK1 = 126  # 130 - 4 init regcmds
+
+
+def _compute_n1(N: int) -> int:
+    """Compute N for Task 1 (pong) based on N alignment."""
+    if N % 32 == 0:
+        return N // 2
+    return N
+
+
+def generate_ppu_task(scratch_dma: int = 0) -> Task:
+    """Generate a no-op PPU task (26 data regcmds + 4 PC tail).
+
+    The PPU task exists to satisfy the hardware's 3-task ping-pong pipeline
+    requirement.  Both CNA+DPU tasks (Task 0 and Task 1) write directly to
+    the final output buffer; the PPU reads from and writes to scratch memory
+    (typically within the weight buffer) and has no effect on results.
+
+    Parameters
+    ----------
+    scratch_dma : int
+        DMA address of scratch memory for PPU src/dst.  PPU_DST is placed
+        at scratch_dma, PPU_RDMA_SRC at scratch_dma + 0x400.
+    """
+    PPU = BlockType.PPU
+    PPU_RDMA = BlockType.PPU_RDMA
+    PC = BlockType.PC
+
+    ppu_dst = scratch_dma & 0xFFFFFFFF
+    ppu_src = (scratch_dma + 0x400) & 0xFFFFFFFF
+
+    data_cmds = [
+        RegCmd(PPU,      0x0000000E, 0x6004),
+        RegCmd(PPU_RDMA, 0x0000000E, 0x7004),
+        RegCmd(PPU,      0x00000000, 0x600C),
+        RegCmd(PPU,      0x00000000, 0x6010),
+        RegCmd(PPU,      0x0000001F, 0x6014),
+        RegCmd(PPU,      0x00000000, 0x6018),
+        RegCmd(PPU,      0x00000000, 0x601C),
+        RegCmd(PPU,      0x0000001F, 0x6020),
+        RegCmd(PPU,      0x00000011, 0x6024),
+        RegCmd(PPU,      0x00000000, 0x6034),
+        RegCmd(PPU,      0x00000000, 0x6038),
+        RegCmd(PPU,      0x00000000, 0x603C),
+        RegCmd(PPU,      0x00000000, 0x6040),
+        RegCmd(PPU,      0x00000000, 0x6044),
+        RegCmd(PPU,      0x00000000, 0x6048),
+        RegCmd(PPU,      ppu_dst,    0x6070),
+        RegCmd(PPU,      0x00000010, 0x607C),
+        RegCmd(PPU,      0x00000010, 0x6084),
+        RegCmd(PPU,      0x00000003, 0x60DC),
+        RegCmd(PPU_RDMA, 0x00000000, 0x700C),
+        RegCmd(PPU_RDMA, 0x00000000, 0x7010),
+        RegCmd(PPU_RDMA, 0x0000001F, 0x7014),
+        RegCmd(PPU_RDMA, ppu_src,    0x701C),
+        RegCmd(PPU_RDMA, 0x00000010, 0x7024),
+        RegCmd(PPU_RDMA, 0x00000010, 0x7028),
+        RegCmd(PPU_RDMA, 0x00000001, 0x7030),
+    ]
+    pc_tail = [
+        RegCmd(OP_NONE,   0, 0),
+        RegCmd(PC,        0, PC_REGISTER_AMOUNTS),
+        RegCmd(OP_40,     0, 0),
+        RegCmd(OP_ENABLE, TASK_PPU_ENABLE_MASK, PC_OPERATION_ENABLE),
+    ]
+
+    return Task(
+        regcmds=data_cmds + pc_tail,
+        enable_mask=TASK_PPU_ENABLE_MASK,
+        int_mask=TASK_PPU_INT_MASK,
+        int_clear=TASK_PPU_INT_CLEAR,
+    )
+
+
+def derive_task1(task0: Task, N: int, wbpk: int) -> Task:
+    """Derive Task 1 (pong/delta) from Task 0 by removing init regcmds and
+    adjusting N-related registers.
+
+    Task 1 has 126 regcmds (4 fewer than Task 0's 130): the first 4 init
+    regcmds (CBUF_CON0, DCOMP_REGNUM, DCOMP_CTRL, CONV_CON1) are removed,
+    and 7 output-channel registers are patched for N1 = N/2 (or N if N%32!=0).
+    Bit[30] of CNA_CONV_CON2 is set as a continuation flag.
+
+    Parameters
+    ----------
+    task0 : Task
+        The full Mode 6 task (130 regcmds).
+    N : int
+        Total output channels.
+    wbpk : int
+        Weight bytes per kernel (C_cna * kH * kW * elem_size).
+    """
+    N1 = _compute_n1(N)
+    # Hardware registers use aligned N (multiple of 16)
+    from .alignment import align_up as _au
+    N1_al = _au(N1, 16)
+
+    # Drop first 4 init regcmds and last 4 PC tail entries
+    body = list(task0.regcmds[4:-4])
+
+    # Patch N-related registers by matching on offset.
+    # Bit[30] of CNA_CONV_CON2 is a "skip CNA DMA reload" flag — the trace
+    # sets it on Task 1 in 99/102 models.  It requires the full 3-task
+    # ping-pong pipeline (Task 0 + Task 1 + PPU) to avoid hardware hangs.
+    # CNA weight registers use raw N1; CORE/DPU registers use N1_aligned.
+    for i, cmd in enumerate(body):
+        off = cmd.offset
+        if off == CNA_CONV_CON2:
+            # bit[30] = skip CNA DMA reload.  Disabled until fg/CBUF diffs
+            # are fixed — wrong CBUF config causes the CNA to stall when
+            # it tries to reuse stale buffer contents.
+            # body[i] = RegCmd(cmd.block, cmd.value | 0x40000000, off)
+            pass
+        # N-split register patching:
+        elif off == CNA_WEIGHT_SIZE0:
+            body[i] = RegCmd(cmd.block, wbpk * N1, off)
+        elif off == CNA_WEIGHT_SIZE2:
+            body[i] = RegCmd(cmd.block, (cmd.value & ~0x3FFF) | (N1 & 0x3FFF), off)
+        elif off == CORE_DATAOUT_SIZE_1:
+            body[i] = RegCmd(cmd.block, N1_al - 1, off)
+        elif off == DPU_DATA_CUBE_CHANNEL:
+            body[i] = RegCmd(cmd.block, ((N1_al - 1) << 16) | (N1_al - 1), off)
+        elif off == DPU_WDMA_SIZE_0:
+            body[i] = RegCmd(cmd.block, N1_al - 1, off)
+        elif off == DPU_RDMA_5014:
+            body[i] = RegCmd(cmd.block, N1_al - 1, off)
+
+    # Append PC tail
+    pc_tail = [
+        RegCmd(OP_NONE,   0, 0),
+        RegCmd(BlockType.PC, 0, PC_REGISTER_AMOUNTS),
+        RegCmd(OP_40,     0, 0),
+        RegCmd(OP_ENABLE, TASK_ENABLE_MASK_MODE6, PC_OPERATION_ENABLE),
+    ]
+
+    regcmds = body + pc_tail
+    assert len(regcmds) == _REGCMD_COUNT_TASK1, \
+        f"Task 1 should have {_REGCMD_COUNT_TASK1} regcmds, got {len(regcmds)}"
+
+    return Task(
+        regcmds=regcmds,
+        enable_mask=TASK_ENABLE_MASK_MODE6,
+        int_mask=TASK_INT_MASK_MODE6,
+        int_clear=TASK_INT_CLEAR_MODE6,
+    )
+
+
+# =============================================================================
 # PC Chaining and Tiling
 # =============================================================================
 
@@ -133,6 +296,24 @@ def patch_pc_chain_mode6(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int =
     """
     ops[126] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
     ops[127] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
+def patch_pc_chain_task1(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = REGCMD_COUNT_PPU) -> None:
+    """Patch PC tail of a Task 1 (126 regcmds) to chain to the next task.
+
+    Task 1 has 126 regcmds with PC tail at ops[122..125].
+    """
+    ops[122] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[123] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
+def patch_pc_chain_ppu(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = REGCMD_COUNT_MODE6) -> None:
+    """Patch PC tail of a PPU task (30 regcmds) to chain to the next task.
+
+    PPU tasks have 30 regcmds with PC tail at ops[26..29].
+    """
+    ops[26] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[27] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
 
 
 def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:

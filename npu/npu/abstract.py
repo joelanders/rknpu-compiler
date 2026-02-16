@@ -428,8 +428,9 @@ class AbstractConv2DTask(AbstractTask):
         """
         if self.mode == 0:
             if self.is_depthwise:
-                # conv_mode=3 DW: K_eff = C * kH * kW (no channel alignment)
-                return self.C * self.kH * self.kW
+                # conv_mode=3 DW: K_eff uses C aligned to 32 (CNA requires
+                # 32-aligned channel groups for DW mode 3)
+                return self.C_aligned * self.kH * self.kW
             elif self.kH == 1 and self.kW == 1:
                 # 1x1 PW: K = C (aligned to 32 like matmul)
                 return self.C_aligned
@@ -484,12 +485,17 @@ class AbstractConv2DTask(AbstractTask):
             self.inputs[1].size_bytes = weight_size
 
         # Output: FP16 feature layout [N_aligned/8, M_padded, 1, 8]
+        # DW output uses C_aligned (32-aligned) channels since the CNA/DPU
+        # write C_aligned channels even if only C are meaningful.
+        N_out = self.C_aligned if self.is_depthwise else N_al
         if self.outputs:
-            _ensure_min_size(self.outputs[0], N_al * Mp * 2)
+            _ensure_min_size(self.outputs[0], N_out * Mp * 2)
 
         # Bias: FP32 per-channel, N_aligned values
+        # DW bias needs C_aligned values to match register configuration.
+        N_bias = self.C_aligned if self.is_depthwise else N_al
         if self.has_bias and len(self.inputs) >= 3:
-            self.inputs[2].size_bytes = N_al * 4
+            self.inputs[2].size_bytes = N_bias * 4
 
         # Residual: FP16 spatial, same layout as output
         residual_idx = 3 if self.has_bias else 2

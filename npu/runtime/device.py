@@ -552,7 +552,7 @@ class Device:
         if self.dry_run:
             # Skip actual hardware submission
             print(f"\033[93m[Device] DRY_RUN: Skipping submit to NPU (core_mask=0x{core_mask:x})\033[0m")
-            return
+            return 0
 
         try:
             fcntl.ioctl(self.fd, _CMD_SUBMIT, sub)
@@ -562,6 +562,8 @@ class Device:
             raise RuntimeError(
                 f"SUBMIT failed (core_mask=0x{core_mask:x}): {exc}"
             ) from exc
+
+        return sub.hw_elapse_time
 
     # -- reset / close -----------------------------------------------------
 

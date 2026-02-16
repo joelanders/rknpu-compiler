@@ -412,7 +412,7 @@ class Conv2DOp(Op):
     output: Tensor
     kernel_size: tuple[int, int]
     strides: tuple[int, int]
-    padding: str
+    padding: str | tuple[int, int, int, int]
     relu: bool = False
     bias: Tensor | None = None
     residual: Tensor | None = None
@@ -428,16 +428,23 @@ class Conv2DOp(Op):
         Op.__init__(self, self.name, inputs, [self.output])
 
     def _compute_padding(self) -> tuple[int, int, int, int]:
-        """Compute per-side padding (top, bottom, left, right)."""
+        """Compute per-side padding (top, bottom, left, right).
+
+        Accepts explicit tuple (top, bottom, left, right) or string
+        "valid" / "same".
+        """
+        if isinstance(self.padding, tuple):
+            return self.padding
         if self.padding == "valid":
             return (0, 0, 0, 0)
         elif self.padding == "same":
             kH, kW = self.kernel_size
             sH, sW = self.strides
             H, W, C = self.input.shape
-            # Total padding needed to preserve spatial dims
-            pad_h = max((H - 1) * sH + kH - H, 0)
-            pad_w = max((W - 1) * sW + kW - W, 0)
+            H_out = (H + sH - 1) // sH
+            W_out = (W + sW - 1) // sW
+            pad_h = max((H_out - 1) * sH + kH - H, 0)
+            pad_w = max((W_out - 1) * sW + kW - W, 0)
             pad_top = pad_h // 2
             pad_bottom = pad_h - pad_top
             pad_left = pad_w // 2
@@ -532,18 +539,40 @@ class Conv2DOp(Op):
                     tasks.append(task)
                 return tasks
 
-            # Check if M-tiling needed (feature_grains 10-bit limit)
+            # Check if M-tiling needed.
+            # Non-DW: feature_grains 10-bit limit (Mp + 1 <= 1023).
+            # DW: CBUF overflow — input H*W*C may exceed data bank capacity.
             M = compute_task.H_out * compute_task.W_out
             Mp = ((M + 3) // 4) * 4 if M > 1 else M
             max_m = 1020  # largest multiple of 4 where Mp + 1 <= 1023
 
-            if Mp + 1 > 1023:
+            needs_m_tiling = False
+            H_tile_max = 0
+            if is_depthwise:
+                # DW: check CBUF capacity — input H*W*C may exceed data banks
+                from npu.hardware import NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS
+                fd_per_row = W * ((C + 31) // 32) * 32 * 2  # bytes per input row as buffered (C padded to 32)
+                K_eff = C * kH * kW
+                wbpk = K_eff * 2
+                wb = max(1, (wbpk + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE)
+                db = NPU_CBUF_BANKS - wb
+                max_h_input = db * NPU_CBUF_BANK_SIZE // fd_per_row if fd_per_row > 0 else H
+                if H > max_h_input:
+                    needs_m_tiling = True
+                    H_tile_max = (max_h_input - kH) // stride + 1
+                    if H_tile_max < 1:
+                        H_tile_max = 1
+            else:
+                if Mp + 1 > 1023:
+                    needs_m_tiling = True
+                    H_tile_max = max_m // compute_task.W_out
+                    if H_tile_max < 1:
+                        raise ValueError(f"Single row W_out={compute_task.W_out} exceeds max M={max_m}")
+
+            if needs_m_tiling:
                 # Split along H_out rows
                 W_out = compute_task.W_out
                 H_out = compute_task.H_out
-                H_tile_max = max_m // W_out
-                if H_tile_max < 1:
-                    raise ValueError(f"Single row W_out={W_out} exceeds max M={max_m}")
 
                 tasks = []
                 h = 0

@@ -354,13 +354,14 @@ class CompiledModel:
         self.device.sync_to_device(self.mem)
 
         # 4. Submit (single ioctl)
-        elapsed = self.device.submit(
+        hw_ns = self.device.submit(
             self.task_buf,
             core_mask=self.core_mask,
             num_tasks=self._num_tasks,
             task_start=0,
         )
-        self._trace_log('SUBMIT', f"{self._num_tasks} tasks  elapsed={elapsed}ms")
+        self._last_hw_ns = hw_ns or 0
+        self._trace_log('SUBMIT', f"{self._num_tasks} tasks  hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
         # 5. Sync from device (single ioctl)
         self.device.sync_from_device(self.mem)

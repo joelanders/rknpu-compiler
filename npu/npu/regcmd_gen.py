@@ -42,6 +42,7 @@ from ..hardware import (
     CORE_DATAOUT_SIZE_1,
     DPU_DATA_CUBE_CHANNEL, DPU_WDMA_SIZE_0,
     DPU_RDMA_S_POINTER, DPU_RDMA_5014, DPU_EW_CFG,
+    DPU_DST_BASE_ADD, DPU_RDMA_EW_SRC_ADDR,
     BlockType, RegCmd, Task,
 )
 
@@ -191,14 +192,23 @@ def generate_ppu_task(scratch_dma: int = 0) -> Task:
     )
 
 
-def derive_task1(task0: Task, N: int, wbpk: int) -> Task:
+def derive_task1(task0: Task, N: int, wbpk: int,
+                 scratch_dma: int = 0,
+                 has_residual: bool = False,
+                 ew_surf_stride: int = 0) -> Task:
     """Derive Task 1 (pong/delta) from Task 0 by removing init regcmds and
     adjusting N-related registers.
 
     Task 1 has 126 regcmds (4 fewer than Task 0's 130): the first 4 init
     regcmds (CBUF_CON0, DCOMP_REGNUM, DCOMP_CTRL, CONV_CON1) are removed,
     and 7 output-channel registers are patched for N1 = N/2 (or N if N%32!=0).
-    Bit[30] of CNA_CONV_CON2 is set as a continuation flag.
+
+    EW residual fix: the hardware auto-advances the EW surface counter
+    across the ping-pong pair.  Task 0 reads N_aligned/8 EW surfaces;
+    Task 1's counter starts at that offset, causing it to read beyond the
+    residual tensor.  To fix this, we adjust EW_SRC_ADDR backward by
+    N_aligned/8 * ew_surf_stride so the auto-advanced read lands on the
+    correct surfaces (i.e. re-reads the same surfaces as Task 0).
 
     Parameters
     ----------
@@ -208,6 +218,12 @@ def derive_task1(task0: Task, N: int, wbpk: int) -> Task:
         Total output channels.
     wbpk : int
         Weight bytes per kernel (C_cna * kH * kW * elem_size).
+    scratch_dma : int
+        DMA address of scratch memory (unused for output redirect).
+    has_residual : bool
+        Whether the op has fused residual addition (EW pipeline).
+    ew_surf_stride : int
+        EW surface stride in bytes (M_padded * 16 for FP16 features).
     """
     N1 = _compute_n1(N)
     # Hardware registers use aligned N (multiple of 16)
@@ -243,6 +259,16 @@ def derive_task1(task0: Task, N: int, wbpk: int) -> Task:
             body[i] = RegCmd(cmd.block, N1_al - 1, off)
         elif off == DPU_RDMA_5014:
             body[i] = RegCmd(cmd.block, N1_al - 1, off)
+        # EW residual fix: the hardware auto-advances the EW surface
+        # counter.  Task 0 read N_al/8 surfaces, so Task 1's counter
+        # starts at N_al/8.  Subtract N_al/8 * ew_surf_stride from
+        # EW_SRC_ADDR so the auto-advanced reads land on the correct
+        # surfaces (re-reading the same data as Task 0).
+        elif off == DPU_RDMA_EW_SRC_ADDR and has_residual and ew_surf_stride:
+            N_al = _au(N, 16)
+            ew_rewind = (N_al // 8) * ew_surf_stride
+            new_addr = (cmd.value - ew_rewind) & 0xFFFFFFFF
+            body[i] = RegCmd(cmd.block, new_addr, off)
 
     # Append PC tail
     pc_tail = [
@@ -442,7 +468,9 @@ class RegCmdGenerator:
         output_dma = output_handle.dma_addr
         bias_dma = bias_handle.dma_addr if bias_handle else 0
         residual_dma = residual_handle.dma_addr if residual_handle else 0
-
+        # M-tiling: offset residual DMA address by m_offset positions
+        if task.is_mtile and task.m_offset and residual_handle:
+            residual_dma += task.m_offset * 8 * 2  # C2=8 channels × 2 bytes per FP16
         cna, core, dpu = fill_conv_mode0_descriptors(
             C=task.C, H=task.H, W=task.W, N=task.N,
             kH=task.kH, kW=task.kW, stride=task.stride,
@@ -472,7 +500,8 @@ class RegCmdGenerator:
         if has_bias or has_residual:
             H_out_eff = task.H_tile_out if task.is_mtile and task.H_tile_out else task.H_out
             W_out = task.W_out
-            N_aligned = align_up(task.N, 16)
+            # DW mode 3 uses C_aligned (32-aligned) for all channel-related fields
+            N_aligned = align_up(task.C_aligned, 16) if task.is_depthwise else align_up(task.N, 16)
             H_out = task.H_out
             Mp = pad_m(H_out * W_out)
             ew_surf_stride = Mp * 16  # 8 channels × 2 bytes per FP16 surface atom

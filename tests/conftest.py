@@ -241,8 +241,10 @@ def conv2d_graph(H, W, C, N, kH, kW, stride, padding="valid",
 def compute_conv2d_padding(H, W, kH, kW, stride, padding="valid"):
     """Compute per-side padding values for conv2d reference."""
     if padding == "same":
-        pad_h = max((H - 1) * stride + kH - H, 0)
-        pad_w = max((W - 1) * stride + kW - W, 0)
+        H_out = (H + stride - 1) // stride
+        W_out = (W + stride - 1) // stride
+        pad_h = max((H_out - 1) * stride + kH - H, 0)
+        pad_w = max((W_out - 1) * stride + kW - W, 0)
         return pad_h // 2, pad_h - pad_h // 2, pad_w // 2, pad_w - pad_w // 2
     return 0, 0, 0, 0
 

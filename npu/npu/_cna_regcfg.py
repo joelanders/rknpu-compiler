@@ -404,24 +404,66 @@ def _fill_dw_mode3_descriptors(
     H_tile_out: int | None = None,
     m_offset: int = 0,
 ):
-    """Compute CNA/CORE/DPU descriptors for depthwise conv_mode=3."""
+    """Compute CNA/CORE/DPU descriptors for depthwise conv_mode=3.
+
+    For M-tiling (H_tile_out is not None), the caller passes the FULL input
+    dimensions (H, pad_top, pad_bottom) and m_offset = h_start * W_out.
+    This function computes the per-tile input window, per-tile padding,
+    and address offsets internally.
+    """
     pc = PREC_FP16_CFG
     elem_size = pc.elem_size
+    C2 = 8  # FP16 channel group size
 
     assert N == C, f"Depthwise requires N==C, got N={N}, C={C}"
 
-    H_out = (H + pad_top + pad_bottom - kH) // stride + 1
-    W_out = (W + pad_left + pad_right - kW) // stride + 1
-    M_padded_full = pad_m(H_out * W_out)
-    N_aligned = align_up(N, 16)
+    # DW mode 3 requires C to be 32-aligned for CNA channel group processing.
+    # Non-32-aligned C (e.g. 144) causes hardware timeout.
+    C_al32 = align_up(C, 32)
 
-    K_eff = C * kH * kW
+    H_out_full = (H + pad_top + pad_bottom - kH) // stride + 1
+    W_out = (W + pad_left + pad_right - kW) // stride + 1
+    M_padded_full = pad_m(H_out_full * W_out)
+    N_aligned = align_up(C_al32, 16)
+
+    if H_tile_out is not None:
+        # M-tiling: compute per-tile input window and padding
+        H_out_eff = H_tile_out
+        h_start = m_offset // W_out  # starting output row
+
+        # Input row range needed for output rows [h_start, h_start + H_tile_out)
+        in_top = h_start * stride - pad_top
+        in_bot = (h_start + H_tile_out - 1) * stride + kH - 1 - pad_top
+
+        tile_pad_top = max(0, -in_top)
+        tile_pad_bot = max(0, in_bot - (H - 1))
+        actual_in_start = max(0, in_top)
+        actual_in_end = min(H - 1, in_bot)
+        tile_H = actual_in_end - actual_in_start + 1
+
+        # Address offsets: input rows start at actual_in_start
+        # In [C/C2, M_pad, 1, C2] layout, row offset within each surface
+        # is actual_in_start * W positions * C2 * elem_size bytes
+        input_addr = input_dma + actual_in_start * W * C2 * elem_size
+        output_addr = output_dma + m_offset * C2 * elem_size
+    else:
+        H_out_eff = H_out_full
+        tile_H = H
+        tile_pad_top = pad_top
+        tile_pad_bot = pad_bottom
+        input_addr = input_dma
+        output_addr = output_dma
+
+    M = H_out_eff * W_out
+
+    K_eff = C_al32 * kH * kW
     wbpk = K_eff * elem_size
 
-    fd_bytes = H * W * C * elem_size
+    fd_bytes = tile_H * W * C_al32 * elem_size
     data_bank, weight_bank, kernel_groups = _allocate_cbuf(
         fd_bytes, wbpk, 1, fixed_groups=0)
 
+    # line_stride and surf_stride use FULL H (DRAM layout unchanged by tiling)
     line_stride = W * 4
     # Same encoding as mode 0 (S - 4*W, S = pad_m(H*W)).
     surf_stride = (pad_m(H * W) - 4 * W) & 0xFFFFFFF   # see mode 0
@@ -431,12 +473,12 @@ def _fill_dw_mode3_descriptors(
         in_precision=pc.cna_precision,
         proc_precision=pc.cna_precision,
         datain_width=W,
-        datain_height=H,
-        datain_channel=C,
-        datain_channel_upper=min(C - 1, 63) if C > 64 else None,
+        datain_height=tile_H,
+        datain_channel=C_al32,
+        datain_channel_upper=(C_al32 - 1) % 64 if C_al32 > 64 else None,
         dataout_width=W_out,
-        dataout_height=H_out,
-        dataout_atomics=H_out * W_out,
+        dataout_height=H_out_eff,
+        dataout_atomics=M,
         weight_width=kW,
         weight_height=kH,
         weight_kernels=1,
@@ -444,19 +486,19 @@ def _fill_dw_mode3_descriptors(
         weight_bytes=wbpk,
         conv_x_stride=stride,
         conv_y_stride=stride,
-        pad_left=pad_left, pad_top=pad_top,
-        pad_right=pad_right, pad_bottom=pad_bottom,
-        feature_grains=_feature_grains(H, kH, pad_top, W * ((C + 31) // 32), data_bank),
+        pad_left=pad_left, pad_top=tile_pad_top,
+        pad_right=pad_right, pad_bottom=tile_pad_bot,
+        feature_grains=_feature_grains(tile_H, kH, tile_pad_top, W * (C_al32 // 32), data_bank),
         data_bank=data_bank,
         weight_bank=weight_bank,
         kernel_groups=kernel_groups,
-        data_entries=W * ((C + 31) // 32),
-        feature_base_addr=input_dma,
+        data_entries=W * (C_al32 // 32),
+        feature_base_addr=input_addr,
         line_stride=line_stride,
         surf_stride=surf_stride,
         dma_width=W,
-        dma_height=H,
-        dma_channel=C,
+        dma_height=tile_H,
+        dma_channel=C_al32,
         decompress_addr0=weights_dma,
     )
 
@@ -464,7 +506,7 @@ def _fill_dw_mode3_descriptors(
         proc_precision=pc.cna_precision,
         qd_en=0,
         dw_flag=1,
-        dataout_height=H_out - 1,
+        dataout_height=H_out_eff - 1,
         dataout_width=W_out - 1,
         dataout_channel=N_aligned - 1,
     )
@@ -475,10 +517,10 @@ def _fill_dw_mode3_descriptors(
         in_precision=pc.cna_precision,
         proc_precision=pc.cna_precision,
         fp32tofp16_en=1,
-        dst_base_addr=output_dma,
+        dst_base_addr=output_addr,
         dst_surf_stride=M_padded_full,
         width=W_out - 1,
-        height=H_out - 1,
+        height=H_out_eff - 1,
         channel=N_aligned - 1,
         size_e_2=3, size_e_1=3, size_e_0=3,
         surf_add=M_padded_full * 4,

@@ -75,6 +75,9 @@ class Allocator:
         """Allocate buffers for all tensors in NPU graph.
 
         Performs liveness analysis and assigns DMA addresses to TensorHandles.
+        Graph inputs (host-written tensors like weights, biases, user inputs)
+        are allocated first in a separate region so their data is never
+        overwritten by intermediate tensor reuse.
 
         Args:
             npu_graph: NpuGraph to allocate
@@ -86,10 +89,24 @@ class Allocator:
         analyzer = LivenessAnalyzer()
         analyzer.analyze(npu_graph)
 
-        # Step 2: Allocate buffers in task order, reusing freed buffers
+        # Step 2: Allocate graph inputs first (host-written, must persist
+        # for the entire execution — cannot be reused by intermediates)
+        graph_input_ids: set[int] = set()
+        for name in npu_graph.inputs:
+            handle = npu_graph.get_tensor(name)
+            if handle is not None:
+                handle_id = id(handle)
+                graph_input_ids.add(handle_id)
+                if handle_id not in self.allocated:
+                    addr = self._allocate_buffer(handle.size_bytes)
+                    handle.dma_addr = addr
+                    self.allocated[handle_id] = (handle, addr, handle.size_bytes)
+
+        # Step 3: Allocate intermediate/output buffers in task order,
+        # reusing freed buffers.  Graph inputs are never freed.
         for task_index, task in enumerate(npu_graph.tasks):
-            # Free buffers whose last_use was a previous task
-            self._free_dead_buffers_before_task(task_index, npu_graph.tasks)
+            self._free_dead_buffers_before_task(
+                task_index, npu_graph.tasks, graph_input_ids)
 
             # Allocate inputs that haven't been allocated yet
             for handle in task.inputs:
@@ -101,17 +118,6 @@ class Allocator:
 
             # Allocate outputs
             for handle in task.outputs:
-                handle_id = id(handle)
-                if handle_id not in self.allocated:
-                    addr = self._allocate_buffer(handle.size_bytes)
-                    # Assign address to handle
-                    handle.dma_addr = addr
-                    self.allocated[handle_id] = (handle, addr, handle.size_bytes)
-
-        # Step 3: Allocate graph inputs (tensors with no producer)
-        for name in npu_graph.inputs:
-            handle = npu_graph.get_tensor(name)
-            if handle is not None:
                 handle_id = id(handle)
                 if handle_id not in self.allocated:
                     addr = self._allocate_buffer(handle.size_bytes)
@@ -148,18 +154,21 @@ class Allocator:
         self.current_addr += aligned_size
         return addr
 
-    def _free_dead_buffers_before_task(self, task_index: int, tasks: list['AbstractTask']) -> None:
+    def _free_dead_buffers_before_task(self, task_index: int,
+                                       tasks: list['AbstractTask'],
+                                       protected_ids: set[int] | None = None) -> None:
         """Free buffers whose last_use is before the given task index.
 
         Args:
             task_index: Index of current task
             tasks: List of all tasks
+            protected_ids: Handle IDs that must never be freed (graph inputs)
         """
-        current_task = tasks[task_index]
-
         # Find handles whose last_use is a previous task
         to_free = []
         for handle_id, (handle, addr, size) in self.allocated.items():
+            if protected_ids and handle_id in protected_ids:
+                continue  # Never free graph inputs
             if handle.last_use is not None:
                 # Find index of last_use task
                 try:

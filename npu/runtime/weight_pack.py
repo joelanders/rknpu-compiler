@@ -155,9 +155,13 @@ def _pack_dw_weights(buf, wdata_fp16, C_in, kH, kW):
 
     Weight is a flat FP16 buffer (weight_kernels=1, no NK tiling).
     Layout: hw[g*G*kH*kW + pos*G + c_local] = kernel[g*G+c_local, pos]
+
+    C_in is padded up to the next multiple of 32 because DW mode 3
+    requires 32-aligned channel groups in the CNA.
     """
     G = 32
-    K_eff_dw = C_in * kH * kW
+    C_al32 = align_up(C_in, G)
+    K_eff_dw = C_al32 * kH * kW
     K_eff_al = align_up(K_eff_dw, 32)
     flat = np.zeros(K_eff_al, dtype=np.float16)
     n_groups = (C_in + G - 1) // G

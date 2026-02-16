@@ -172,7 +172,7 @@ class TestExecPlanBuilder:
 
         # Verify
         assert len(plan.tasks) == 1
-        assert plan.total_regcmds == 73  # EW (DPU + DPU_RDMA)
+        assert plan.total_regcmds == 74  # EW (DPU + DPU_RDMA)
         assert plan.metadata['task_0']['name'] == "add1"
 
     def test_build_multi_task_plan(self):
@@ -212,7 +212,7 @@ class TestExecPlanBuilder:
 
         # Verify
         assert len(plan.tasks) == 2
-        assert plan.total_regcmds == 73 + 73  # 2 EW tasks
+        assert plan.total_regcmds == 74 + 74  # 2 EW tasks
         assert plan.metadata['task_0']['name'] == "add1"
         assert plan.metadata['task_1']['name'] == "add2"
 

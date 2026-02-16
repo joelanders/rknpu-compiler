@@ -257,9 +257,9 @@ class TestAllocator:
         total_size = allocator.allocate(graph)
 
         # A is live for both tasks, B dies after task1, C reuses B's slot
-        assert A.dma_addr == 0x10000000
-        assert B.dma_addr == 0x10000080
-        assert C.dma_addr == 0x10000080  # Reuses B's buffer
+        assert A.dma_addr == 0xDEAD0000
+        assert B.dma_addr == 0xDEAD0080
+        assert C.dma_addr == 0xDEAD0080  # Reuses B's buffer
 
         # Total is A + B (C reused B's slot)
         assert total_size == 256

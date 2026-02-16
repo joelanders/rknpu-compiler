@@ -39,12 +39,12 @@ def scatter_conv2d_feature(buf_np, data_fp16, C, H, W, C_al):
 def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
     """Scatter [H_out, W_out, N] FP16 residual into NPU feature layout."""
     buf_np[:] = 0
-    for h in range(H_out):
-        for w in range(W_out):
-            m = h * W_out + w
-            for n in range(N):
-                idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
-                buf_np[idx] = data_fp16[h, w, n]
+    h_vals = np.arange(H_out, dtype=np.intp).reshape(H_out, 1, 1)
+    w_vals = np.arange(W_out, dtype=np.intp).reshape(1, W_out, 1)
+    m_vals = h_vals * W_out + w_vals  # [H_out, W_out, 1]
+    n_vals = np.arange(N, dtype=np.intp).reshape(1, 1, N)
+    idx = feature_index(N_al, M_pad, 1, C2, n_vals + 1, m_vals + 1, 1)
+    buf_np[idx.ravel()] = data_fp16.ravel()
 
 
 def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
@@ -62,14 +62,12 @@ def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
 
 def gather_conv2d_output(npu_data, N, H_out, W_out, N_al, M_pad):
     """Gather NPU feature layout into [H_out, W_out, N] float32 array."""
-    result = np.zeros((H_out, W_out, N), dtype=np.float32)
-    for h in range(H_out):
-        for w in range(W_out):
-            m = h * W_out + w
-            for n in range(N):
-                idx = feature_index(N_al, M_pad, 1, C2, n + 1, m + 1, 1)
-                result[h, w, n] = float(npu_data[idx])
-    return result
+    h_vals = np.arange(H_out, dtype=np.intp).reshape(H_out, 1, 1)
+    w_vals = np.arange(W_out, dtype=np.intp).reshape(1, W_out, 1)
+    m_vals = h_vals * W_out + w_vals  # [H_out, W_out, 1]
+    n_vals = np.arange(N, dtype=np.intp).reshape(1, 1, N)
+    idx = feature_index(N_al, M_pad, 1, C2, n_vals + 1, m_vals + 1, 1)
+    return npu_data[idx.ravel()].reshape(H_out, W_out, N).astype(np.float32)
 
 
 def gather_elementwise(npu_data, H, C, H_al):

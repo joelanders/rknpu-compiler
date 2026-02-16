@@ -295,13 +295,21 @@ class CompiledModel:
                     H_al = _align_up(H, 8)
                     self._gather_meta[name] = ('ew', H, C, C, H_al, 8)
 
-        # Pre-compute output buffer regions to zero
-        self._zero_regions = []
-        for name, t in plan.tensors.items():
-            if not t.is_input:
-                offset = self.tensor_offsets[name]
-                size = self.tensor_sizes[name]
-                self._zero_regions.append((name, offset, size))
+        # Pre-compute sync regions: only need to flush input regions to
+        # device and invalidate output regions from device.  Intermediate
+        # tensors stay in DMA memory — the NPU writes them before reading.
+        self._input_sync_regions = []  # (offset, size) for sync_to_device
+        for name in self._activation_names:
+            if name in self.tensor_offsets:
+                off = self.tensor_offsets[name]
+                sz = self.tensor_sizes[name]
+                self._input_sync_regions.append((off, sz))
+        self._output_sync_regions = []  # (offset, size) for sync_from_device
+        for name in self._output_names:
+            if name in self.tensor_offsets:
+                off = self.tensor_offsets[name]
+                sz = self.tensor_sizes[name]
+                self._output_sync_regions.append((off, sz))
 
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
@@ -350,14 +358,13 @@ class CompiledModel:
                 _, H, C, H_al, C2 = meta
                 scatter_elementwise(buf_view, data_fp16, H, C, H_al)
 
-        # 2. Zero output and intermediate regions
-        for name, offset, size in self._zero_regions:
-            self.mem._mmap[offset:offset + size] = bytes(size)
+        # 2. Sync only input regions to device (not the entire buffer).
+        # Weights are synced once at compile time and don't change.
+        # Intermediate tensors are written by the NPU before being read.
+        for off, sz in self._input_sync_regions:
+            self.device.sync_to_device(self.mem, offset=off, size=sz)
 
-        # 3. Sync entire tensor buffer to device (single ioctl)
-        self.device.sync_to_device(self.mem)
-
-        # 4. Submit (single ioctl)
+        # 3. Submit (single ioctl — all tasks PC-chained)
         hw_ns = self.device.submit(
             self.task_buf,
             core_mask=self.core_mask,
@@ -367,10 +374,11 @@ class CompiledModel:
         self._last_hw_ns = hw_ns or 0
         self._trace_log('SUBMIT', f"{self._num_tasks} tasks  hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
-        # 5. Sync from device (single ioctl)
-        self.device.sync_from_device(self.mem)
+        # 4. Sync only output regions from device
+        for off, sz in self._output_sync_regions:
+            self.device.sync_from_device(self.mem, offset=off, size=sz)
 
-        # 6. Gather outputs
+        # 5. Gather outputs
         outputs = {}
         for name in self._output_names:
             meta = self._gather_meta.get(name)
@@ -390,7 +398,7 @@ class CompiledModel:
                 npu_data = self._tensor_np(name, np.float16)
                 outputs[name] = gather_elementwise(npu_data, H, C, H_al)
 
-        # 7. Software residual add: the DPU EW surface counter persists
+        # 6. Software residual add: the DPU EW surface counter persists
         # across ioctl submissions and can't be reliably reset, so residual
         # addition is done in software to guarantee correctness.
         for out_name, res_name in self._software_residual_map.items():
@@ -398,8 +406,8 @@ class CompiledModel:
                 res_fp16 = inputs[res_name].astype(np.float16).astype(np.float32)
                 outputs[out_name] = outputs[out_name] + res_fp16
 
-        total_ms = int((time.time() - start) * 1000)
-        self._trace_log('DONE', f"inference done  {total_ms}ms")
+        total_ms = (time.time() - start) * 1000
+        self._trace_log('DONE', f"inference done  {total_ms:.1f}ms")
 
         return outputs
 

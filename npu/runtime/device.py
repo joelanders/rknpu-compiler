@@ -452,29 +452,45 @@ class Device:
 
     # -- cache sync --------------------------------------------------------
 
-    def sync_to_device(self, buf, label=""):
-        """Flush CPU caches so the NPU sees the latest data."""
+    def sync_to_device(self, buf, label="", offset=0, size=None):
+        """Flush CPU caches so the NPU sees the latest data.
+
+        Args:
+            buf: Buffer to sync.
+            label: Debug label.
+            offset: Byte offset within buffer (default 0 = start).
+            size: Number of bytes to sync (default None = entire buffer).
+        """
         if buf.obj_addr == 0:
             return
+        sync_size = size if size is not None else buf.size
         debug.log_sync_to_device(buf, label)
         if self.dry_run:
-            # Skip actual hardware operation
             return
-        ms = _RknpuMemSync(flags=SYNC_TO_DEVICE, obj_addr=buf.obj_addr, size=buf.size)
+        ms = _RknpuMemSync(flags=SYNC_TO_DEVICE, obj_addr=buf.obj_addr,
+                           offset=offset, size=sync_size)
         try:
             fcntl.ioctl(self.fd, _CMD_MEM_SYNC, ms)
         except OSError as exc:
             raise RuntimeError(f"SYNC_TO_DEVICE failed: {exc}") from exc
 
-    def sync_from_device(self, buf, label=""):
-        """Invalidate CPU caches so the CPU sees NPU-written data."""
+    def sync_from_device(self, buf, label="", offset=0, size=None):
+        """Invalidate CPU caches so the CPU sees NPU-written data.
+
+        Args:
+            buf: Buffer to sync.
+            label: Debug label.
+            offset: Byte offset within buffer (default 0 = start).
+            size: Number of bytes to sync (default None = entire buffer).
+        """
         if buf.obj_addr == 0:
             return
+        sync_size = size if size is not None else buf.size
         if self.dry_run:
-            # Skip actual hardware operation
             debug.log_sync_from_device(buf, label)
             return
-        ms = _RknpuMemSync(flags=SYNC_FROM_DEVICE, obj_addr=buf.obj_addr, size=buf.size)
+        ms = _RknpuMemSync(flags=SYNC_FROM_DEVICE, obj_addr=buf.obj_addr,
+                           offset=offset, size=sync_size)
         try:
             fcntl.ioctl(self.fd, _CMD_MEM_SYNC, ms)
         except OSError:

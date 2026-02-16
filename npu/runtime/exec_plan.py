@@ -281,9 +281,8 @@ class ExecPlanBuilder:
         plan.metadata['conv2d_bias_meta'] = conv2d_bias_meta
 
         # Residual metadata: same spatial FP16 layout as conv output.
-        # Hardware EW is disabled; residual add is done in software.
         conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
-        software_residual_map = {}  # output_name → residual_input_name
+        software_residual_map = {}  # output_name → residual_input_name (for graph-level inputs)
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
             if isinstance(abstract_task, AbstractConv2DTask) and abstract_task.has_residual:
                 t = abstract_task
@@ -457,23 +456,19 @@ class ExecPlanBuilder:
             if abstract_task.has_residual and len(abstract_task.inputs) > residual_idx:
                 residual_handle = abstract_task.inputs[residual_idx]
 
-            # Residual is handled in software after inference (see
-            # CompiledModel.__call__) to avoid DPU EW surface counter
-            # contamination.  The hardware EW pipeline's internal counter
-            # persists across ioctl submissions and cannot be reliably
-            # reset, causing stale reads when tests run in sequence.
             task0 = regcmd_generator.generate_conv_mode0(
                 abstract_task,
                 input_handle,
                 weight_handle,
                 output_handle,
                 bias_handle=bias_handle,
-                residual_handle=None,
+                residual_handle=residual_handle,
             )
 
-            # 3-task ping-pong pipeline: Task 0 + Task 1 (with bit[30]) + PPU
+            # 3-task ping-pong pipeline: Task 0 + Task 1 (pong) + PPU
             # Only for standard (non-depthwise) convolutions — DW weight
             # layout differs and the N-split formula doesn't apply.
+            has_res = abstract_task.has_residual and residual_handle is not None
             if (len(task0.regcmds) == 130
                     and not abstract_task.is_depthwise
                     and abstract_task.groups == 1):
@@ -488,7 +483,6 @@ class ExecPlanBuilder:
                 # PPU is a no-op — uses weight buffer as scratch memory
                 scratch_dma = weight_handle.dma_addr
 
-                has_res = abstract_task.has_residual and residual_handle is not None
                 task1 = derive_task1(task0, abstract_task.N, wbpk,
                                      scratch_dma=scratch_dma,
                                      has_residual=has_res)

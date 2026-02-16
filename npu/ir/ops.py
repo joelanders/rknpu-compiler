@@ -540,7 +540,8 @@ class Conv2DOp(Op):
                 return tasks
 
             # Check if M-tiling needed.
-            # Non-DW: feature_grains 10-bit limit (Mp + 1 <= 1023).
+            # Non-DW: feature_grains 10-bit limit (Mp + 1 <= 1023) OR
+            #         CBUF overflow (Mp * K_aligned * 2 exceeds data banks).
             # DW: CBUF overflow — input H*W*C may exceed data bank capacity.
             M = compute_task.H_out * compute_task.W_out
             Mp = ((M + 3) // 4) * 4 if M > 1 else M
@@ -568,6 +569,22 @@ class Conv2DOp(Op):
                     H_tile_max = max_m // compute_task.W_out
                     if H_tile_max < 1:
                         raise ValueError(f"Single row W_out={compute_task.W_out} exceeds max M={max_m}")
+                # Also check CBUF capacity for 1x1 convolutions (pure matmul
+                # behavior — all M positions must fit in CBUF simultaneously).
+                # Larger kernels use CNA sliding-window processing, so the
+                # feature_grains check above is sufficient.
+                if kH == 1 and kW == 1:
+                    from npu.npu.regcmd_gen import compute_m_tile
+                    from npu.npu.alignment import align_up as _align_up
+                    K_eff = _align_up(C, 32)
+                    m_tile_cbuf = compute_m_tile(K_eff, Mp)
+                    if m_tile_cbuf < Mp:
+                        needs_m_tiling = True
+                        h_cbuf = m_tile_cbuf // compute_task.W_out
+                        if h_cbuf < 1:
+                            h_cbuf = 1
+                        if H_tile_max == 0 or h_cbuf < H_tile_max:
+                            H_tile_max = h_cbuf
 
             if needs_m_tiling:
                 # Split along H_out rows

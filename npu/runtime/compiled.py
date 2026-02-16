@@ -345,9 +345,8 @@ class CompiledModel:
 
             buf_view = self._tensor_np(name, np.float16)
             if meta[0] == 'conv2d_residual':
-                # Skip scatter: residual add is done in software after
-                # inference to avoid DPU EW surface counter issues.
-                continue
+                _, N_r, H_out, W_out, N_al, M_pad = meta
+                scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
             elif meta[0] == 'conv2d':
                 _, C_in, H_in, W_in, C_al = meta
                 scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
@@ -397,14 +396,6 @@ class CompiledModel:
                 _, H, C, C_al, H_al, C2 = meta
                 npu_data = self._tensor_np(name, np.float16)
                 outputs[name] = gather_elementwise(npu_data, H, C, H_al)
-
-        # 6. Software residual add: the DPU EW surface counter persists
-        # across ioctl submissions and can't be reliably reset, so residual
-        # addition is done in software to guarantee correctness.
-        for out_name, res_name in self._software_residual_map.items():
-            if out_name in outputs and res_name in inputs:
-                res_fp16 = inputs[res_name].astype(np.float16).astype(np.float32)
-                outputs[out_name] = outputs[out_name] + res_fp16
 
         total_ms = (time.time() - start) * 1000
         self._trace_log('DONE', f"inference done  {total_ms:.1f}ms")

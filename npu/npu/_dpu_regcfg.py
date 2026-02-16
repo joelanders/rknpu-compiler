@@ -643,6 +643,13 @@ def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned,
     # RDMA_5034: 0x01 for bias-only, 0x40000008 when EW residual is active
     rdma_5034 = 0x40000008 if has_residual else 0x01
 
+    # RDMA_504C/506C: post-tile surface skip stride for EW reads.
+    # Formula: 2 * ew_surf_stride - M_tile * 16
+    # When not M-tiled (M_tile == M_full), this equals ew_surf_stride.
+    # When M-tiled, M_tile < M_full and the value differs.
+    M_tile = H_out * W_out
+    ew_skip = (2 * ew_surf_stride - M_tile * 16) if has_residual else 0
+
     i = start_idx
     ops[i] = npuop(OP_REG_DPU_RDMA, W_out - 1, DPU_RDMA_500C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, H_out - 1, DPU_RDMA_5010); i += 1
@@ -658,8 +665,8 @@ def gen_bias_rdma_block(ops, start_idx, W_out, H_out, N_aligned,
     rdma_line_stride = 0x17856 if conv_mode == 3 else 0x17850
     ops[i] = npuop(OP_REG_DPU_RDMA, rdma_line_stride, DPU_RDMA_LINE_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_504C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, ew_skip, DPU_RDMA_504C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride if has_residual else 0, DPU_RDMA_506C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, ew_skip, DPU_RDMA_506C); i += 1
     return i

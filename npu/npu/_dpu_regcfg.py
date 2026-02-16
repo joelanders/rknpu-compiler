@@ -465,6 +465,7 @@ def gen_ew_op(
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
+    ops[i] = npuop(OP_NONE, 0, 0); i += 1  # Padding NOP (keep count even for PC chain)
 
     # ---- PC control tail (4 commands) ----
     _write_pc_tail(ops, i, TASK_EW_ENABLE_MASK)

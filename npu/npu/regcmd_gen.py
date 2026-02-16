@@ -342,6 +342,15 @@ def patch_pc_chain_ppu(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = R
     ops[27] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
 
 
+def patch_pc_chain_ew(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = REGCMD_COUNT_MODE6) -> None:
+    """Patch PC tail of an EW task (74 regcmds) to chain to the next task.
+
+    EW tasks have 74 regcmds with PC tail at ops[70..73].
+    """
+    ops[70] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[71] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
 def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:
     """Compute maximum M_tile that fits in CBUF for given K_aligned (FP16).
 
@@ -433,7 +442,7 @@ class RegCmdGenerator:
 
     This is the correct implementation ported from rknpu-py.
     """
-    base_addr: int = 0x10000000
+    base_addr: int = 0xDEAD0000
 
     def generate_conv_mode0(
         self,

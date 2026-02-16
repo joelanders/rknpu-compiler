@@ -192,8 +192,8 @@ TASK_PPU_INT_MASK     = 0x0C00 # PPU interrupt
 TASK_PPU_INT_CLEAR    = 0x1FFFF # Clear all interrupts
 
 # Elementwise task (DPU + DPU_RDMA)
-REGCMD_COUNT_EW       = 73     # Regcmds per elementwise task
-REGCFG_AMOUNT_EW      = 69     # Data commands for elementwise
+REGCMD_COUNT_EW       = 74     # Regcmds per elementwise task (must be even for PC chain)
+REGCFG_AMOUNT_EW      = 70     # Data commands for elementwise
 TASK_EW_ENABLE_MASK   = 0x0018 # DPU + DPU_RDMA
 TASK_EW_INT_MASK      = 0x0300 # DPU interrupt
 TASK_EW_INT_CLEAR     = 0x1FFFF # Clear all interrupts

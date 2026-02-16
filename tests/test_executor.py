@@ -28,7 +28,7 @@ class TestExecPlan:
 
         assert len(plan.tasks) == 0
         assert plan.total_regcmds == 0
-        assert plan.base_addr == 0x10000000
+        assert plan.base_addr == 0xDEAD0000
 
     def test_add_task(self):
         """Test adding tasks to plan."""

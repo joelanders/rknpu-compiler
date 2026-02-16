@@ -30,7 +30,7 @@ from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
 
 from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 
-BASE = 0x10000000  # Allocator base address
+BASE = 0xDEAD0000  # Allocator base address (must not collide with HW config values like 0x108202C0)
 
 
 class _BufferView:

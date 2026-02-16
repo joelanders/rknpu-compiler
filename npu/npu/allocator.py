@@ -57,7 +57,7 @@ class Allocator:
         base_addr: Base DMA address for allocations
         alignment: Byte alignment requirement (default: 16 for NPU)
     """
-    base_addr: int = 0x10000000  # Default base address (256MB)
+    base_addr: int = 0xDEAD0000  # Must match compiled.py BASE (avoids config value collision)
     alignment: int = 16
 
     # Internal state
@@ -194,7 +194,7 @@ class SimpleAllocator:
     Attributes:
         base_addr: Base DMA address for allocations
     """
-    base_addr: int = 0x10000000
+    base_addr: int = 0xDEAD0000
 
     def allocate(self, npu_graph: 'NpuGraph') -> int:
         """Allocate buffers sequentially (no reuse).

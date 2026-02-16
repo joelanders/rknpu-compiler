@@ -52,7 +52,7 @@ class ExecPlan:
     tasks: list['Task'] = field(default_factory=list)
     regcmd_buffer: bytes = b''
     total_regcmds: int = 0
-    base_addr: int = 0x10000000
+    base_addr: int = 0xDEAD0000
     metadata: dict = field(default_factory=dict)
     inputs: list[TensorInfo] = field(default_factory=list)
     outputs: list[TensorInfo] = field(default_factory=list)
@@ -172,8 +172,9 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
     """
     from ..npu.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
                                    patch_pc_chain_task1, patch_pc_chain_ppu,
-                                   _REGCMD_COUNT_TASK1)
-    from ..hardware import TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK
+                                   patch_pc_chain_ew, _REGCMD_COUNT_TASK1)
+    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
+                            TASK_EW_ENABLE_MASK)
 
     num_tasks = len(plan.tasks)
     for i in range(num_tasks - 1):
@@ -191,6 +192,8 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
         task = plan.tasks[i]
         if task.enable_mask == TASK_PPU_ENABLE_MASK:
             patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_EW_ENABLE_MASK:
+            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
         elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
             if n_cmds_i == _REGCMD_COUNT_TASK1:
                 patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
@@ -211,7 +214,7 @@ class ExecPlanBuilder:
     Attributes:
         base_addr: Base DMA address (should match Allocator's base_addr)
     """
-    base_addr: int = 0x10000000
+    base_addr: int = 0xDEAD0000
 
     def build(self, npu_graph, regcmd_generator) -> ExecPlan:
         """Build an ExecPlan from an NpuGraph.

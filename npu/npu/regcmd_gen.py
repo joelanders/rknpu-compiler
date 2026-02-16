@@ -203,12 +203,9 @@ def derive_task1(task0: Task, N: int, wbpk: int,
     regcmds (CBUF_CON0, DCOMP_REGNUM, DCOMP_CTRL, CONV_CON1) are removed,
     and 7 output-channel registers are patched for N1 = N/2 (or N if N%32!=0).
 
-    EW residual fix: the hardware auto-advances the EW surface counter
-    across the ping-pong pair.  Task 0 reads N_aligned/8 EW surfaces;
-    Task 1's counter starts at that offset, causing it to read beyond the
-    residual tensor.  To fix this, we adjust EW_SRC_ADDR backward by
-    N_aligned/8 * ew_surf_stride so the auto-advanced read lands on the
-    correct surfaces (i.e. re-reads the same surfaces as Task 0).
+    Note: residual (EW) ops currently use single-task mode to avoid EW
+    surface counter contamination.  If has_residual is set, Task 1's WDMA
+    output is redirected to scratch memory as a safety measure.
 
     Parameters
     ----------
@@ -219,11 +216,11 @@ def derive_task1(task0: Task, N: int, wbpk: int,
     wbpk : int
         Weight bytes per kernel (C_cna * kH * kW * elem_size).
     scratch_dma : int
-        DMA address of scratch memory (unused for output redirect).
+        DMA address of scratch memory (PPU no-op target).
     has_residual : bool
-        Whether the op has fused residual addition (EW pipeline).
+        Whether the op has fused residual addition (triggers WDMA redirect).
     ew_surf_stride : int
-        EW surface stride in bytes (M_padded * 16 for FP16 features).
+        Unused, kept for API compatibility.
     """
     N1 = _compute_n1(N)
     # Hardware registers use aligned N (multiple of 16)
@@ -259,16 +256,12 @@ def derive_task1(task0: Task, N: int, wbpk: int,
             body[i] = RegCmd(cmd.block, N1_al - 1, off)
         elif off == DPU_RDMA_5014:
             body[i] = RegCmd(cmd.block, N1_al - 1, off)
-        # EW residual fix: the hardware auto-advances the EW surface
-        # counter.  Task 0 read N_al/8 surfaces, so Task 1's counter
-        # starts at N_al/8.  Subtract N_al/8 * ew_surf_stride from
-        # EW_SRC_ADDR so the auto-advanced reads land on the correct
-        # surfaces (re-reading the same data as Task 0).
-        elif off == DPU_RDMA_EW_SRC_ADDR and has_residual and ew_surf_stride:
-            N_al = _au(N, 16)
-            ew_rewind = (N_al // 8) * ew_surf_stride
-            new_addr = (cmd.value - ew_rewind) & 0xFFFFFFFF
-            body[i] = RegCmd(cmd.block, new_addr, off)
+        # Residual WDMA redirect: send Task 1's output to scratch.
+        # Task 0 already wrote the correct output with proper EW data.
+        # The auto-advanced EW counter causes Task 1 to read wrong
+        # surfaces, so we discard its output to preserve Task 0's result.
+        elif off == DPU_DST_BASE_ADD and has_residual and scratch_dma:
+            body[i] = RegCmd(cmd.block, scratch_dma & 0xFFFFFFFF, off)
 
     # Append PC tail
     pc_tail = [
@@ -480,6 +473,9 @@ class RegCmdGenerator:
         # M-tiling: offset residual DMA address by m_offset positions
         if task.is_mtile and task.m_offset and residual_handle:
             residual_dma += task.m_offset * 8 * 2  # C2=8 channels × 2 bytes per FP16
+        has_bias = task.has_bias and bias_handle is not None
+        has_residual = task.has_residual and residual_handle is not None
+
         cna, core, dpu = fill_conv_mode0_descriptors(
             C=task.C, H=task.H, W=task.W, N=task.N,
             kH=task.kH, kW=task.kW, stride=task.stride,
@@ -490,9 +486,9 @@ class RegCmdGenerator:
             output_dma=output_dma,
             relu=task.relu,
             clip_max=task.clip_max,
-            has_bias=task.has_bias,
+            has_bias=has_bias,
             bias_dma=bias_dma,
-            has_residual=task.has_residual,
+            has_residual=has_residual,
             groups=task.groups,
             H_tile_out=task.H_tile_out if task.is_mtile else None,
             m_offset=task.m_offset if task.is_mtile else 0,
@@ -500,9 +496,6 @@ class RegCmdGenerator:
             conv_mode=task.conv_mode,
             mode3_n_idx=getattr(task, 'mode3_n_idx', 0),
         )
-
-        has_bias = task.has_bias and bias_handle is not None
-        has_residual = task.has_residual and residual_handle is not None
 
         # 130-regcmd template for bias/residual (DPU_RDMA block carries LINE_STRIDE)
         # Mode 3 without bias uses 112-regcmd template (DPU_RDMA LINE_STRIDE not needed)

@@ -136,6 +136,8 @@ class CompiledModel:
         self._conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
         self._conv2d_bias_meta = plan.metadata.get('conv2d_bias_meta', {})
         self._conv2d_residual_meta = plan.metadata.get('conv2d_residual_meta', {})
+        # Maps output_name → residual_input_name for software residual add
+        self._software_residual_map = plan.metadata.get('software_residual_map', {})
 
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
@@ -154,6 +156,7 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 4. Allocate 3 device buffers
         # ------------------------------------------------------------------
+        self.device = Device()
         self.device = Device()
         self._trace_log('INIT', f"Opened NPU device (fd={self.device.fd})")
 
@@ -334,8 +337,9 @@ class CompiledModel:
 
             buf_view = self._tensor_np(name, np.float16)
             if meta[0] == 'conv2d_residual':
-                _, N_r, H_out, W_out, N_al, M_pad = meta
-                scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
+                # Skip scatter: residual add is done in software after
+                # inference to avoid DPU EW surface counter issues.
+                continue
             elif meta[0] == 'conv2d':
                 _, C_in, H_in, W_in, C_al = meta
                 scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
@@ -385,6 +389,14 @@ class CompiledModel:
                 _, H, C, C_al, H_al, C2 = meta
                 npu_data = self._tensor_np(name, np.float16)
                 outputs[name] = gather_elementwise(npu_data, H, C, H_al)
+
+        # 7. Software residual add: the DPU EW surface counter persists
+        # across ioctl submissions and can't be reliably reset, so residual
+        # addition is done in software to guarantee correctness.
+        for out_name, res_name in self._software_residual_map.items():
+            if out_name in outputs and res_name in inputs:
+                res_fp16 = inputs[res_name].astype(np.float16).astype(np.float32)
+                outputs[out_name] = outputs[out_name] + res_fp16
 
         total_ms = int((time.time() - start) * 1000)
         self._trace_log('DONE', f"inference done  {total_ms}ms")

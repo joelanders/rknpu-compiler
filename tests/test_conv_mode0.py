@@ -351,7 +351,11 @@ class TestConvMode0Residual:
         assert_close(npu_out, ref, f"residual C={C} N={N}", atol=atol)
 
     def test_residual_register_values(self):
-        """Verify DPU_EW_CFG and RDMA_5034 register values for fused residual."""
+        """Verify residual conv uses bias-only hardware path (EW disabled).
+
+        Residual addition is done in software after inference to avoid
+        DPU EW surface counter contamination across submissions.
+        """
         graph = conv2d_graph(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, bias=True, residual=True, relu=True)
         npu_graph = lower_graph(graph)
@@ -360,17 +364,21 @@ class TestConvMode0Residual:
         assert len(plan.tasks) >= 1
         reg_map = _extract_regcmd_map(plan.tasks[0])
 
-        # DPU_EW_CFG should be 0x108202C0 (fused EW add, not 0x383 bypass)
-        assert reg_map.get(0x4070) == 0x108202C0, (
-            f"DPU_EW_CFG: {reg_map.get(0x4070):#010x}, expected 0x108202C0")
+        # DPU_EW_CFG should be 0x383 (EW bypassed — residual done in software)
+        assert reg_map.get(0x4070) == 0x383, (
+            f"DPU_EW_CFG: {reg_map.get(0x4070):#010x}, expected 0x00000383 (bypass)")
 
-        # RDMA_5034 should be 0x40000008 (EW active, not 0x01 bias-only)
-        assert reg_map.get(0x5034) == 0x40000008, (
-            f"RDMA_5034: {reg_map.get(0x5034):#010x}, expected 0x40000008")
+        # RDMA_5034 should be 0x01 (bias-only, no EW)
+        assert reg_map.get(0x5034) == 0x01, (
+            f"RDMA_5034: {reg_map.get(0x5034):#010x}, expected 0x00000001 (bias-only)")
 
-        # Task should use 130-regcmd template
+        # Task should use 130-regcmd template (still has bias)
         assert len(plan.tasks[0].regcmds) == 130, (
             f"Expected 130 regcmds, got {len(plan.tasks[0].regcmds)}")
+
+        # software_residual_map should link output to residual input
+        sw_map = plan.metadata.get('software_residual_map', {})
+        assert len(sw_map) == 1, f"Expected 1 software residual mapping, got {len(sw_map)}"
 
     def test_residual_does_not_regress_bias(self):
         """Verify bias-only path still produces correct results."""

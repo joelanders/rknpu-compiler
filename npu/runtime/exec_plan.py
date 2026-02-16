@@ -280,16 +280,22 @@ class ExecPlanBuilder:
         plan.metadata['conv2d_output_meta'] = conv2d_output_meta
         plan.metadata['conv2d_bias_meta'] = conv2d_bias_meta
 
-        # Residual metadata: same spatial FP16 layout as conv output
+        # Residual metadata: same spatial FP16 layout as conv output.
+        # Hardware EW is disabled; residual add is done in software.
         conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
+        software_residual_map = {}  # output_name → residual_input_name
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
             if isinstance(abstract_task, AbstractConv2DTask) and abstract_task.has_residual:
                 t = abstract_task
                 residual_idx = 3 if t.has_bias else 2
                 if len(t.inputs) > residual_idx:
-                    conv2d_residual_meta[t.inputs[residual_idx].name] = (
+                    res_name = t.inputs[residual_idx].name
+                    out_name = t.outputs[0].name
+                    conv2d_residual_meta[res_name] = (
                         t.N, t.H_out, t.W_out, t.N_aligned, t.M_padded)
+                    software_residual_map[out_name] = res_name
         plan.metadata['conv2d_residual_meta'] = conv2d_residual_meta
+        plan.metadata['software_residual_map'] = software_residual_map
 
         # Register tensor metadata from graph inputs/outputs
         registered = set()
@@ -451,29 +457,26 @@ class ExecPlanBuilder:
             if abstract_task.has_residual and len(abstract_task.inputs) > residual_idx:
                 residual_handle = abstract_task.inputs[residual_idx]
 
+            # Residual is handled in software after inference (see
+            # CompiledModel.__call__) to avoid DPU EW surface counter
+            # contamination.  The hardware EW pipeline's internal counter
+            # persists across ioctl submissions and cannot be reliably
+            # reset, causing stale reads when tests run in sequence.
             task0 = regcmd_generator.generate_conv_mode0(
                 abstract_task,
                 input_handle,
                 weight_handle,
                 output_handle,
                 bias_handle=bias_handle,
-                residual_handle=residual_handle,
+                residual_handle=None,
             )
 
             # 3-task ping-pong pipeline: Task 0 + Task 1 (with bit[30]) + PPU
             # Only for standard (non-depthwise) convolutions — DW weight
             # layout differs and the N-split formula doesn't apply.
-            #
-            # SKIP ping-pong for residual ops: Task 1 recomputes the same
-            # channels as Task 0 (kernel_groups=0), but the hardware
-            # auto-advances the EW surface counter, causing Task 1 to read
-            # garbage residual data beyond the tensor.  Task 0 already
-            # produces the correct output for all channels, so we emit it
-            # as a single task.
             if (len(task0.regcmds) == 130
                     and not abstract_task.is_depthwise
-                    and abstract_task.groups == 1
-                    and not abstract_task.has_residual):
+                    and abstract_task.groups == 1):
                 from ..npu.regcmd_gen import derive_task1, generate_ppu_task
                 from ..npu.alignment import align_up as _au
                 C_cna = _au(abstract_task.C, 16)
@@ -484,8 +487,11 @@ class ExecPlanBuilder:
                 wbpk = C_wt * abstract_task.kH * abstract_task.kW * 2
                 # PPU is a no-op — uses weight buffer as scratch memory
                 scratch_dma = weight_handle.dma_addr
+
+                has_res = abstract_task.has_residual and residual_handle is not None
                 task1 = derive_task1(task0, abstract_task.N, wbpk,
-                                     scratch_dma=scratch_dma)
+                                     scratch_dma=scratch_dma,
+                                     has_residual=has_res)
                 ppu_task = generate_ppu_task(scratch_dma)
                 return [task0, task1, ppu_task]
 

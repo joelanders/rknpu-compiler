@@ -25,6 +25,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 
+from npu.runtime.scatter_gather import npu_layout_resize_2x, npu_layout_concat
+
 ONNX_PATH = os.path.expanduser('~/code/rknn_model_zoo/examples/yolov5/model/yolov5s_relu.onnx')
 
 
@@ -486,11 +488,6 @@ def load_yolov5():
 # CPU ops (between segments)
 # ===================================================================
 
-def cpu_resize_nearest_2x(x):
-    """Nearest-neighbor 2x upsample: [H, W, C] → [2H, 2W, C]."""
-    return np.repeat(np.repeat(x, 2, axis=0), 2, axis=1)
-
-
 def cpu_sigmoid(x):
     """Sigmoid activation. In-place fp32 to minimize allocations."""
     out = np.empty(x.shape, dtype=np.float32)
@@ -552,39 +549,43 @@ def benchmark_ours(n_iter=10, warmup=5, trace=False):
     try:
         # Warmup
         print(f"\nWarmup ({warmup} iterations)...")
+        raw_a_outs = set(out_names_a)  # all seg A outputs stay in NPU layout
+        raw_b_outs = {out_names_b[0]}  # seg B output stays in NPU layout
+
         for wi in range(warmup):
-            # Segment A
-            seg_a_out = model_a(**{seg_a_input_name: img})
+            # Segment A: normal input, raw outputs
+            seg_a_out = model_a(**{seg_a_input_name: img},
+                                _raw_outputs=raw_a_outs)
+            t86_raw = seg_a_out[out_names_a[2]]   # [32, 20, 20, 8]
+            t59_raw = seg_a_out[out_names_a[1]]   # [32, 40, 40, 8]
+            t35_raw = seg_a_out[out_names_a[0]]   # [16, 80, 80, 8]
 
-            # CPU: Resize + Concat between A and B
-            t86 = seg_a_out[out_names_a[2]]  # [20, 20, 256]
-            t59 = seg_a_out[out_names_a[1]]  # [40, 40, 256]
-            resized_86 = cpu_resize_nearest_2x(t86)  # [40, 40, 256]
-            concat_90 = np.concatenate([resized_86, t59], axis=-1)  # [40, 40, 512]
+            # CPU A→B in NPU layout
+            resized_86 = npu_layout_resize_2x(t86_raw, 256, 20, 20)   # [32, 40, 40, 8]
+            concat_90 = npu_layout_concat([resized_86, t59_raw])      # [64, 40, 40, 8]
 
-            # Segment B
-            seg_b_out = model_b(b_input=concat_90)
+            # Segment B: raw input, raw output
+            seg_b_out = model_b(b_input=concat_90,
+                                _raw_inputs={'b_input'}, _raw_outputs=raw_b_outs)
+            t103_raw = seg_b_out[out_names_b[0]]  # [16, 40, 40, 8]
 
-            # CPU: Resize + Concat between B and C
-            t103 = seg_b_out[out_names_b[0]]  # [40, 40, 128]
-            t35 = seg_a_out[out_names_a[0]]   # [80, 80, 128]
-            resized_103 = cpu_resize_nearest_2x(t103)  # [80, 80, 128]
-            concat_107 = np.concatenate([resized_103, t35], axis=-1)  # [80, 80, 256]
+            # CPU B→C in NPU layout
+            resized_103 = npu_layout_resize_2x(t103_raw, 128, 40, 40) # [16, 80, 80, 8]
+            concat_107 = npu_layout_concat([resized_103, t35_raw])    # [32, 80, 80, 8]
 
-            # Segment C
+            # Segment C: raw inputs, normal outputs (sigmoid results)
             seg_c_out = model_c(
-                c_input_80=concat_107,
-                c_input_40=t103,
-                c_input_20=t86,
+                c_input_80=concat_107, c_input_40=t103_raw, c_input_20=t86_raw,
+                _raw_inputs={'c_input_80', 'c_input_40', 'c_input_20'},
             )
 
             if wi == 0:
                 # Print shapes for verification
-                print(f"  Seg A outputs: {', '.join(f'{k}={v.shape}' for k, v in seg_a_out.items())}")
-                print(f"  Resize 86: {t86.shape} → {resized_86.shape}")
+                print(f"  Seg A outputs (raw): {', '.join(f'{k}={v.shape}' for k, v in seg_a_out.items())}")
+                print(f"  Resize 86: {t86_raw.shape} → {resized_86.shape}")
                 print(f"  Concat 90: {concat_90.shape}")
-                print(f"  Seg B output: {', '.join(f'{k}={v.shape}' for k, v in seg_b_out.items())}")
-                print(f"  Resize 103: {t103.shape} → {resized_103.shape}")
+                print(f"  Seg B output (raw): {', '.join(f'{k}={v.shape}' for k, v in seg_b_out.items())}")
+                print(f"  Resize 103: {t103_raw.shape} → {resized_103.shape}")
                 print(f"  Concat 107: {concat_107.shape}")
                 print(f"  Seg C outputs: {', '.join(f'{k}={v.shape}' for k, v in seg_c_out.items())}")
 
@@ -598,33 +599,34 @@ def benchmark_ours(n_iter=10, warmup=5, trace=False):
         for j in range(n_iter):
             t0 = time.perf_counter()
 
-            # Segment A
-            seg_a_out = model_a(**{seg_a_input_name: img})
+            # Segment A: normal input, raw outputs
+            seg_a_out = model_a(**{seg_a_input_name: img},
+                                _raw_outputs=raw_a_outs)
             t_after_a = time.perf_counter()
 
-            # CPU between A and B
-            t86 = seg_a_out[out_names_a[2]]
-            t59 = seg_a_out[out_names_a[1]]
-            resized_86 = cpu_resize_nearest_2x(t86)
-            concat_90 = np.concatenate([resized_86, t59], axis=-1)
+            # CPU A→B in NPU layout
+            t86_raw = seg_a_out[out_names_a[2]]
+            t59_raw = seg_a_out[out_names_a[1]]
+            t35_raw = seg_a_out[out_names_a[0]]
+            resized_86 = npu_layout_resize_2x(t86_raw, 256, 20, 20)
+            concat_90 = npu_layout_concat([resized_86, t59_raw])
             t_after_cpu_ab = time.perf_counter()
 
-            # Segment B
-            seg_b_out = model_b(b_input=concat_90)
+            # Segment B: raw input, raw output
+            seg_b_out = model_b(b_input=concat_90,
+                                _raw_inputs={'b_input'}, _raw_outputs=raw_b_outs)
             t_after_b = time.perf_counter()
 
-            # CPU between B and C
-            t103 = seg_b_out[out_names_b[0]]
-            t35 = seg_a_out[out_names_a[0]]
-            resized_103 = cpu_resize_nearest_2x(t103)
-            concat_107 = np.concatenate([resized_103, t35], axis=-1)
+            # CPU B→C in NPU layout
+            t103_raw = seg_b_out[out_names_b[0]]
+            resized_103 = npu_layout_resize_2x(t103_raw, 128, 40, 40)
+            concat_107 = npu_layout_concat([resized_103, t35_raw])
             t_after_cpu_bc = time.perf_counter()
 
-            # Segment C
+            # Segment C: raw inputs, normal outputs (sigmoid results)
             seg_c_out = model_c(
-                c_input_80=concat_107,
-                c_input_40=t103,
-                c_input_20=t86,
+                c_input_80=concat_107, c_input_40=t103_raw, c_input_20=t86_raw,
+                _raw_inputs={'c_input_80', 'c_input_40', 'c_input_20'},
             )
             t_after_c = time.perf_counter()
 

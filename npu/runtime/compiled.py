@@ -444,10 +444,14 @@ class CompiledModel:
     # Per-inference call
     # ------------------------------------------------------------------
 
-    def __call__(self, **inputs):
+    def __call__(self, _raw_inputs=None, _raw_outputs=None, **inputs):
         """Run inference with given activation inputs.
 
         Args:
+            _raw_inputs: set of input names already in NPU spatial tiled
+                layout [G, H, W, 8] FP16.  Skip scatter, copy directly.
+            _raw_outputs: set of output names to return in NPU spatial tiled
+                layout [G, H, W, 8] FP16 instead of gathered HWC.
             **inputs: Keyword arguments mapping tensor name to numpy array.
 
         Returns:
@@ -463,6 +467,13 @@ class CompiledModel:
             if name not in self.tensor_offsets:
                 raise ValueError(f"Unknown input tensor '{name}'. "
                                  f"Expected: {self._activation_names}")
+
+            # Raw input: already in NPU tiled layout, just flatten and copy
+            if _raw_inputs and name in _raw_inputs:
+                buf_view = self._tensor_np(name, np.float16)
+                np.copyto(buf_view[:data.size], data.ravel())
+                continue
+
             data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
             meta = self._scatter_meta.get(name)
             if meta is None:
@@ -524,6 +535,22 @@ class CompiledModel:
         for name in self._output_names:
             meta = self._gather_meta.get(name)
             if meta is None:
+                continue
+
+            # Raw output: return in NPU tiled layout [G, H, W, 8] FP16
+            if _raw_outputs and name in _raw_outputs:
+                if meta[0] == 'conv2d':
+                    _, N, H_out, W_out, N_al, M_pad = meta
+                    M = H_out * W_out
+                    G = N_al // 8
+                    npu_data = self._tensor_np(name, np.float16)
+                    raw = npu_data[:G * M_pad * 8].reshape(G, M_pad, 8)
+                    outputs[name] = raw[:, :M, :].reshape(G, H_out, W_out, 8).copy()
+                elif meta[0] == 'pool':
+                    _, C, H_out, W_out, C_al = meta
+                    G = C_al // 8
+                    npu_data = self._tensor_np(name, np.float16)
+                    outputs[name] = npu_data[:G*H_out*W_out*8].reshape(G, H_out, W_out, 8).copy()
                 continue
 
             if meta[0] == 'pool':

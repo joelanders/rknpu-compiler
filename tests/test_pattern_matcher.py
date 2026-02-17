@@ -7,7 +7,9 @@ import onnx
 from onnx import helper, numpy_helper
 
 from npu.onnx import PatternMatcher
-from npu.ir import MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp
+from npu.ir import (MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp,
+                    SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
+                    WhereOp, EqualOp)
 
 
 def create_simple_matmul_onnx(M=1, K=128, N=256):
@@ -494,6 +496,214 @@ class TestPatternMatcher:
         assert isinstance(op, MatmulOp)
         assert op.bias is not None
         assert op.bias.shape == (64,)
+
+
+    def test_match_softmax(self):
+        """Test matching Softmax → SoftmaxOp."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 10])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 10])
+
+        softmax_node = helper.make_node(
+            'Softmax', ['input'], ['output'], name='softmax1', axis=1,
+        )
+
+        graph = helper.make_graph([softmax_node], 'softmax_test', [inp], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, SoftmaxOp)
+        assert op.axis == 1
+        assert op.input.shape == (1, 10)
+        assert op.output.shape == (1, 10)
+
+    def test_match_transpose(self):
+        """Test matching Transpose → TransposeOp with NCHW→NHWC conversion."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 3, 8, 8])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 8, 8, 3])
+
+        transpose_node = helper.make_node(
+            'Transpose', ['input'], ['output'], name='transpose1',
+            perm=[0, 2, 3, 1],
+        )
+
+        graph = helper.make_graph([transpose_node], 'transpose_test', [inp], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, TransposeOp)
+        assert op.perm == (0, 2, 3, 1)
+        # NCHW→NHWC: input converted to HWC (8, 8, 3)
+        assert op.input.shape == (8, 8, 3)
+        assert op.output.shape == (8, 8, 3)
+
+    def test_match_transpose_generic(self):
+        """Test matching Transpose with non-NCHW→NHWC perm."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [2, 3])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [3, 2])
+
+        transpose_node = helper.make_node(
+            'Transpose', ['input'], ['output'], name='transpose1',
+            perm=[1, 0],
+        )
+
+        graph = helper.make_graph([transpose_node], 'transpose_test', [inp], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, TransposeOp)
+        assert op.perm == (1, 0)
+        assert op.input.shape == (2, 3)
+        assert op.output.shape == (3, 2)
+
+    def test_match_slice(self):
+        """Test matching Slice on channel axis → SliceOp with HWC conversion."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 64, 16, 16])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 32, 16, 16])
+
+        starts_val = np.array([0], dtype=np.int64)
+        ends_val = np.array([32], dtype=np.int64)
+        axes_val = np.array([1], dtype=np.int64)
+        steps_val = np.array([1], dtype=np.int64)
+
+        starts = helper.make_tensor('starts', onnx.TensorProto.INT64, [1], starts_val)
+        ends = helper.make_tensor('ends', onnx.TensorProto.INT64, [1], ends_val)
+        axes = helper.make_tensor('axes', onnx.TensorProto.INT64, [1], axes_val)
+        steps = helper.make_tensor('steps', onnx.TensorProto.INT64, [1], steps_val)
+
+        slice_node = helper.make_node(
+            'Slice', ['input', 'starts', 'ends', 'axes', 'steps'],
+            ['output'], name='slice1',
+        )
+
+        graph = helper.make_graph([slice_node], 'slice_test', [inp], [out],
+                                  [starts, ends, axes, steps])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, SliceOp)
+        assert op.input.shape == (16, 16, 64)   # HWC
+        assert op.output.shape == (16, 16, 32)   # HWC
+        assert op.starts == (0,)
+        assert op.ends == (32,)
+        assert op.axes == (2,)  # remapped to HWC channel axis
+        assert op.steps == (1,)
+
+    def test_match_gather(self):
+        """Test matching Gather → GatherOp."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [10, 64])
+        idx_val = np.array([0, 2, 4], dtype=np.int64)
+        idx_init = helper.make_tensor('indices', onnx.TensorProto.INT64, [3], idx_val)
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [3, 64])
+
+        gather_node = helper.make_node(
+            'Gather', ['input', 'indices'], ['output'], name='gather1', axis=0,
+        )
+
+        graph = helper.make_graph([gather_node], 'gather_test', [inp], [out], [idx_init])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, GatherOp)
+        assert op.axis == 0
+        assert op.input.shape == (10, 64)
+
+    def test_match_scatternd(self):
+        """Test matching ScatterND → ScatterNDOp."""
+        data = helper.make_tensor_value_info('data', onnx.TensorProto.FLOAT, [8])
+        indices_val = np.array([[4], [3], [1], [7]], dtype=np.int64)
+        indices_init = helper.make_tensor('indices', onnx.TensorProto.INT64, [4, 1], indices_val.flatten())
+        updates = helper.make_tensor_value_info('updates', onnx.TensorProto.FLOAT, [4])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [8])
+
+        scatternd_node = helper.make_node(
+            'ScatterND', ['data', 'indices', 'updates'], ['output'], name='scatternd1',
+        )
+
+        graph = helper.make_graph([scatternd_node], 'scatternd_test',
+                                  [data, updates], [out], [indices_init])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 11
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, ScatterNDOp)
+        assert op.data.shape == (8,)
+        assert op.output.shape == (8,)
+
+    def test_match_where(self):
+        """Test matching Where → WhereOp."""
+        cond = helper.make_tensor_value_info('condition', onnx.TensorProto.BOOL, [2, 3])
+        x = helper.make_tensor_value_info('x', onnx.TensorProto.FLOAT, [2, 3])
+        y = helper.make_tensor_value_info('y', onnx.TensorProto.FLOAT, [2, 3])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [2, 3])
+
+        where_node = helper.make_node(
+            'Where', ['condition', 'x', 'y'], ['output'], name='where1',
+        )
+
+        graph = helper.make_graph([where_node], 'where_test', [cond, x, y], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, WhereOp)
+        assert op.condition.shape == (2, 3)
+        assert op.output.shape == (2, 3)
+
+    def test_match_equal(self):
+        """Test matching Equal → EqualOp."""
+        a = helper.make_tensor_value_info('a', onnx.TensorProto.FLOAT, [4, 5])
+        b = helper.make_tensor_value_info('b', onnx.TensorProto.FLOAT, [4, 5])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.BOOL, [4, 5])
+
+        equal_node = helper.make_node(
+            'Equal', ['a', 'b'], ['output'], name='equal1',
+        )
+
+        graph = helper.make_graph([equal_node], 'equal_test', [a, b], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, EqualOp)
+        assert op.a.shape == (4, 5)
+        assert op.b.shape == (4, 5)
 
 
 class TestONNXLoader:

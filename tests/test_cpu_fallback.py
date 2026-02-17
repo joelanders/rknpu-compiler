@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Unit tests for CPU fallback infrastructure."""
+
+import pytest
+import numpy as np
+
+from npu.runtime.cpu_ops import CPU_OPS
+from npu.npu.abstract import AbstractCpuTask
+from npu.ir import (
+    Tensor, OpGraph, SoftmaxOp, TransposeOp, SliceOp,
+    GatherOp, ScatterNDOp, WhereOp, EqualOp,
+)
+from npu.lowering import LoweringPass
+
+
+# =============================================================================
+# CPU op unit tests
+# =============================================================================
+
+class TestCpuOps:
+    """Tests for individual CPU op implementations."""
+
+    def test_softmax(self):
+        x = np.array([[1.0, 2.0, 3.0]], dtype=np.float32)
+        [result] = CPU_OPS['softmax']([x], {'axis': -1})
+        expected = np.exp(x - np.max(x)) / np.sum(np.exp(x - np.max(x)))
+        np.testing.assert_allclose(result, expected, rtol=1e-5)
+        # Sum to 1
+        np.testing.assert_allclose(result.sum(), 1.0, rtol=1e-5)
+
+    def test_softmax_2d(self):
+        x = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        [result] = CPU_OPS['softmax']([x], {'axis': 0})
+        assert result.shape == (2, 2)
+        np.testing.assert_allclose(result.sum(axis=0), [1.0, 1.0], rtol=1e-5)
+
+    def test_equal(self):
+        a = np.array([1, 2, 3], dtype=np.float32)
+        b = np.array([1, 0, 3], dtype=np.float32)
+        [result] = CPU_OPS['equal']([a, b], {})
+        np.testing.assert_array_equal(result, [True, False, True])
+
+    def test_where(self):
+        cond = np.array([True, False, True])
+        x = np.array([1.0, 2.0, 3.0])
+        y = np.array([4.0, 5.0, 6.0])
+        [result] = CPU_OPS['where']([cond, x, y], {})
+        np.testing.assert_array_equal(result, [1.0, 5.0, 3.0])
+
+    def test_gather(self):
+        data = np.array([[1, 2], [3, 4], [5, 6]], dtype=np.float32)
+        indices = np.array([0, 2], dtype=np.int64)
+        [result] = CPU_OPS['gather']([data, indices], {'axis': 0})
+        np.testing.assert_array_equal(result, [[1, 2], [5, 6]])
+
+    def test_scatternd(self):
+        data = np.zeros(8, dtype=np.float32)
+        indices = np.array([[4], [3], [1], [7]], dtype=np.int64)
+        updates = np.array([9, 10, 11, 12], dtype=np.float32)
+        [result] = CPU_OPS['scatternd']([data, indices, updates], {})
+        expected = np.array([0, 11, 0, 10, 9, 0, 0, 12], dtype=np.float32)
+        np.testing.assert_array_equal(result, expected)
+
+    def test_transpose(self):
+        x = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32)
+        [result] = CPU_OPS['transpose']([x], {'perm': [1, 0]})
+        np.testing.assert_array_equal(result, [[1, 4], [2, 5], [3, 6]])
+
+    def test_slice(self):
+        x = np.arange(10, dtype=np.float32)
+        [result] = CPU_OPS['slice']([x], {
+            'starts': [2], 'ends': [7], 'axes': [0], 'steps': [1],
+        })
+        np.testing.assert_array_equal(result, [2, 3, 4, 5, 6])
+
+    def test_slice_step(self):
+        x = np.arange(10, dtype=np.float32)
+        [result] = CPU_OPS['slice']([x], {
+            'starts': [0], 'ends': [10], 'axes': [0], 'steps': [2],
+        })
+        np.testing.assert_array_equal(result, [0, 2, 4, 6, 8])
+
+
+# =============================================================================
+# AbstractCpuTask tests
+# =============================================================================
+
+class TestAbstractCpuTask:
+    """Tests for AbstractCpuTask dataclass."""
+
+    def test_creation(self):
+        task = AbstractCpuTask(
+            op_name='test_softmax',
+            cpu_op='softmax',
+            op_params={'axis': -1},
+            input_shapes=[(1, 10)],
+            output_shapes=[(1, 10)],
+        )
+        assert task.op_name == 'test_softmax'
+        assert task.cpu_op == 'softmax'
+        assert task.op_params == {'axis': -1}
+        assert task.allow_fuse is False
+        assert task.inputs == []
+        assert task.outputs == []
+
+    def test_default_params(self):
+        task = AbstractCpuTask(op_name='test', cpu_op='equal')
+        assert task.op_params == {}
+        assert task.input_shapes == []
+        assert task.output_shapes == []
+
+    def test_repr(self):
+        task = AbstractCpuTask(
+            op_name='my_op',
+            cpu_op='gather',
+            op_params={'axis': 0},
+        )
+        r = repr(task)
+        assert 'my_op' in r
+        assert 'gather' in r
+
+
+# =============================================================================
+# Lowering integration tests — ops produce correct AbstractCpuTask
+# =============================================================================
+
+class TestCpuOpsLowering:
+    """Tests that CPU-fallback ops lower to AbstractCpuTask."""
+
+    def test_softmax_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        inp = Tensor(name="input", shape=(1, 10), dtype="float32")
+        out = Tensor(name="output", shape=(1, 10), dtype="float32")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+        graph.add_op(SoftmaxOp(name="sm1", input=inp, output=out, axis=-1))
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        task = npu_graph.tasks[0]
+        assert isinstance(task, AbstractCpuTask)
+        assert task.cpu_op == 'softmax'
+        assert task.op_params == {'axis': -1}
+
+    def test_equal_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        a = Tensor(name="a", shape=(4, 5), dtype="float32")
+        b = Tensor(name="b", shape=(4, 5), dtype="float32")
+        out = Tensor(name="output", shape=(4, 5), dtype="float32")
+        graph.add_tensor(a)
+        graph.add_tensor(b)
+        graph.add_tensor(out)
+        graph.add_op(EqualOp(name="eq1", a=a, b=b, output=out))
+        graph.set_inputs(["a", "b"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'equal'
+
+    def test_gather_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        inp = Tensor(name="data", shape=(10, 64), dtype="float32")
+        idx = Tensor(name="indices", shape=(3,), dtype="int64")
+        out = Tensor(name="output", shape=(3, 64), dtype="float32")
+        graph.add_tensor(inp)
+        graph.add_tensor(idx)
+        graph.add_tensor(out)
+        graph.add_op(GatherOp(name="g1", input=inp, indices=idx, output=out, axis=0))
+        graph.set_inputs(["data", "indices"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'gather'
+        assert npu_graph.tasks[0].op_params == {'axis': 0}
+
+    def test_where_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        cond = Tensor(name="cond", shape=(2, 3), dtype="bool")
+        x = Tensor(name="x", shape=(2, 3), dtype="float32")
+        y = Tensor(name="y", shape=(2, 3), dtype="float32")
+        out = Tensor(name="output", shape=(2, 3), dtype="float32")
+        graph.add_tensor(cond)
+        graph.add_tensor(x)
+        graph.add_tensor(y)
+        graph.add_tensor(out)
+        graph.add_op(WhereOp(name="w1", condition=cond, x=x, y=y, output=out))
+        graph.set_inputs(["cond", "x", "y"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'where'
+
+    def test_scatternd_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        data = Tensor(name="data", shape=(8,), dtype="float32")
+        idx = Tensor(name="indices", shape=(4, 1), dtype="int64")
+        upd = Tensor(name="updates", shape=(4,), dtype="float32")
+        out = Tensor(name="output", shape=(8,), dtype="float32")
+        graph.add_tensor(data)
+        graph.add_tensor(idx)
+        graph.add_tensor(upd)
+        graph.add_tensor(out)
+        graph.add_op(ScatterNDOp(name="sn1", data=data, indices=idx, updates=upd, output=out))
+        graph.set_inputs(["data", "indices", "updates"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'scatternd'
+
+    def test_transpose_generic_lowers_to_cpu_task(self):
+        """Non-NCHW→NHWC transpose should produce CPU task."""
+        graph = OpGraph()
+        inp = Tensor(name="input", shape=(2, 3), dtype="float32")
+        out = Tensor(name="output", shape=(3, 2), dtype="float32")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+        graph.add_op(TransposeOp(name="t1", input=inp, output=out, perm=(1, 0)))
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'transpose'
+
+    def test_slice_non_channel_lowers_to_cpu_task(self):
+        """Non-channel-axis slice should produce CPU task."""
+        graph = OpGraph()
+        inp = Tensor(name="input", shape=(10,), dtype="float32")
+        out = Tensor(name="output", shape=(5,), dtype="float32")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+        graph.add_op(SliceOp(name="s1", input=inp, output=out,
+                             starts=(2,), ends=(7,), axes=(0,), steps=(1,)))
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'slice'
+
+
+if __name__ == '__main__':
+    pytest.main([__file__, '-v'])

@@ -228,7 +228,7 @@ class ExecPlanBuilder:
         """
         from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
-                                     AbstractSigmoidTask)
+                                     AbstractSigmoidTask, AbstractCpuTask)
 
         plan = ExecPlan(base_addr=self.base_addr)
 
@@ -350,8 +350,16 @@ class ExecPlanBuilder:
         plan.metadata['matmul_outputs'] = matmul_outputs
         plan.metadata['conv2d_tasks'] = conv2d_tasks
 
+        # Track CPU tasks for segmented execution
+        cpu_tasks = {}  # task_index → AbstractCpuTask
+
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):
+            # CPU tasks skip HW regcmd generation
+            if isinstance(abstract_task, AbstractCpuTask):
+                cpu_tasks[task_index] = abstract_task
+                continue
+
             hw_result = self._build_hw_task(abstract_task, npu_graph, regcmd_generator)
 
             # _build_hw_task may return a single Task or a list of Tasks
@@ -390,6 +398,9 @@ class ExecPlanBuilder:
                     name = f'{task_name}_ppu'
 
                 plan.add_task(hw_task, name, task_metadata)
+
+        # Store CPU task metadata for segmented execution
+        plan.metadata['cpu_tasks'] = cpu_tasks
 
         # Pack RegCmds into buffer
         plan.pack_regcmds()

@@ -90,7 +90,7 @@ class LoweringPass:
         Creates TensorHandles for all tensors and sets up concat aliasing
         so that input tensors are aliases into the output buffer.
         """
-        from npu.ir.ops import ConcatOp
+        from npu.ir.ops import ConcatOp, TransposeOp, SliceOp
         from npu.npu.alignment import align_up
 
         # Create handles for all tensors
@@ -123,6 +123,29 @@ class LoweringPass:
                 inp_handle.size_bytes = C_i_al * H * W * 2
 
                 channel_offset += C_i_al * H * W * 2
+
+        # For TransposeOp (NCHW→NHWC): output aliases input (same buffer)
+        elif isinstance(op, TransposeOp):
+            input_handle = ctx.get_or_create_handle(op.input)
+            output_handle = ctx.get_or_create_handle(op.output)
+            output_handle.alias_parent = input_handle
+            output_handle.alias_offset = 0
+            output_handle.size_bytes = input_handle.size_bytes
+
+        # For SliceOp (channel-axis): output aliases input at byte offset
+        elif isinstance(op, SliceOp):
+            input_handle = ctx.get_or_create_handle(op.input)
+            output_handle = ctx.get_or_create_handle(op.output)
+
+            H, W, C_in = op.input.shape
+            start_c = op.starts[0]
+            # Offset into [C/8, H, W, 8] tiled layout
+            byte_offset = (start_c // 8) * H * W * 8 * 2
+            C_out = op.output.shape[-1]
+
+            output_handle.alias_parent = input_handle
+            output_handle.alias_offset = byte_offset
+            output_handle.size_bytes = align_up(C_out, 8) * H * W * 2
 
     def _connect_tensor_handles_explicit(
         self,

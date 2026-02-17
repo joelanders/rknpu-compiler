@@ -9,7 +9,10 @@ from typing import Any
 import numpy as np
 
 from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
-from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, Precision
+from ..ir import (Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp,
+                  LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp,
+                  SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
+                  WhereOp, EqualOp, Precision)
 
 
 def _get_node_attrs(node, defaults):
@@ -366,6 +369,93 @@ class PatternMatcher:
                 return [(M, N)]
             return [()]
 
+        elif node.op_type == 'Softmax':
+            # Softmax: output shape = input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'Transpose':
+            # Transpose: permute input dims
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape:
+                attrs = _get_node_attrs(node, {'perm': ()})
+                perm = attrs['perm']
+                if perm:
+                    return [tuple(a_info.shape[p] for p in perm)]
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'Slice':
+            # Slice: compute from starts/ends/axes
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape:
+                out_shape = list(a_info.shape)
+                # Read constant inputs for starts/ends/axes/steps
+                starts_info = self.tensor_info.get(node.input[1]) if len(node.input) > 1 else None
+                ends_info = self.tensor_info.get(node.input[2]) if len(node.input) > 2 else None
+                axes_info = self.tensor_info.get(node.input[3]) if len(node.input) > 3 else None
+                if (starts_info and starts_info.value is not None and
+                        ends_info and ends_info.value is not None):
+                    starts = starts_info.value.flatten().tolist()
+                    ends = ends_info.value.flatten().tolist()
+                    if axes_info and axes_info.value is not None:
+                        axes = axes_info.value.flatten().tolist()
+                    else:
+                        axes = list(range(len(starts)))
+                    steps_info = self.tensor_info.get(node.input[4]) if len(node.input) > 4 else None
+                    if steps_info and steps_info.value is not None:
+                        steps = steps_info.value.flatten().tolist()
+                    else:
+                        steps = [1] * len(starts)
+                    for s, e, a, st in zip(starts, ends, axes, steps):
+                        a = a if a >= 0 else len(out_shape) + a
+                        dim = out_shape[a]
+                        # Clamp end to dim size
+                        e_clamped = min(e, dim) if e >= 0 else max(dim + e, 0)
+                        s_clamped = min(s, dim) if s >= 0 else max(dim + s, 0)
+                        out_shape[a] = max(0, (e_clamped - s_clamped + abs(st) - 1) // abs(st))
+                    return [tuple(out_shape)]
+            return [()]
+
+        elif node.op_type == 'Gather':
+            # Gather: replace gathered axis dim with indices shape
+            a_info = self.tensor_info.get(node.input[0])
+            idx_info = self.tensor_info.get(node.input[1])
+            if a_info and a_info.shape:
+                attrs = _get_node_attrs(node, {'axis': 0})
+                axis = attrs['axis']
+                if axis < 0:
+                    axis = len(a_info.shape) + axis
+                out_shape = list(a_info.shape[:axis])
+                if idx_info and idx_info.shape:
+                    out_shape.extend(idx_info.shape)
+                out_shape.extend(a_info.shape[axis + 1:])
+                return [tuple(out_shape)]
+            return [()]
+
+        elif node.op_type == 'ScatterND':
+            # ScatterND: output shape = data shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'Where':
+            # Where: shape = first input shape (broadcast simplified)
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'Equal':
+            # Equal: shape = first input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
         else:
             return [()] * len(node.output)
 
@@ -422,6 +512,34 @@ class PatternMatcher:
         # Reshape (passthrough)
         elif op_type == "Reshape":
             return self._match_reshape(node, graph)
+
+        # Softmax
+        elif op_type == "Softmax":
+            return self._match_softmax(node, graph)
+
+        # Transpose
+        elif op_type == "Transpose":
+            return self._match_transpose(node, graph)
+
+        # Slice
+        elif op_type == "Slice":
+            return self._match_slice(node, graph)
+
+        # Gather
+        elif op_type == "Gather":
+            return self._match_gather(node, graph)
+
+        # ScatterND
+        elif op_type == "ScatterND":
+            return self._match_scatternd(node, graph)
+
+        # Where
+        elif op_type == "Where":
+            return self._match_where(node, graph)
+
+        # Equal
+        elif op_type == "Equal":
+            return self._match_equal(node, graph)
 
         # Unsupported operation
         else:
@@ -882,6 +1000,186 @@ class PatternMatcher:
         graph.tensors[out_name] = out_tensor
 
         return None
+
+    def _match_softmax(self, node: Any, graph: OpGraph) -> SoftmaxOp:
+        """Match Softmax node → SoftmaxOp."""
+        attrs = _get_node_attrs(node, {'axis': -1})
+        axis = attrs['axis']
+
+        input_tensor = graph.get_tensor(node.input[0])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return SoftmaxOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+            axis=axis,
+        )
+
+    def _match_transpose(self, node: Any, graph: OpGraph) -> TransposeOp:
+        """Match Transpose node → TransposeOp.
+
+        If perm converts NCHW→NHWC, converts input to HWC via _ensure_hwc_tensor.
+        """
+        attrs = _get_node_attrs(node, {'perm': ()})
+        perm = attrs['perm']
+
+        input_name = node.input[0]
+        out_name = node.output[0]
+
+        # Check if this is NCHW→NHWC transpose on a 4D tensor
+        input_info = self.tensor_info.get(input_name)
+        if perm == (0, 2, 3, 1) and input_info and len(input_info.shape) == 4:
+            # This is a layout conversion — use _ensure_hwc_tensor
+            input_tensor = self._ensure_hwc_tensor(graph, input_name)
+            # Output is same HWC shape (the transpose is implicit)
+            out_tensor = Tensor(name=out_name, shape=input_tensor.shape, dtype=input_tensor.dtype)
+            graph.tensors[out_name] = out_tensor
+        else:
+            input_tensor = graph.get_tensor(input_name)
+            # Compute output shape by permuting
+            if perm and input_tensor.shape:
+                out_shape = tuple(input_tensor.shape[p] for p in perm)
+            else:
+                out_shape = input_tensor.shape
+            out_tensor = Tensor(name=out_name, shape=out_shape, dtype=input_tensor.dtype)
+            graph.tensors[out_name] = out_tensor
+
+        return TransposeOp(
+            name=node.name,
+            input=input_tensor,
+            output=out_tensor,
+            perm=perm,
+        )
+
+    def _match_slice(self, node: Any, graph: OpGraph) -> SliceOp:
+        """Match Slice node → SliceOp.
+
+        Reads starts/ends/axes/steps from constant inputs.
+        If slicing on the channel axis of a 4D NCHW tensor, converts to HWC.
+        """
+        input_name = node.input[0]
+        out_name = node.output[0]
+
+        # Read constant inputs
+        starts_info = self.tensor_info.get(node.input[1]) if len(node.input) > 1 else None
+        ends_info = self.tensor_info.get(node.input[2]) if len(node.input) > 2 else None
+        axes_info = self.tensor_info.get(node.input[3]) if len(node.input) > 3 else None
+        steps_info = self.tensor_info.get(node.input[4]) if len(node.input) > 4 else None
+
+        starts = tuple(int(v) for v in starts_info.value.flatten()) if starts_info and starts_info.value is not None else (0,)
+        ends = tuple(int(v) for v in ends_info.value.flatten()) if ends_info and ends_info.value is not None else (0,)
+        if axes_info and axes_info.value is not None:
+            axes = tuple(int(v) for v in axes_info.value.flatten())
+        else:
+            axes = tuple(range(len(starts)))
+        if steps_info and steps_info.value is not None:
+            steps = tuple(int(v) for v in steps_info.value.flatten())
+        else:
+            steps = (1,) * len(starts)
+
+        input_info = self.tensor_info.get(input_name)
+        is_channel_slice = (input_info and len(input_info.shape) == 4 and
+                            len(axes) == 1 and axes[0] == 1)
+
+        if is_channel_slice:
+            # Channel-axis slice on 4D NCHW → convert to HWC
+            input_tensor = self._ensure_hwc_tensor(graph, input_name)
+            H, W, C_in = input_tensor.shape
+            # Remap: NCHW axis 1 → HWC axis 2 (channel axis)
+            start_c = max(0, starts[0])
+            end_c = min(C_in, ends[0]) if ends[0] >= 0 else max(0, C_in + ends[0])
+            step_c = steps[0]
+            C_out = max(0, (end_c - start_c + step_c - 1) // step_c)
+            out_tensor = Tensor(name=out_name, shape=(H, W, C_out), dtype=input_tensor.dtype)
+            graph.tensors[out_name] = out_tensor
+            # Remap axes/starts/ends to HWC
+            axes = (2,)
+            starts = (start_c,)
+            ends = (end_c,)
+        else:
+            input_tensor = graph.get_tensor(input_name)
+            # Compute output shape
+            out_shape = list(input_tensor.shape)
+            for s, e, a, st in zip(starts, ends, axes, steps):
+                a = a if a >= 0 else len(out_shape) + a
+                if a < len(out_shape):
+                    dim = out_shape[a]
+                    e_clamped = min(e, dim) if e >= 0 else max(dim + e, 0)
+                    s_clamped = min(s, dim) if s >= 0 else max(dim + s, 0)
+                    out_shape[a] = max(0, (e_clamped - s_clamped + abs(st) - 1) // abs(st))
+            out_tensor = Tensor(name=out_name, shape=tuple(out_shape), dtype=input_tensor.dtype)
+            graph.tensors[out_name] = out_tensor
+
+        return SliceOp(
+            name=node.name,
+            input=input_tensor,
+            output=out_tensor,
+            starts=starts,
+            ends=ends,
+            axes=axes,
+            steps=steps,
+        )
+
+    def _match_gather(self, node: Any, graph: OpGraph) -> GatherOp:
+        """Match Gather node → GatherOp."""
+        attrs = _get_node_attrs(node, {'axis': 0})
+        axis = attrs['axis']
+
+        input_tensor = graph.get_tensor(node.input[0])
+        indices_tensor = graph.get_tensor(node.input[1])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return GatherOp(
+            name=node.name,
+            input=input_tensor,
+            indices=indices_tensor,
+            output=output_tensor,
+            axis=axis,
+        )
+
+    def _match_scatternd(self, node: Any, graph: OpGraph) -> ScatterNDOp:
+        """Match ScatterND node → ScatterNDOp."""
+        data_tensor = graph.get_tensor(node.input[0])
+        indices_tensor = graph.get_tensor(node.input[1])
+        updates_tensor = graph.get_tensor(node.input[2])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return ScatterNDOp(
+            name=node.name,
+            data=data_tensor,
+            indices=indices_tensor,
+            updates=updates_tensor,
+            output=output_tensor,
+        )
+
+    def _match_where(self, node: Any, graph: OpGraph) -> WhereOp:
+        """Match Where node → WhereOp."""
+        condition_tensor = graph.get_tensor(node.input[0])
+        x_tensor = graph.get_tensor(node.input[1])
+        y_tensor = graph.get_tensor(node.input[2])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return WhereOp(
+            name=node.name,
+            condition=condition_tensor,
+            x=x_tensor,
+            y=y_tensor,
+            output=output_tensor,
+        )
+
+    def _match_equal(self, node: Any, graph: OpGraph) -> EqualOp:
+        """Match Equal node → EqualOp."""
+        a_tensor = graph.get_tensor(node.input[0])
+        b_tensor = graph.get_tensor(node.input[1])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return EqualOp(
+            name=node.name,
+            a=a_tensor,
+            b=b_tensor,
+            output=output_tensor,
+        )
 
     def _mark_inputs_outputs(self, onnx_model: Any, graph: OpGraph) -> None:
         """Mark graph inputs and outputs.

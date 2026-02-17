@@ -857,6 +857,306 @@ class SigmoidOp(Op):
 
 
 # =============================================================================
+# Softmax Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class SoftmaxOp(Op):
+    """Softmax operation — CPU fallback.
+
+    Rockchip runs this as exSoftmax13 on NPU, but we use CPU fallback
+    initially.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor
+        axis: Axis along which to compute softmax (default -1)
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    axis: int = -1
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='softmax',
+            op_params={'axis': self.axis},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"SoftmaxOp({self.name}, axis={self.axis})"
+
+
+# =============================================================================
+# Transpose Operation (zero-cost for NCHW→NHWC, CPU fallback for others)
+# =============================================================================
+
+@dataclass
+class TransposeOp(Op):
+    """Transpose operation.
+
+    For perm=(0,2,3,1) (NCHW→NHWC), this is zero-cost — the shape
+    change was already done by the pattern matcher's _ensure_hwc_tensor.
+    Other permutations use CPU fallback.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor
+        perm: Permutation of axes
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    perm: tuple[int, ...]
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        # NCHW→NHWC on 4D tensor is zero-cost (already converted by pattern matcher)
+        if self.perm == (0, 2, 3, 1) and len(self.input.shape) == 3:
+            return []
+        # CPU fallback for other permutations
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='transpose',
+            op_params={'perm': list(self.perm)},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"TransposeOp({self.name}, perm={self.perm})"
+
+
+# =============================================================================
+# Slice Operation (zero-cost for channel-axis, CPU fallback for others)
+# =============================================================================
+
+@dataclass
+class SliceOp(Op):
+    """Slice operation.
+
+    For channel-axis slices with 8-aligned start in HWC layout, this is
+    zero-cost — implemented via DMA buffer aliasing (offset into the
+    tiled [C/8, H, W, 8] layout). Other slices use CPU fallback.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor
+        starts: Start indices per axis
+        ends: End indices per axis
+        axes: Which axes to slice
+        steps: Step sizes per axis
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    starts: tuple[int, ...]
+    ends: tuple[int, ...]
+    axes: tuple[int, ...]
+    steps: tuple[int, ...]
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        # Check for zero-cost channel-axis slice in HWC layout
+        if (len(self.input.shape) == 3 and len(self.axes) == 1 and
+                self.axes[0] in (-1, 2) and  # channel axis in HWC
+                len(self.steps) == 1 and self.steps[0] == 1 and
+                self.starts[0] % 8 == 0):  # 8-aligned start
+            return []
+        # CPU fallback for other slices
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='slice',
+            op_params={
+                'starts': list(self.starts),
+                'ends': list(self.ends),
+                'axes': list(self.axes),
+                'steps': list(self.steps),
+            },
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"SliceOp({self.name}, axes={self.axes}, starts={self.starts}, ends={self.ends})"
+
+
+# =============================================================================
+# Gather Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class GatherOp(Op):
+    """Gather operation — CPU fallback.
+
+    Rockchip converts this to Conv 1x1 on NPU, but we use CPU fallback
+    initially.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor (data)
+        indices: Indices tensor
+        output: Output tensor
+        axis: Axis along which to gather (default 0)
+    """
+    name: str
+    input: Tensor
+    indices: Tensor
+    output: Tensor
+    axis: int = 0
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input, self.indices], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='gather',
+            op_params={'axis': self.axis},
+            input_shapes=[self.input.shape, self.indices.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"GatherOp({self.name}, axis={self.axis})"
+
+
+# =============================================================================
+# ScatterND Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class ScatterNDOp(Op):
+    """ScatterND operation — CPU fallback.
+
+    Rockchip runs this on CPU. We do the same.
+
+    Attributes:
+        name: Operation name
+        data: Input data tensor
+        indices: Indices tensor
+        updates: Updates tensor
+        output: Output tensor
+    """
+    name: str
+    data: Tensor
+    indices: Tensor
+    updates: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.data, self.indices, self.updates], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='scatternd',
+            op_params={},
+            input_shapes=[self.data.shape, self.indices.shape, self.updates.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"ScatterNDOp({self.name})"
+
+
+# =============================================================================
+# Where Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class WhereOp(Op):
+    """Where operation — CPU fallback.
+
+    Rockchip runs this on NPU, but we use CPU fallback initially.
+
+    Attributes:
+        name: Operation name
+        condition: Boolean condition tensor
+        x: Values where condition is true
+        y: Values where condition is false
+        output: Output tensor
+    """
+    name: str
+    condition: Tensor
+    x: Tensor
+    y: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.condition, self.x, self.y], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='where',
+            op_params={},
+            input_shapes=[self.condition.shape, self.x.shape, self.y.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"WhereOp({self.name})"
+
+
+# =============================================================================
+# Equal Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class EqualOp(Op):
+    """Equal operation — CPU fallback.
+
+    Rockchip runs this on CPU. We do the same.
+
+    Attributes:
+        name: Operation name
+        a: First input tensor
+        b: Second input tensor
+        output: Output tensor (boolean)
+    """
+    name: str
+    a: Tensor
+    b: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.a, self.b], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='equal',
+            op_params={},
+            input_shapes=[self.a.shape, self.b.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"EqualOp({self.name})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -874,6 +1174,13 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SoftmaxOp',
+    'TransposeOp',
+    'SliceOp',
+    'GatherOp',
+    'ScatterNDOp',
+    'WhereOp',
+    'EqualOp',
 
     # Precision
     'Precision',

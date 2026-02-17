@@ -27,6 +27,7 @@ from .weight_pack import pack_weight
 from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
                              scatter_elementwise, gather_conv2d_output,
                              gather_pool_output, gather_elementwise)
+from .cpu_ops import CPU_OPS
 
 from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 
@@ -436,9 +437,29 @@ class CompiledModel:
                 sz = self.tensor_sizes[name]
                 self._sigmoid_zero_regions.append((off, sz))
 
+        # ------------------------------------------------------------------
+        # 10. Detect CPU tasks and build execution segments
+        # ------------------------------------------------------------------
+        self._cpu_tasks = plan.metadata.get('cpu_tasks', {})
+        self._has_cpu_tasks = len(self._cpu_tasks) > 0
+
+        if self._has_cpu_tasks:
+            # Build execution segments: interleaved NPU and CPU segments.
+            # CPU tasks are indexed by their position in npu_graph.tasks,
+            # but HW tasks in the plan are only the non-CPU ones.
+            # We track the original task ordering to correctly interleave.
+            self._cpu_task_details = []  # list of (cpu_task, input_handle_names, output_handle_names)
+            for idx, cpu_task in sorted(self._cpu_tasks.items()):
+                inp_names = [h.name for h in cpu_task.inputs]
+                out_names = [h.name for h in cpu_task.outputs]
+                self._cpu_task_details.append((cpu_task, inp_names, out_names))
+
+            self._trace_log('CPU', f"{len(self._cpu_tasks)} CPU tasks detected")
+
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
-                        f"{len(self._output_names)} outputs")
+                        f"{len(self._output_names)} outputs"
+                        f"{', ' + str(len(self._cpu_tasks)) + ' CPU' if self._has_cpu_tasks else ''}")
 
     # ------------------------------------------------------------------
     # Per-inference call
@@ -569,6 +590,57 @@ class CompiledModel:
                 _, H, C, C_al, H_al, C2 = meta
                 npu_data = self._tensor_np(name, np.float16)
                 outputs[name] = gather_elementwise(npu_data, H, C, H_al)
+
+        # 6. Execute CPU fallback tasks (if any)
+        if self._has_cpu_tasks:
+            for cpu_task, inp_names, out_names in self._cpu_task_details:
+                # Gather inputs from DMA buffer into contiguous numpy arrays
+                cpu_inputs = []
+                for i, inp_name in enumerate(inp_names):
+                    if inp_name in outputs:
+                        # Input was already gathered as a graph output
+                        cpu_inputs.append(outputs[inp_name].astype(np.float32))
+                    elif inp_name in self.tensor_offsets:
+                        # Read from DMA buffer — try to gather from NPU layout
+                        shape = cpu_task.input_shapes[i] if i < len(cpu_task.input_shapes) else None
+                        meta = self._gather_meta.get(inp_name)
+                        if meta is not None:
+                            # Gather using known layout metadata
+                            npu_data = self._tensor_np(inp_name, np.float16)
+                            if meta[0] == 'conv2d':
+                                _, N_c, H_o, W_o, N_a, M_p = meta
+                                arr = gather_conv2d_output(npu_data, N_c, H_o, W_o, N_a, M_p)
+                            elif meta[0] == 'pool':
+                                _, C_p, H_o, W_o, C_a = meta
+                                arr = gather_pool_output(npu_data, C_p, H_o, W_o, C_a)
+                            else:
+                                arr = npu_data.astype(np.float32)
+                            cpu_inputs.append(arr)
+                        elif shape is not None:
+                            # Contiguous layout — read directly
+                            total_elems = 1
+                            for d in shape:
+                                total_elems *= d
+                            raw = self._tensor_np(inp_name, np.float16)[:total_elems]
+                            cpu_inputs.append(raw.reshape(shape).astype(np.float32))
+                        else:
+                            raw = self._tensor_np(inp_name, np.float16)
+                            cpu_inputs.append(raw.astype(np.float32))
+
+                # Execute CPU op
+                cpu_fn = CPU_OPS[cpu_task.cpu_op]
+                cpu_results = cpu_fn(cpu_inputs, cpu_task.op_params)
+
+                # Scatter results back (or store as output)
+                for j, out_name in enumerate(out_names):
+                    result = cpu_results[j] if j < len(cpu_results) else cpu_results[0]
+                    if out_name in self._output_names:
+                        outputs[out_name] = result.astype(np.float32) if result.dtype != np.float32 else result
+                    if out_name in self.tensor_offsets:
+                        # Write back to DMA buffer for downstream NPU tasks
+                        buf = self._tensor_np(out_name, np.float16)
+                        result_fp16 = result.astype(np.float16) if result.dtype != np.float16 else result
+                        buf[:result_fp16.size] = result_fp16.ravel()
 
         total_ms = (time.time() - start) * 1000
         self._trace_log('DONE', f"inference done  {total_ms:.1f}ms")

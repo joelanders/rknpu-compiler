@@ -829,6 +829,56 @@ class AbstractSigmoidTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract CPU Task (CPU fallback)
+# =============================================================================
+
+@dataclass
+class AbstractCpuTask(AbstractTask):
+    """Abstract CPU fallback task.
+
+    Represents an operation that will be executed on the CPU (via numpy)
+    rather than on the NPU hardware. The ``cpu_op`` string maps to a
+    function in ``npu.runtime.cpu_ops.CPU_OPS`` at runtime.
+
+    This is serialization-safe: ``cpu_op`` is a plain string, not a callable.
+
+    Attributes:
+        op_name: Operation name
+        cpu_op: Key into CPU_OPS dispatch table ('softmax', 'equal', etc.)
+        op_params: Parameters for the CPU op (e.g. {'axis': -1})
+        input_shapes: Shapes of input tensors
+        output_shapes: Shapes of output tensors
+    """
+    op_name: str
+    cpu_op: str
+    op_params: dict = None
+    input_shapes: list = None
+    output_shapes: list = None
+
+    allow_fuse: bool = False  # CPU tasks cannot fuse with NPU tasks
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        if self.op_params is None:
+            self.op_params = {}
+        if self.input_shapes is None:
+            self.input_shapes = []
+        if self.output_shapes is None:
+            self.output_shapes = []
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=False,
+        )
+
+    def __repr__(self) -> str:
+        return f"AbstractCpuTask({self.op_name}, cpu_op='{self.cpu_op}', params={self.op_params})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -844,4 +894,5 @@ __all__ = [
     'AbstractCastTask',
     'AbstractLutUploadTask',
     'AbstractSigmoidTask',
+    'AbstractCpuTask',
 ]

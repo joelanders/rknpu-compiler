@@ -2,7 +2,10 @@
 """IR package exports."""
 
 from .tensors import Tensor
-from .ops import Op, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp, Precision
+from .ops import (Op, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp,
+                  CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp,
+                  SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
+                  WhereOp, EqualOp, Precision)
 from .graph import OpGraph
 from .fusion import FusionPass
 
@@ -18,6 +21,13 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SoftmaxOp',
+    'TransposeOp',
+    'SliceOp',
+    'GatherOp',
+    'ScatterNDOp',
+    'WhereOp',
+    'EqualOp',
     'Precision',
     'OpGraph',
     'FusionPass',

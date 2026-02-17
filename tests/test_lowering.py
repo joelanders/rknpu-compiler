@@ -7,6 +7,8 @@ from npu.ir import (
     Tensor,
     MatmulOp,
     ElementwiseOp,
+    TransposeOp,
+    SliceOp,
     OpGraph,
     Precision,
 )
@@ -248,6 +250,91 @@ class TestLoweringPass:
         # This test verifies the lowering infrastructure works
         # In the future, to_task() should respect ctx.config["precision"]
         assert len(npu_graph.tasks) == 1
+
+
+    def test_transpose_zero_cost(self):
+        """Test that TransposeOp (NCHW→NHWC) produces no tasks and sets alias."""
+        graph = OpGraph()
+
+        # After pattern matcher, input is HWC (8, 8, 3)
+        inp = Tensor(name="input", shape=(8, 8, 3), dtype="float16")
+        out = Tensor(name="output", shape=(8, 8, 3), dtype="float16")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+
+        op = TransposeOp(name="transpose1", input=inp, output=out, perm=(0, 2, 3, 1))
+        graph.add_op(op)
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        lowering = LoweringPass()
+        npu_graph = lowering.run(graph)
+
+        # Zero-cost: no tasks generated
+        assert len(npu_graph.tasks) == 0
+
+        # Output aliases input
+        out_handle = npu_graph.tensors["output"]
+        inp_handle = npu_graph.tensors["input"]
+        assert out_handle.alias_parent is inp_handle
+        assert out_handle.alias_offset == 0
+
+    def test_slice_channel_zero_cost(self):
+        """Test that SliceOp on channel axis produces no tasks and correct alias offset."""
+        graph = OpGraph()
+
+        # HWC tensor: 16x16x64, slice channels [0:32]
+        inp = Tensor(name="input", shape=(16, 16, 64), dtype="float16")
+        out = Tensor(name="output", shape=(16, 16, 32), dtype="float16")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+
+        op = SliceOp(name="slice1", input=inp, output=out,
+                     starts=(0,), ends=(32,), axes=(2,), steps=(1,))
+        graph.add_op(op)
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        lowering = LoweringPass()
+        npu_graph = lowering.run(graph)
+
+        # Zero-cost: no tasks
+        assert len(npu_graph.tasks) == 0
+
+        # Output aliases input at offset 0 (start_c=0)
+        out_handle = npu_graph.tensors["output"]
+        inp_handle = npu_graph.tensors["input"]
+        assert out_handle.alias_parent is inp_handle
+        assert out_handle.alias_offset == 0
+        # C_out=32, aligned to 8 → 32 * 16 * 16 * 2 = 16384
+        assert out_handle.size_bytes == 32 * 16 * 16 * 2
+
+    def test_slice_channel_offset(self):
+        """Test SliceOp with non-zero start channel gives correct byte offset."""
+        graph = OpGraph()
+
+        # HWC tensor: 16x16x64, slice channels [32:64]
+        inp = Tensor(name="input", shape=(16, 16, 64), dtype="float16")
+        out = Tensor(name="output", shape=(16, 16, 32), dtype="float16")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+
+        op = SliceOp(name="slice1", input=inp, output=out,
+                     starts=(32,), ends=(64,), axes=(2,), steps=(1,))
+        graph.add_op(op)
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        lowering = LoweringPass()
+        npu_graph = lowering.run(graph)
+
+        assert len(npu_graph.tasks) == 0
+
+        out_handle = npu_graph.tensors["output"]
+        inp_handle = npu_graph.tensors["input"]
+        assert out_handle.alias_parent is inp_handle
+        # start_c=32, (32//8) * 16 * 16 * 8 * 2 = 4 * 16 * 16 * 8 * 2 = 16384
+        assert out_handle.alias_offset == (32 // 8) * 16 * 16 * 8 * 2
 
 
 if __name__ == '__main__':

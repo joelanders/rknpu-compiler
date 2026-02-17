@@ -89,7 +89,18 @@ class Allocator:
         analyzer = LivenessAnalyzer()
         analyzer.analyze(npu_graph)
 
-        # Step 2: Allocate graph inputs first (host-written, must persist
+        # Step 2: Identify residual source tensor handles — these must not
+        # be reused.  The NPU DPU_RDMA pipeline has a coherency hazard when
+        # a residual source buffer is later reused as a WDMA destination at
+        # an adjacent address.
+        residual_source_ids: set[int] = set()
+        for task in npu_graph.tasks:
+            if getattr(task, 'has_residual', False):
+                res_idx = 3 if getattr(task, 'has_bias', False) else 2
+                if len(task.inputs) > res_idx:
+                    residual_source_ids.add(id(task.inputs[res_idx]))
+
+        # Step 3: Allocate graph inputs first (host-written, must persist
         # for the entire execution — cannot be reused by intermediates)
         graph_input_ids: set[int] = set()
         for name in npu_graph.inputs:
@@ -102,11 +113,14 @@ class Allocator:
                     handle.dma_addr = addr
                     self.allocated[handle_id] = (handle, addr, handle.size_bytes)
 
-        # Step 3: Allocate intermediate/output buffers in task order,
-        # reusing freed buffers.  Graph inputs are never freed.
+        # Protected: graph inputs + residual sources
+        protected_ids = graph_input_ids | residual_source_ids
+
+        # Step 4: Allocate intermediate/output buffers in task order,
+        # reusing freed buffers.  Protected tensors are never freed.
         for task_index, task in enumerate(npu_graph.tasks):
             self._free_dead_buffers_before_task(
-                task_index, npu_graph.tasks, graph_input_ids)
+                task_index, npu_graph.tasks, protected_ids)
 
             # Allocate inputs that haven't been allocated yet
             for handle in task.inputs:

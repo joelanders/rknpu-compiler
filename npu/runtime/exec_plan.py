@@ -465,32 +465,13 @@ class ExecPlanBuilder:
                 residual_handle=residual_handle,
             )
 
-            # 3-task ping-pong pipeline: Task 0 + Task 1 (pong) + PPU
-            # Only for standard (non-depthwise) convolutions — DW weight
-            # layout differs and the N-split formula doesn't apply.
-            # When has_residual: use single task + PPU (no Task 1 / N-split)
-            # to avoid EW surface counter issues between consecutive EW ops.
-            has_res = abstract_task.has_residual and residual_handle is not None
-            if (len(task0.regcmds) == 130
-                    and not abstract_task.is_depthwise
-                    and abstract_task.groups == 1
-                    and not has_res):
-                from ..npu.regcmd_gen import derive_task1, generate_ppu_task
-                from ..npu.alignment import align_up as _au
-                C_cna = _au(abstract_task.C, 16)
-                if 0 < abstract_task.C % 32 <= 8:
-                    C_wt = _au(abstract_task.C, 8)
-                else:
-                    C_wt = C_cna
-                wbpk = C_wt * abstract_task.kH * abstract_task.kW * 2
-                # PPU is a no-op — uses weight buffer as scratch memory
-                scratch_dma = weight_handle.dma_addr
+            # 3-task ping-pong pipeline disabled: the N-split Task 1
+            # leaves the DPU_RDMA surface counter in a non-zero state
+            # which corrupts subsequent EW residual reads.  Single-task
+            # mode processes all N channels in one pass — no surface
+            # counter carry-over.
 
-                task1 = derive_task1(task0, abstract_task.N, wbpk,
-                                     scratch_dma=scratch_dma,
-                                     has_residual=has_res)
-                ppu_task = generate_ppu_task(scratch_dma)
-                return [task0, task1, ppu_task]
+            has_res = abstract_task.has_residual and residual_handle is not None
 
             # Residual ops: append a PPU no-op after the single task to
             # drain the DPU EW pipeline state before the next task.

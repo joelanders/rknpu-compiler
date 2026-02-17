@@ -30,6 +30,14 @@ MEM_DEFAULT = MEM_NON_CONTIGUOUS | MEM_CACHEABLE | MEM_UNKNOWN_BIT10
 MEM_TASK = MEM_DEFAULT | MEM_KERNEL_MAPPING
 
 # ---------------------------------------------------------------------------
+# IOMMU address limit
+# ---------------------------------------------------------------------------
+# The RK3588 NPU IOMMU does not map IOVAs at or above this address.
+# DMA accesses to unmapped IOVAs cause the NPU to hang with a timeout.
+# Discovered empirically: the last mapped 4KB page ends at 0xFFF3F000.
+IOVA_LIMIT = 0xFFF3F000
+
+# ---------------------------------------------------------------------------
 # Sync direction flags
 # ---------------------------------------------------------------------------
 
@@ -388,6 +396,21 @@ class Device:
             debug.log_alloc(buf)
             return buf
 
+        buf = self._alloc_raw(size, flags)
+
+        # If the buffer's usable range exceeds the IOMMU limit, pad the
+        # allocation so the kernel places it at a lower IOVA base.
+        if buf.dma_addr + size > IOVA_LIMIT:
+            padding = (buf.dma_addr + size) - IOVA_LIMIT
+            padding = (padding + 0xFFF) & ~0xFFF  # round up to page
+            self.free(buf)
+            buf = self._alloc_raw(size + padding, flags)
+
+        debug.log_alloc(buf)
+        return buf
+
+    def _alloc_raw(self, size, flags):
+        """Low-level DMA buffer allocation (no IOVA limit check)."""
         # Step 1: create kernel DMA memory.
         mc = _RknpuMemCreate(flags=flags, size=size)
         try:
@@ -419,15 +442,13 @@ class Device:
             self._destroy_handle(handle, obj_addr)
             raise RuntimeError(f"mmap failed: {exc}") from exc
 
-        buf = Buffer(
+        return Buffer(
             handle=handle,
             obj_addr=obj_addr,
             dma_addr=dma_addr,
             size=size,
             mapped=mapped,
         )
-        debug.log_alloc(buf)
-        return buf
 
     def free(self, buf):
         """Free a DMA buffer."""

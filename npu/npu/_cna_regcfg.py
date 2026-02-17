@@ -249,6 +249,18 @@ def _allocate_cbuf(fd_bytes: int, wbpk: int, N: int,
 
     weight_banks = NPU_CBUF_BANKS - fd_banks
 
+    # Hardware requires ≥3 weight banks for weight multi-pass.
+    # When all N kernels don't fit in weight_banks and weight_banks < 3,
+    # reduce data banks to ensure ≥3 weight banks.  This triggers H-tiling
+    # (fewer data banks → smaller max_h_tile), which the hardware handles
+    # correctly via feature_grains internal iteration.
+    MIN_WEIGHT_BANKS_MULTIPASS = 3
+    if weight_banks < MIN_WEIGHT_BANKS_MULTIPASS:
+        weight_capacity = weight_banks * NPU_CBUF_BANK_SIZE
+        if N * wbpk > weight_capacity:
+            fd_banks = NPU_CBUF_BANKS - MIN_WEIGHT_BANKS_MULTIPASS
+            weight_banks = MIN_WEIGHT_BANKS_MULTIPASS
+
     if fixed_groups is not None:
         return fd_banks, weight_banks, fixed_groups
 
@@ -764,11 +776,9 @@ def fill_conv_mode0_descriptors(
         max_h_tile = data_bank * 512 // data_entries
         if H > max_h_tile:
             H_in_eff = max_h_tile
-            if kH == 1 and kW == 1:
-                H_out_eff = max_h_tile
-            else:
-                # 3x3: first tile has pad_top but no pad_bottom
-                H_out_eff = (max_h_tile + pad_top - kH) // stride + 1
+            # First H-tile: has pad_top but no pad_bottom.
+            # General formula works for all kernel sizes and strides.
+            H_out_eff = (max_h_tile + pad_top - kH) // stride + 1
             M = H_out_eff * W_out
             Mp = pad_m(M)
 

@@ -498,12 +498,21 @@ class RegCmdGenerator:
         # 130-regcmd template for bias/residual (DPU_RDMA block carries LINE_STRIDE)
         # Mode 3 without bias uses 112-regcmd template (DPU_RDMA LINE_STRIDE not needed)
         if has_bias or has_residual:
-            H_out_eff = task.H_tile_out if task.is_mtile and task.H_tile_out else task.H_out
-            W_out = task.W_out
+            # DPU_RDMA cube dimensions MUST match the DPU cube dimensions.
+            # When internal H-tiling kicks in (fill_conv_mode0_descriptors
+            # reduces H_out_eff to fit CBUF), the DPU processes fewer rows
+            # than task.H_out.  Using task.H_out for DPU_RDMA would cause a
+            # deadlock: the DPU_RDMA tries to synchronise with more output
+            # rows than the DPU actually produces.
+            # Read the effective dimensions directly from the DPU descriptor.
+            H_out_eff = dpu.height + 1  # dpu.height is 0-based
+            W_out = dpu.width + 1
             # DW mode 3 uses C_aligned (32-aligned) for all channel-related fields
             N_aligned = align_up(task.C_aligned, 16) if task.is_depthwise else align_up(task.N, 16)
-            H_out = task.H_out
-            Mp = pad_m(H_out * W_out)
+            # ew_surf_stride is the DRAM surface stride of the residual tensor,
+            # which uses the FULL output layout (not the H-tiled subset).
+            H_out_full = task.H_out
+            Mp = pad_m(H_out_full * task.W_out)
             ew_surf_stride = Mp * 16  # 8 channels × 2 bytes per FP16 surface atom
 
             def fill_130(ops):

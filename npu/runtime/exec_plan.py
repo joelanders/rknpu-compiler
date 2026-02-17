@@ -468,10 +468,13 @@ class ExecPlanBuilder:
             # 3-task ping-pong pipeline: Task 0 + Task 1 (pong) + PPU
             # Only for standard (non-depthwise) convolutions — DW weight
             # layout differs and the N-split formula doesn't apply.
+            # When has_residual: use single task + PPU (no Task 1 / N-split)
+            # to avoid EW surface counter issues between consecutive EW ops.
             has_res = abstract_task.has_residual and residual_handle is not None
             if (len(task0.regcmds) == 130
                     and not abstract_task.is_depthwise
-                    and abstract_task.groups == 1):
+                    and abstract_task.groups == 1
+                    and not has_res):
                 from ..npu.regcmd_gen import derive_task1, generate_ppu_task
                 from ..npu.alignment import align_up as _au
                 C_cna = _au(abstract_task.C, 16)
@@ -488,6 +491,14 @@ class ExecPlanBuilder:
                                      has_residual=has_res)
                 ppu_task = generate_ppu_task(scratch_dma)
                 return [task0, task1, ppu_task]
+
+            # Residual ops: append a PPU no-op after the single task to
+            # drain the DPU EW pipeline state before the next task.
+            if has_res:
+                from ..npu.regcmd_gen import generate_ppu_task
+                scratch_dma = weight_handle.dma_addr
+                ppu_task = generate_ppu_task(scratch_dma)
+                return [task0, ppu_task]
 
             return task0
         else:

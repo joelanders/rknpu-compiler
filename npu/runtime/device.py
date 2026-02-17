@@ -599,6 +599,7 @@ class Device:
     def close(self):
         """Close the DRM device."""
         if self.fd >= 0:
+            self.reset()
             os.close(self.fd)
             self.fd = -1
 

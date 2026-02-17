@@ -256,12 +256,10 @@ def derive_task1(task0: Task, N: int, wbpk: int,
             body[i] = RegCmd(cmd.block, N1_al - 1, off)
         elif off == DPU_RDMA_5014:
             body[i] = RegCmd(cmd.block, N1_al - 1, off)
-        # Residual WDMA redirect: send Task 1's output to scratch.
-        # Task 0 already wrote the correct output with proper EW data.
-        # The auto-advanced EW counter causes Task 1 to read wrong
-        # surfaces, so we discard its output to preserve Task 0's result.
-        elif off == DPU_DST_BASE_ADD and has_residual and scratch_dma:
-            body[i] = RegCmd(cmd.block, scratch_dma & 0xFFFFFFFF, off)
+        # Note: Task 1's EW reads are correct because the DPU EW
+        # surface counter auto-advances from Task 0.  Task 0 processes
+        # surfaces 0..N0/16-1, counter advances to N0/16.  Task 1
+        # continues from N0/16..N/16-1, reading correct residual data.
 
     # Append PC tail
     pc_tail = [

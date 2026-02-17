@@ -718,7 +718,36 @@ def fill_conv_mode0_descriptors(
 
     wbpk = C_wt * kH * kW * elem_size
 
-    H_in_eff = H_tile_out if (H_tile_out is not None and kH == 1 and kW == 1) else H
+    # ---- Per-tile source addressing for M-tiled convolutions ----
+    # For 1x1 convs: each tile reads exactly H_tile_out rows (no overlap).
+    # For kH>1 convs (3x3 etc.): each tile needs extra rows for the kernel
+    # window.  Adjust feature_base_addr, H_in_eff, and padding per tile
+    # so the CNA DMA doesn't read beyond the source tensor.
+    tile_pad_top = pad_top
+    tile_pad_bottom = pad_bottom
+    src_addr_offset = m_offset * C2 * elem_size  # default source address offset
+
+    if H_tile_out is not None and kH == 1 and kW == 1:
+        H_in_eff = H_tile_out
+    elif H_tile_out is not None and (kH > 1 or kW > 1):
+        # M-tiled spatial conv: compute per-tile input region
+        h_out_start = m_offset // W_out  # starting output row for this tile
+
+        # Input row range needed (in original unpadded coords, can be <0 or >=H)
+        h_in_first = h_out_start * stride - pad_top
+        h_in_last = (h_out_start + H_tile_out - 1) * stride + kH - 1 - pad_top
+
+        # Clamp to valid data rows and compute per-tile padding
+        data_start = max(0, h_in_first)
+        data_end = min(H - 1, h_in_last)
+        tile_pad_top = max(0, -h_in_first)
+        tile_pad_bottom = max(0, h_in_last - (H - 1))
+
+        H_in_eff = data_end - data_start + 1
+        src_addr_offset = data_start * W * C2 * elem_size
+    else:
+        H_in_eff = H
+
     fd_bytes = H_in_eff * W * C_cna * elem_size  # CBUF allocation uses C_cna
     # Trace always uses kernel_groups=0; hardware handles weight multi-pass
     # automatically when N > weight_bank_capacity / wbpk.
@@ -749,7 +778,7 @@ def fill_conv_mode0_descriptors(
     #   R1 (unconstrained): fg = fg_max when data fits comfortably
     #   R2 (slightly constrained): fg = fg_max - 1
     #   R3 (heavily constrained): fg = max(9, ceil(1120/epl))
-    fg_max = H_in_eff + kH + pad_top
+    fg_max = H_in_eff + kH + tile_pad_top
     if data_bank <= 1:
         fg = fg_max
     elif fg_max * data_entries <= 768:
@@ -784,14 +813,14 @@ def fill_conv_mode0_descriptors(
         weight_bytes=wbpk * N,
         conv_x_stride=stride,
         conv_y_stride=stride,
-        pad_left=pad_left, pad_top=pad_top,
-        pad_right=pad_right, pad_bottom=pad_bottom,
+        pad_left=pad_left, pad_top=tile_pad_top,
+        pad_right=pad_right, pad_bottom=tile_pad_bottom,
         feature_grains=fg,
         data_bank=data_bank,
         weight_bank=weight_bank,
         kernel_groups=kernel_groups,
         data_entries=data_entries,
-        feature_base_addr=input_dma + m_offset * C2 * elem_size,
+        feature_base_addr=input_dma + src_addr_offset,
         line_stride=line_stride,
         surf_stride=surf,
         dma_width=W,

@@ -157,7 +157,6 @@ class CompiledModel:
         # 4. Allocate 3 device buffers
         # ------------------------------------------------------------------
         self.device = Device()
-        self.device = Device()
         self._trace_log('INIT', f"Opened NPU device (fd={self.device.fd})")
 
         # ONE buffer for all tensors

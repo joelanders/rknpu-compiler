@@ -586,6 +586,31 @@ class Conv2DOp(Op):
                         if H_tile_max == 0 or h_cbuf < H_tile_max:
                             H_tile_max = h_cbuf
 
+            if kH > 1 or kW > 1:
+                # Each tile's input rows must fit the CBUF data banks: the
+                # descriptor's own H-tiling is skipped for M-tiled tasks.  At
+                # stride 2 a 12-row tile reads 25 input rows, which would
+                # overflow CBUF for C = 64 at W = 160 and corrupt the later rows
+                # of every tile.
+                from npu.hardware import NPU_CBUF_BANK_SIZE as _BANK, NPU_CBUF_BANKS as _NB
+                from npu.npu.alignment import align_up as _au
+                from npu.runtime.weight_pack import mode0_weight_channels as _cwt
+                wbpk = _cwt(C) * kH * kW * 2
+                wb = min(-(-N * wbpk // _BANK), _NB - 1)
+                if wb < 3 and N * wbpk > wb * _BANK:
+                    wb = 3
+                row_bytes = W * _au(C, 16) * 2
+                max_rows_in = (_NB - wb) * _BANK // row_bytes
+                h_fit = (max_rows_in - kH) // stride + 1
+                if h_fit < 1:
+                    h_fit = 1
+                if h_fit < compute_task.H_out and (not needs_m_tiling or h_fit < H_tile_max):
+                    # Also when M itself is small: the descriptor's internal
+                    # H-tiling (for an untiled conv whose input exceeds CBUF)
+                    # is wrong past the first H-tile at stride 2.
+                    needs_m_tiling = True
+                    H_tile_max = h_fit
+
             if needs_m_tiling:
                 # Split along H_out rows
                 W_out = compute_task.W_out

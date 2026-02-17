@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
-from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp, CastOp, Precision
+from ..ir import Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, Precision
 
 
 def _get_node_attrs(node, defaults):
@@ -278,6 +278,94 @@ class PatternMatcher:
                 return [a_info.shape]
             return [()]
 
+        elif node.op_type == 'Conv':
+            # Conv: compute HWC output shape
+            a_info = self.tensor_info.get(node.input[0])
+            w_info = self.tensor_info.get(node.input[1])
+            if a_info and a_info.shape and len(a_info.shape) == 4 and w_info and w_info.shape:
+                attrs = _get_node_attrs(node, {
+                    'kernel_shape': (1, 1), 'strides': (1, 1), 'pads': (0, 0, 0, 0),
+                })
+                N_b, C, H, W = a_info.shape
+                kH, kW = attrs['kernel_shape']
+                sH, sW = attrs['strides']
+                pads = attrs['pads']
+                pt, pl, pb, pr = pads[0], pads[1], pads[2], pads[3]
+                H_out = (H + pt + pb - kH) // sH + 1
+                W_out = (W + pl + pr - kW) // sW + 1
+                N_f = w_info.shape[0]
+                return [(H_out, W_out, N_f)]
+            return [()]
+
+        elif node.op_type == 'MaxPool':
+            # MaxPool: compute HWC output shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape and len(a_info.shape) == 4:
+                attrs = _get_node_attrs(node, {
+                    'kernel_shape': (1, 1), 'strides': (1, 1), 'pads': (0, 0, 0, 0),
+                })
+                N_b, C, H, W = a_info.shape
+                kH, kW = attrs['kernel_shape']
+                sH, sW = attrs['strides']
+                pads = attrs['pads']
+                pt, pl, pb, pr = pads[0], pads[1], pads[2], pads[3]
+                H_out = (H + pt + pb - kH) // sH + 1
+                W_out = (W + pl + pr - kW) // sW + 1
+                return [(H_out, W_out, C)]
+            return [()]
+
+        elif node.op_type == 'Concat':
+            # Concat: sum channels on axis (default 1 = NCHW channel)
+            attrs = _get_node_attrs(node, {'axis': 1})
+            # Sum along the specified axis
+            shapes = [self.tensor_info.get(n) for n in node.input]
+            if all(s and s.shape and len(s.shape) == 4 for s in shapes):
+                N_b, _, H, W = shapes[0].shape
+                total_C = sum(s.shape[1] for s in shapes)
+                return [(H, W, total_C)]
+            return [()]
+
+        elif node.op_type == 'Reshape':
+            # Reshape: compute from constant shape input
+            a_info = self.tensor_info.get(node.input[0])
+            shape_info = self.tensor_info.get(node.input[1]) if len(node.input) > 1 else None
+            if a_info and a_info.shape and shape_info and shape_info.value is not None:
+                target = tuple(int(d) for d in shape_info.value.flatten())
+                total = 1
+                for d in a_info.shape:
+                    total *= d
+                known = 1
+                neg_idx = -1
+                for i, d in enumerate(target):
+                    if d == -1:
+                        neg_idx = i
+                    elif d == 0:
+                        known *= a_info.shape[i]
+                    else:
+                        known *= d
+                if neg_idx >= 0:
+                    target = tuple(
+                        total // known if i == neg_idx else (a_info.shape[i] if d == 0 else d)
+                        for i, d in enumerate(target)
+                    )
+                else:
+                    target = tuple(
+                        a_info.shape[i] if d == 0 else d
+                        for i, d in enumerate(target)
+                    )
+                return [target]
+            return [()]
+
+        elif node.op_type == 'Gemm':
+            # Gemm(A, B) -> C, shape same as MatMul
+            a_info = self.tensor_info.get(node.input[0])
+            b_info = self.tensor_info.get(node.input[1])
+            if a_info and a_info.shape and b_info and b_info.shape:
+                M = a_info.shape[0]
+                N = b_info.shape[1]
+                return [(M, N)]
+            return [()]
+
         else:
             return [()] * len(node.output)
 
@@ -318,6 +406,22 @@ class PatternMatcher:
         # Type conversion
         elif op_type == "Cast":
             return self._match_cast(node, graph)
+
+        # Convolution
+        elif op_type == "Conv":
+            return self._match_conv(node, graph)
+
+        # Pooling
+        elif op_type == "MaxPool":
+            return self._match_maxpool(node, graph)
+
+        # Concatenation
+        elif op_type == "Concat":
+            return self._match_concat(node, graph)
+
+        # Reshape (passthrough)
+        elif op_type == "Reshape":
+            return self._match_reshape(node, graph)
 
         # Unsupported operation
         else:
@@ -385,15 +489,16 @@ class PatternMatcher:
         B = graph.get_tensor(b_name)
         output = graph.get_tensor(output_name)
 
-        # Check if we have bias and need to add a separate Add op
-        # For now, just create matmul and handle bias separately
+        bias_tensor = graph.get_tensor(c_name) if c_name else None
+
         return MatmulOp(
             name=node.name,
             A=A,
             B=B,
             C=output,
-            relu=False,  # Check for fusion attribute
+            relu=False,
             precision=Precision.FP16,
+            bias=bias_tensor,
         )
 
     def _match_elementwise_binary(self, node: Any, op_type: str, graph: OpGraph) -> ElementwiseOp:
@@ -580,6 +685,203 @@ class PatternMatcher:
             output=output_tensor,
             to_type=to_type,
         )
+
+    def _ensure_hwc_tensor(self, graph: OpGraph, name: str) -> Tensor:
+        """If tensor is 4D NCHW (N,C,H,W), replace with HWC (H,W,C) in graph.
+
+        Returns the (possibly replaced) tensor.
+        """
+        tensor = graph.get_tensor(name)
+        if len(tensor.shape) == 4:
+            N, C, H, W = tensor.shape
+            hwc_tensor = Tensor(name=name, shape=(H, W, C), dtype=tensor.dtype)
+            graph.tensors[name] = hwc_tensor
+            return hwc_tensor
+        return tensor
+
+    def _match_conv(self, node: Any, graph: OpGraph) -> Conv2DOp:
+        """Match Conv node → Conv2DOp.
+
+        Extracts kernel_shape, strides, pads, group from ONNX attributes.
+        Converts input/output from NCHW to HWC layout.
+        """
+        attrs = _get_node_attrs(node, {
+            'kernel_shape': (1, 1),
+            'strides': (1, 1),
+            'pads': (0, 0, 0, 0),
+            'group': 1,
+        })
+        kernel_shape = attrs['kernel_shape']
+        strides = attrs['strides']
+        pads = attrs['pads']  # ONNX: (top, left, bottom, right)
+        group = attrs['group']
+
+        # Convert ONNX pads [top, left, bottom, right] → IR (top, bottom, left, right)
+        padding = (pads[0], pads[2], pads[1], pads[3])
+
+        # Input tensor → HWC
+        input_tensor = self._ensure_hwc_tensor(graph, node.input[0])
+        H, W, C = input_tensor.shape
+
+        # Weight tensor (keep NCHW — [N, C/g, kH, kW])
+        weight_tensor = graph.get_tensor(node.input[1])
+
+        # Optional bias tensor
+        bias_tensor = None
+        if len(node.input) > 2 and node.input[2]:
+            bias_tensor = graph.get_tensor(node.input[2])
+
+        # Compute output spatial dims
+        kH, kW = kernel_shape
+        sH, sW = strides
+        pt, pb, pl, pr = padding
+        H_out = (H + pt + pb - kH) // sH + 1
+        W_out = (W + pl + pr - kW) // sW + 1
+        N_filters = weight_tensor.shape[0]
+
+        # Create/replace output tensor with HWC shape
+        out_name = node.output[0]
+        out_tensor = Tensor(name=out_name, shape=(H_out, W_out, N_filters), dtype=input_tensor.dtype)
+        graph.tensors[out_name] = out_tensor
+
+        return Conv2DOp(
+            name=node.name,
+            input=input_tensor,
+            weight=weight_tensor,
+            output=out_tensor,
+            kernel_size=kernel_shape,
+            strides=strides,
+            padding=padding,
+            relu=False,
+            bias=bias_tensor,
+            mode=0,
+            groups=group,
+        )
+
+    def _match_maxpool(self, node: Any, graph: OpGraph) -> MaxPoolOp:
+        """Match MaxPool node → MaxPoolOp.
+
+        Extracts kernel_shape, strides, pads from ONNX attributes.
+        Converts input/output from NCHW to HWC layout.
+        """
+        attrs = _get_node_attrs(node, {
+            'kernel_shape': (1, 1),
+            'strides': (1, 1),
+            'pads': (0, 0, 0, 0),
+        })
+        kernel_shape = attrs['kernel_shape']
+        strides = attrs['strides']
+        pads = attrs['pads']
+
+        # Convert ONNX pads [top, left, bottom, right] → IR (top, bottom, left, right)
+        padding = (pads[0], pads[2], pads[1], pads[3])
+
+        # Input tensor → HWC
+        input_tensor = self._ensure_hwc_tensor(graph, node.input[0])
+        H, W, C = input_tensor.shape
+
+        # Compute output spatial dims
+        kH, kW = kernel_shape
+        sH, sW = strides
+        pt, pb, pl, pr = padding
+        H_out = (H + pt + pb - kH) // sH + 1
+        W_out = (W + pl + pr - kW) // sW + 1
+
+        # Create/replace output tensor with HWC shape
+        out_name = node.output[0]
+        out_tensor = Tensor(name=out_name, shape=(H_out, W_out, C), dtype=input_tensor.dtype)
+        graph.tensors[out_name] = out_tensor
+
+        return MaxPoolOp(
+            name=node.name,
+            input=input_tensor,
+            output=out_tensor,
+            kernel_size=kernel_shape,
+            strides=strides,
+            padding=padding,
+        )
+
+    def _match_concat(self, node: Any, graph: OpGraph) -> ConcatOp:
+        """Match Concat node → ConcatOp.
+
+        Gathers input tensors, ensures HWC layout, sums channels.
+        """
+        attrs = _get_node_attrs(node, {'axis': 1})
+        axis = attrs['axis']
+
+        # Ensure all inputs are HWC
+        input_tensors = []
+        for inp_name in node.input:
+            t = self._ensure_hwc_tensor(graph, inp_name)
+            input_tensors.append(t)
+
+        # Sum channels (last dim in HWC)
+        H, W, _ = input_tensors[0].shape
+        total_C = sum(t.shape[-1] for t in input_tensors)
+
+        # Create/replace output tensor
+        out_name = node.output[0]
+        out_tensor = Tensor(name=out_name, shape=(H, W, total_C), dtype=input_tensors[0].dtype)
+        graph.tensors[out_name] = out_tensor
+
+        return ConcatOp(
+            name=node.name,
+            concat_inputs=input_tensors,
+            output=out_tensor,
+            axis=-1,
+        )
+
+    def _match_reshape(self, node: Any, graph: OpGraph) -> None:
+        """Match Reshape node — passthrough (no IR op).
+
+        Reads target shape from the 2nd input (constant initializer),
+        computes actual shape (handles -1 dim), and updates the output
+        tensor's shape in the graph.
+        """
+        input_tensor = graph.get_tensor(node.input[0])
+
+        # Read target shape from 2nd input (constant)
+        shape_info = self.tensor_info.get(node.input[1])
+        if shape_info is not None and shape_info.value is not None:
+            target_shape = tuple(int(d) for d in shape_info.value.flatten())
+        else:
+            # Can't resolve shape — leave output as-is
+            return None
+
+        # Handle -1 dimension
+        total_elems = 1
+        for d in input_tensor.shape:
+            total_elems *= d
+
+        known_product = 1
+        neg_idx = -1
+        for i, d in enumerate(target_shape):
+            if d == -1:
+                neg_idx = i
+            elif d == 0:
+                # 0 means "copy from input"
+                known_product *= input_tensor.shape[i]
+            else:
+                known_product *= d
+
+        if neg_idx >= 0:
+            inferred = total_elems // known_product
+            target_shape = tuple(
+                inferred if i == neg_idx else (input_tensor.shape[i] if d == 0 else d)
+                for i, d in enumerate(target_shape)
+            )
+        else:
+            target_shape = tuple(
+                input_tensor.shape[i] if d == 0 else d
+                for i, d in enumerate(target_shape)
+            )
+
+        # Update output tensor shape
+        out_name = node.output[0]
+        out_tensor = Tensor(name=out_name, shape=target_shape, dtype=input_tensor.dtype)
+        graph.tensors[out_name] = out_tensor
+
+        return None
 
     def _mark_inputs_outputs(self, onnx_model: Any, graph: OpGraph) -> None:
         """Mark graph inputs and outputs.

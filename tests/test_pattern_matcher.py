@@ -7,7 +7,7 @@ import onnx
 from onnx import helper, numpy_helper
 
 from npu.onnx import PatternMatcher
-from npu.ir import MatmulOp, ElementwiseOp
+from npu.ir import MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp
 
 
 def create_simple_matmul_onnx(M=1, K=128, N=256):
@@ -329,6 +329,171 @@ class TestPatternMatcher:
         assert op_graph.ops[1].op_type == 'Add'
         assert isinstance(op_graph.ops[2], ElementwiseOp)
         assert op_graph.ops[2].op_type == 'Sigmoid'
+
+
+    def test_match_conv2d(self):
+        """Test matching Conv → Conv2DOp with correct HWC shapes."""
+        # Input: NCHW (1, 3, 8, 8), Weight: (16, 3, 3, 3), stride=1, pad=1
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 3, 8, 8])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 16, 8, 8])
+
+        weight_val = np.zeros((16, 3, 3, 3), dtype=np.float32)
+        weight = helper.make_tensor('W', onnx.TensorProto.FLOAT, [16, 3, 3, 3], weight_val.flatten())
+
+        conv_node = helper.make_node(
+            'Conv', ['input', 'W'], ['output'], name='conv1',
+            kernel_shape=[3, 3], strides=[1, 1], pads=[1, 1, 1, 1],
+        )
+
+        graph = helper.make_graph([conv_node], 'conv_test', [inp], [out], [weight])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, Conv2DOp)
+        assert op.kernel_size == (3, 3)
+        assert op.strides == (1, 1)
+        # ONNX pads [top,left,bottom,right] → IR (top,bottom,left,right)
+        assert op.padding == (1, 1, 1, 1)
+        assert op.input.shape == (8, 8, 3)   # HWC
+        assert op.output.shape == (8, 8, 16)  # HWC
+        assert op.groups == 1
+        assert op.bias is None
+
+    def test_match_conv2d_with_bias(self):
+        """Test matching Conv with bias → Conv2DOp with bias tensor set."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 3, 8, 8])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 16, 8, 8])
+
+        weight_val = np.zeros((16, 3, 3, 3), dtype=np.float32)
+        weight = helper.make_tensor('W', onnx.TensorProto.FLOAT, [16, 3, 3, 3], weight_val.flatten())
+        bias_val = np.zeros(16, dtype=np.float32)
+        bias = helper.make_tensor('B', onnx.TensorProto.FLOAT, [16], bias_val.flatten())
+
+        conv_node = helper.make_node(
+            'Conv', ['input', 'W', 'B'], ['output'], name='conv_bias',
+            kernel_shape=[3, 3], strides=[1, 1], pads=[1, 1, 1, 1],
+        )
+
+        graph = helper.make_graph([conv_node], 'conv_bias_test', [inp], [out], [weight, bias])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        op = op_graph.ops[0]
+        assert isinstance(op, Conv2DOp)
+        assert op.bias is not None
+        assert op.bias.shape == (16,)
+
+    def test_match_maxpool(self):
+        """Test matching MaxPool → MaxPoolOp with correct attrs."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 64, 112, 112])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 64, 56, 56])
+
+        pool_node = helper.make_node(
+            'MaxPool', ['input'], ['output'], name='pool1',
+            kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1],
+        )
+
+        graph = helper.make_graph([pool_node], 'pool_test', [inp], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, MaxPoolOp)
+        assert op.kernel_size == (3, 3)
+        assert op.strides == (2, 2)
+        assert op.padding == (1, 1, 1, 1)
+        assert op.input.shape == (112, 112, 64)  # HWC
+        assert op.output.shape == (56, 56, 64)    # HWC
+
+    def test_match_concat(self):
+        """Test matching 2-input Concat → ConcatOp with correct channel sum."""
+        a = helper.make_tensor_value_info('a', onnx.TensorProto.FLOAT, [1, 32, 16, 16])
+        b = helper.make_tensor_value_info('b', onnx.TensorProto.FLOAT, [1, 64, 16, 16])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 96, 16, 16])
+
+        concat_node = helper.make_node(
+            'Concat', ['a', 'b'], ['output'], name='concat1', axis=1,
+        )
+
+        graph = helper.make_graph([concat_node], 'concat_test', [a, b], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, ConcatOp)
+        assert len(op.concat_inputs) == 2
+        assert op.concat_inputs[0].shape == (16, 16, 32)  # HWC
+        assert op.concat_inputs[1].shape == (16, 16, 64)  # HWC
+        assert op.output.shape == (16, 16, 96)             # HWC
+        assert op.axis == -1
+
+    def test_match_reshape(self):
+        """Test matching Reshape → no op, output tensor has target shape."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 512])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 512])
+
+        shape_val = np.array([1, -1], dtype=np.int64)
+        shape_tensor = helper.make_tensor('shape', onnx.TensorProto.INT64, [2], shape_val)
+
+        reshape_node = helper.make_node(
+            'Reshape', ['input', 'shape'], ['output'], name='reshape1',
+        )
+
+        graph = helper.make_graph([reshape_node], 'reshape_test', [inp], [out], [shape_tensor])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        # Reshape produces no op
+        assert len(op_graph.ops) == 0
+        # But the output tensor shape should be correct
+        out_tensor = op_graph.get_tensor('output')
+        assert out_tensor.shape == (1, 512)
+
+    def test_match_gemm_with_bias(self):
+        """Test matching Gemm with 3 inputs → MatmulOp with bias set."""
+        A = helper.make_tensor_value_info('A', onnx.TensorProto.FLOAT, [1, 128])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, 64])
+
+        w_val = np.zeros((128, 64), dtype=np.float32)
+        W = helper.make_tensor('W', onnx.TensorProto.FLOAT, [128, 64], w_val.flatten())
+        b_val = np.zeros(64, dtype=np.float32)
+        B = helper.make_tensor('B', onnx.TensorProto.FLOAT, [64], b_val.flatten())
+
+        gemm_node = helper.make_node(
+            'Gemm', ['A', 'W', 'B'], ['output'], name='gemm1',
+        )
+
+        graph = helper.make_graph([gemm_node], 'gemm_bias_test', [A], [out], [W, B])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, MatmulOp)
+        assert op.bias is not None
+        assert op.bias.shape == (64,)
 
 
 class TestONNXLoader:

@@ -56,7 +56,7 @@ def load_yolov5():
     import onnx
     from onnx import numpy_helper
     from npu.ir.tensors import Tensor
-    from npu.ir.ops import Conv2DOp, MaxPoolOp, ConcatOp
+    from npu.ir.ops import Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp
     from npu.ir.graph import OpGraph
 
     model = onnx.load(ONNX_PATH)
@@ -431,7 +431,7 @@ def load_yolov5():
             node86_onnx: "c_input_20",
         })
 
-    # Detection head outputs
+    # Detection head outputs — add NPU sigmoid after each conv
     node147_onnx = nodes[147].output[0]
     node149_onnx = nodes[149].output[0]
     node151_onnx = nodes[151].output[0]
@@ -440,18 +440,36 @@ def load_yolov5():
     seg_c_out_40 = seg_c_map[node149_onnx].name
     seg_c_out_20 = seg_c_map[node151_onnx].name
 
-    seg_c_graph.set_outputs([seg_c_out_80, seg_c_out_40, seg_c_out_20])
+    # Add SigmoidOp after each detection head conv (moves sigmoid from CPU to NPU)
+    sig_outputs = []
+    for conv_out_name, onnx_name, idx in [
+        (seg_c_out_80, node147_onnx, 0),
+        (seg_c_out_40, node149_onnx, 1),
+        (seg_c_out_20, node151_onnx, 2),
+    ]:
+        conv_out_t = seg_c_map[onnx_name]
+        shape_hwc = hwc(onnx_name)
+        sig_out_name = f"c_sig_{idx}"
+        sig_out_t = Tensor(name=sig_out_name, shape=shape_hwc, dtype="float16")
+        seg_c_graph.add_tensor(sig_out_t)
+        seg_c_graph.add_op(SigmoidOp(
+            name=f"c_sigmoid_{idx}",
+            input=conv_out_t,
+            output=sig_out_t,
+        ))
+        sig_outputs.append(sig_out_name)
+
+    seg_c_graph.set_outputs(sig_outputs)
     print(f"  Segment C: {len(seg_c_graph.ops)} ops, {len(seg_c_weights)} weights")
-    print(f"  Outputs: {seg_c_out_80} {hwc(node147_onnx)}, "
-          f"{seg_c_out_40} {hwc(node149_onnx)}, "
-          f"{seg_c_out_20} {hwc(node151_onnx)}")
+    print(f"  Outputs (post-sigmoid): {sig_outputs[0]} {hwc(node147_onnx)}, "
+          f"{sig_outputs[1]} {hwc(node149_onnx)}, "
+          f"{sig_outputs[2]} {hwc(node151_onnx)}")
 
     segments = [
         ('A', seg_a_graph, seg_a_weights,
          [seg_a_out_35, seg_a_out_59, seg_a_out_86]),
         ('B', seg_b_graph, seg_b_weights, [seg_b_out]),
-        ('C', seg_c_graph, seg_c_weights,
-         [seg_c_out_80, seg_c_out_40, seg_c_out_20]),
+        ('C', seg_c_graph, seg_c_weights, sig_outputs),
     ]
 
     cross_info = {
@@ -610,10 +628,10 @@ def benchmark_ours(n_iter=10, warmup=5, trace=False):
             )
             t_after_c = time.perf_counter()
 
-            # CPU: Sigmoid on final outputs
-            det_80 = cpu_sigmoid(seg_c_out[out_names_c[0]])
-            det_40 = cpu_sigmoid(seg_c_out[out_names_c[1]])
-            det_20 = cpu_sigmoid(seg_c_out[out_names_c[2]])
+            # Sigmoid is now done on NPU inside segment C
+            det_80 = seg_c_out[out_names_c[0]]
+            det_40 = seg_c_out[out_names_c[1]]
+            det_20 = seg_c_out[out_names_c[2]]
 
             t1 = time.perf_counter()
             wall_ms = (t1 - t0) * 1000
@@ -624,7 +642,7 @@ def benchmark_ours(n_iter=10, warmup=5, trace=False):
             seg_times['B'].append((t_after_b - t_after_cpu_ab) * 1000)
             seg_times['cpu_bc'].append((t_after_cpu_bc - t_after_b) * 1000)
             seg_times['C'].append((t_after_c - t_after_cpu_bc) * 1000)
-            seg_times['cpu_sig'].append((t1 - t_after_c) * 1000)
+            seg_times['cpu_sig'].append(0.0)  # sigmoid now on NPU
 
             hw_ns = (model_a._last_hw_ns + model_b._last_hw_ns
                      + model_c._last_hw_ns)

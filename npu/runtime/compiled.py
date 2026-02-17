@@ -33,6 +33,40 @@ from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 BASE = 0xDEAD0000  # Allocator base address (must not collide with HW config values like 0x108202C0)
 
 
+def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
+    """PC-chain tasks within a range [start, start+count), leaving other tasks untouched."""
+    from ..npu.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
+                                   patch_pc_chain_task1, patch_pc_chain_ppu,
+                                   patch_pc_chain_ew, _REGCMD_COUNT_TASK1)
+    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
+                            TASK_EW_ENABLE_MASK)
+
+    for i in range(start, start + count - 1):
+        meta_i = plan.metadata.get(f'task_{i}', {})
+        meta_next = plan.metadata.get(f'task_{i+1}', {})
+        offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
+        offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
+
+        n_cmds_i = len(plan.tasks[i].regcmds)
+        task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
+
+        next_dma = regcmd_buf_dma + offset_next * 8
+        next_n_cmds = len(plan.tasks[i + 1].regcmds)
+
+        task = plan.tasks[i]
+        if task.enable_mask == TASK_PPU_ENABLE_MASK:
+            patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_EW_ENABLE_MASK:
+            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
+            if n_cmds_i == _REGCMD_COUNT_TASK1:
+                patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+        else:
+            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+
+
 class _BufferView:
     """Lightweight view into a sub-region of a Buffer's mmap.
 
@@ -143,6 +177,9 @@ class CompiledModel:
         self._pool_input_meta = plan.metadata.get('pool_input_meta', {})
         self._pool_output_meta = plan.metadata.get('pool_output_meta', {})
 
+        # Sigmoid output metadata
+        self._sigmoid_output_meta = plan.metadata.get('sigmoid_output_meta', {})
+
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
         # ------------------------------------------------------------------
@@ -200,10 +237,45 @@ class CompiledModel:
         self._trace_log('PATCH', f"{plan.total_regcmds} regcmds patched (base-offset)")
 
         # ------------------------------------------------------------------
-        # 6. PC-chain consecutive tasks
+        # 6. PC-chain consecutive tasks (skip LUT barriers)
         # ------------------------------------------------------------------
+        # Detect LUT task boundaries — LUT upload and execute cannot be
+        # PC-chained (WDMA/RDMA hazard on DPU SRAM).
+        lut_upload_indices = set()
+        lut_execute_indices = set()
+        for i in range(num_tasks):
+            meta = plan.metadata.get(f'task_{i}', {})
+            name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
+            if 'lut_upload' in name:
+                lut_upload_indices.add(i)
+            elif 'lut_exec' in name:
+                lut_execute_indices.add(i)
+
+        # Build submit groups: consecutive tasks that can be PC-chained.
+        # Each LUT task (upload or execute) is a standalone single-task group.
+        # The DPU state after LUT ops is not compatible with conv/EW PC chaining.
+        lut_indices = lut_upload_indices | lut_execute_indices
+        self._submit_groups = []  # list of (start, count)
+        group_start = 0
+        for i in range(num_tasks):
+            if i in lut_indices:
+                # Close preceding group (if any)
+                if i > group_start:
+                    self._submit_groups.append((group_start, i - group_start))
+                # LUT task is its own group
+                self._submit_groups.append((i, 1))
+                group_start = i + 1
+        if group_start < num_tasks:
+            self._submit_groups.append((group_start, num_tasks - group_start))
+
         if num_tasks > 1:
-            apply_pc_chaining(plan, regcmd_array, self.regcmd_buf.dma_addr)
+            # Only PC-chain within each submit group
+            for g_start, g_count in self._submit_groups:
+                if g_count > 1:
+                    # Create a temporary sub-plan view for chaining
+                    _apply_pc_chaining_range(
+                        plan, regcmd_array, self.regcmd_buf.dma_addr,
+                        g_start, g_count)
 
         # Upload regcmds
         self.device.sync_to_device(self.regcmd_buf)
@@ -285,7 +357,11 @@ class CompiledModel:
         self._gather_meta = {}  # name → (op_type, ...)
         for name in self._output_names:
             info = self._output_infos[name]
-            if name in self._pool_output_meta:
+            if name in self._sigmoid_output_meta:
+                # Sigmoid output: [C_al/8, M_pad, 8] → [H, W, C] (same as conv2d)
+                C_sig, H_out, W_out, C_al, M_pad = self._sigmoid_output_meta[name]
+                self._gather_meta[name] = ('conv2d', C_sig, H_out, W_out, C_al, M_pad)
+            elif name in self._pool_output_meta:
                 # Pool output: spatial [C_al/8, H_out, W_out, 8] → [H_out, W_out, C]
                 C_pool, H_out, W_out, C_al = self._pool_output_meta[name]
                 self._gather_meta[name] = ('pool', C_pool, H_out, W_out, C_al)
@@ -321,6 +397,17 @@ class CompiledModel:
                 off = self.tensor_offsets[name]
                 sz = self.tensor_sizes[name]
                 self._output_sync_regions.append((off, sz))
+
+        # Pre-compute sigmoid output zero regions.  The reference code
+        # (rknpu-py graph.py, compute.py) always zeros the WDMA destination
+        # buffer and syncs to device before submitting the LUT execute task.
+        # Without this, the DPU's WDMA can hang after conv tasks.
+        self._sigmoid_zero_regions = []  # (offset, size)
+        for name in self._sigmoid_output_meta:
+            if name in self.tensor_offsets:
+                off = self.tensor_offsets[name]
+                sz = self.tensor_sizes[name]
+                self._sigmoid_zero_regions.append((off, sz))
 
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
@@ -374,15 +461,32 @@ class CompiledModel:
         for off, sz in self._input_sync_regions:
             self.device.sync_to_device(self.mem, offset=off, size=sz)
 
-        # 3. Submit (single ioctl — all tasks PC-chained)
-        hw_ns = self.device.submit(
-            self.task_buf,
-            core_mask=self.core_mask,
-            num_tasks=self._num_tasks,
-            task_start=0,
-        )
-        self._last_hw_ns = hw_ns or 0
-        self._trace_log('SUBMIT', f"{self._num_tasks} tasks  hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
+        # 2.5. Zero sigmoid output regions before LUT execute.
+        # The reference (rknpu-py graph.py, compute.py) always zeros the
+        # WDMA destination buffer and syncs it before the LUT execute submit.
+        # Without this, the DPU WDMA can hang after conv tasks.
+        for off, sz in self._sigmoid_zero_regions:
+            self.mem._mmap[off:off + sz] = bytes(sz)
+            self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+        # 3. Submit — one ioctl per submit group (LUT barriers split groups)
+        # Re-sync task buffer before each submit to ensure the NPU sees
+        # correct task structs (the kernel may invalidate cache lines
+        # when writing int_status after a previous submit).
+        total_hw_ns = 0
+        for g_idx, (g_start, g_count) in enumerate(self._submit_groups):
+            self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count}")
+            self.device.sync_to_device(self.task_buf)
+            hw_ns = self.device.submit(
+                self.task_buf,
+                core_mask=self.core_mask,
+                num_tasks=g_count,
+                task_start=g_start,
+            )
+            total_hw_ns += hw_ns or 0
+        self._last_hw_ns = total_hw_ns
+        self._trace_log('SUBMIT', f"{self._num_tasks} tasks ({len(self._submit_groups)} groups)  "
+                        f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
         # 4. Sync only output regions from device
         for off, sz in self._output_sync_regions:

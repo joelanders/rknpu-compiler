@@ -724,6 +724,107 @@ class AbstractCastTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract LUT Upload Task
+# =============================================================================
+
+@dataclass
+class AbstractLutUploadTask(AbstractTask):
+    """Abstract LUT upload task — writes sigmoid/tanh tables to DPU SRAM.
+
+    Generates 1101 register commands (69 preamble + 1028 LUT data + 4 PC tail).
+    Must be submitted BEFORE the corresponding LUT execute task, with a
+    sync barrier between them (cannot PC-chain).
+
+    Attributes:
+        op_name: Operation name
+        activation: 'sigmoid' or 'tanh'
+    """
+    op_name: str
+    activation: str = 'sigmoid'
+
+    core_mask: int | None = None
+    allow_fuse: bool = False  # Cannot fuse — needs separate submit
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=False,
+        )
+
+    def fix_tensor_sizes(self):
+        """LUT upload has no real I/O tensors (uses dummy addresses)."""
+        pass
+
+    def __repr__(self) -> str:
+        return f"AbstractLutUploadTask({self.op_name}, {self.activation})"
+
+
+# =============================================================================
+# Abstract Sigmoid (LUT Execute) Task
+# =============================================================================
+
+@dataclass
+class AbstractSigmoidTask(AbstractTask):
+    """Abstract sigmoid task via DPU LUT execute.
+
+    Applies the previously uploaded sigmoid LUT to the input tensor.
+    Generates 73 register commands (same structure as EW task).
+
+    Input/output use spatial [C/8, H, W, 8] FP16 layout.
+
+    Attributes:
+        op_name: Operation name
+        C: Number of channels
+        H: Input/output height
+        W: Input/output width
+    """
+    op_name: str
+    C: int
+    H: int
+    W: int
+
+    core_mask: int | None = None
+    allow_fuse: bool = False  # Cannot fuse — needs LUT upload first
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=False,
+        )
+
+    @property
+    def C_aligned(self) -> int:
+        return align_up(self.C, 8)
+
+    @property
+    def M_padded(self) -> int:
+        return pad_m(self.H * self.W)
+
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for flattened layout [C_al/8, M_pad, 8]."""
+        C_al = self.C_aligned
+        M_pad = self.M_padded
+        size = C_al * M_pad * 2  # FP16
+        for tensor in self.inputs:
+            _ensure_min_size(tensor, size)
+        for tensor in self.outputs:
+            _ensure_min_size(tensor, size)
+
+    def __repr__(self) -> str:
+        return f"AbstractSigmoidTask({self.op_name}, C={self.C}, {self.H}x{self.W})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -737,4 +838,6 @@ __all__ = [
     'AbstractReduceMeanTask',
     'AbstractLayerNormTask',
     'AbstractCastTask',
+    'AbstractLutUploadTask',
+    'AbstractSigmoidTask',
 ]

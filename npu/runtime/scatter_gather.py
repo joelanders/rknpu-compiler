@@ -5,8 +5,9 @@ All functions operate on flat numpy arrays (FP16 for scatter, FP16/FP32 for
 gather).  Callers obtain the array from either a DMA ``Buffer`` (executor)
 or a ``_BufferView`` / ``np.frombuffer`` (compiled model).
 
-Two implementations are provided:
-- Fast path: reshape + transpose (no fancy indexing, ~10x faster)
+Three implementations are provided (fastest first):
+- NEON fast path: C extension with ARM SIMD (7-9x faster than numpy)
+- Numpy fast path: reshape + transpose (no fancy indexing)
 - Fallback: feature_index fancy indexing (for edge cases)
 """
 
@@ -18,6 +19,14 @@ sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 from rknpu.layout import feature_index
 
 C2 = 8  # FP16 channel group size (used by all scatter/gather functions)
+
+# Try to load NEON C extension
+try:
+    from .npu_transpose import (
+        gather_spatial_neon, scatter_spatial_neon, gather_conv_output_neon)
+    _HAS_NEON = True
+except (ImportError, OSError):
+    _HAS_NEON = False
 
 
 # ---------------------------------------------------------------------------
@@ -69,26 +78,26 @@ def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
 # ---------------------------------------------------------------------------
 
 def gather_conv2d_output(npu_data, N, H_out, W_out, N_al, M_pad):
-    """Gather NPU feature layout [N_al/8, M_pad, 1, 8] into [H_out, W_out, N] FP16.
-
-    Returns float16 to avoid the expensive fp16→fp32 conversion (~70ms for
-    large tensors on ARM).  Callers should convert to fp32 only when needed.
-    """
+    """Gather NPU feature layout [N_al/8, M_pad, 1, 8] into [H_out, W_out, N] FP16."""
     M = H_out * W_out
-    # [N_al//8, M_pad, 8] → [M_pad, N_al//8, 8] → [M_pad, N_al]
-    tiled = npu_data[:N_al // 8 * M_pad * 8].reshape(N_al // 8, M_pad, 8)
+    G = N_al // 8
+    if _HAS_NEON:
+        flat = gather_conv_output_neon(npu_data, G, M, N, M_pad)
+        return flat.reshape(H_out, W_out, N)
+
+    tiled = npu_data[:G * M_pad * 8].reshape(G, M_pad, 8)
     linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(M_pad, N_al)
     return linear[:M, :N].reshape(H_out, W_out, N).copy()
 
 
 def gather_pool_output(npu_data, C, H_out, W_out, C_al):
-    """Gather NPU spatial [C_al/8, H_out, W_out, 8] layout into [H_out, W_out, C] FP16.
+    """Gather NPU spatial [C_al/8, H_out, W_out, 8] layout into [H_out, W_out, C] FP16."""
+    G = C_al // 8
+    if _HAS_NEON:
+        full = gather_spatial_neon(npu_data, G, H_out, W_out)
+        return full[:, :, :C].copy() if C < C_al else full
 
-    Returns float16 for efficiency.
-    """
-    # [C_al//8, H_out, W_out, 8] → [H_out, W_out, C_al//8, 8] → [H_out, W_out, C_al]
-    tiled = npu_data[:C_al // 8 * H_out * W_out * 8].reshape(
-        C_al // 8, H_out, W_out, 8)
+    tiled = npu_data[:G * H_out * W_out * 8].reshape(G, H_out, W_out, 8)
     linear = np.ascontiguousarray(tiled.transpose(1, 2, 0, 3)).reshape(H_out, W_out, C_al)
     return linear[:, :, :C].copy()
 
@@ -99,3 +108,24 @@ def gather_elementwise(npu_data, H, C, H_al):
     c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
     idx = feature_index(H_al, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
     return npu_data[idx].reshape(H, C).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# NPU-layout passthrough helpers (Phase 3)
+# ---------------------------------------------------------------------------
+
+def npu_layout_resize_2x(npu_data, C_al, H, W):
+    """Nearest-neighbor 2x upscale directly on tiled data.
+
+    [C_al/8, H, W, 8] → [C_al/8, 2H, 2W, 8] in tiled layout.
+    """
+    tiled = npu_data.reshape(C_al // 8, H, W, 8)
+    return np.repeat(np.repeat(tiled, 2, axis=1), 2, axis=2)
+
+
+def npu_layout_concat(parts):
+    """Concat [C_i/8, H, W, 8] arrays along channel groups (axis 0).
+
+    All parts must have the same H, W, and group size 8.
+    """
+    return np.concatenate(parts, axis=0)

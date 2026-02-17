@@ -227,7 +227,8 @@ class ExecPlanBuilder:
             ExecPlan ready for execution
         """
         from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
-                                     AbstractConv2DTask, AbstractMaxPoolTask)
+                                     AbstractConv2DTask, AbstractMaxPoolTask,
+                                     AbstractSigmoidTask)
 
         plan = ExecPlan(base_addr=self.base_addr)
 
@@ -294,6 +295,16 @@ class ExecPlanBuilder:
                         t.C, t.H_out, t.W_out, t.C_aligned)
         plan.metadata['pool_input_meta'] = pool_input_meta
         plan.metadata['pool_output_meta'] = pool_output_meta
+
+        # Sigmoid output metadata for scatter/gather
+        sigmoid_output_meta = {}  # output_name → (C, H, W, C_aligned, M_padded)
+        for task_idx, abstract_task in enumerate(npu_graph.tasks):
+            if isinstance(abstract_task, AbstractSigmoidTask):
+                t = abstract_task
+                if t.outputs:
+                    sigmoid_output_meta[t.outputs[0].name] = (
+                        t.C, t.H, t.W, t.C_aligned, t.M_padded)
+        plan.metadata['sigmoid_output_meta'] = sigmoid_output_meta
 
         # Residual metadata: same spatial FP16 layout as conv output.
         conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
@@ -397,7 +408,8 @@ class ExecPlanBuilder:
             Hardware Task
         """
         from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
-                                     AbstractConv2DTask, AbstractMaxPoolTask)
+                                     AbstractConv2DTask, AbstractMaxPoolTask,
+                                     AbstractLutUploadTask, AbstractSigmoidTask)
 
         if isinstance(abstract_task, AbstractMatmulTask):
             result = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
@@ -407,6 +419,10 @@ class ExecPlanBuilder:
             result = self._build_maxpool_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractElementwiseTask):
             result = self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
+        elif isinstance(abstract_task, AbstractLutUploadTask):
+            result = self._build_lut_upload_task(abstract_task, npu_graph, regcmd_generator)
+        elif isinstance(abstract_task, AbstractSigmoidTask):
+            result = self._build_sigmoid_task(abstract_task, npu_graph, regcmd_generator)
         else:
             raise ValueError(f"Unsupported task type: {type(abstract_task)}")
 
@@ -563,3 +579,20 @@ class ExecPlanBuilder:
         )
 
         return hw_task
+
+    def _build_lut_upload_task(self, abstract_task, npu_graph, regcmd_generator):
+        """Build hardware Task for LUT upload."""
+        # Use any allocated tensor as the dummy DMA address
+        dummy_handle = None
+        for h in npu_graph.tensors.values():
+            if h.dma_addr is not None:
+                dummy_handle = h
+                break
+        return regcmd_generator.generate_lut_upload(abstract_task, dummy_handle)
+
+    def _build_sigmoid_task(self, abstract_task, npu_graph, regcmd_generator):
+        """Build hardware Task for sigmoid (LUT execute)."""
+        input_handle = abstract_task.inputs[0]
+        output_handle = abstract_task.outputs[0]
+        return regcmd_generator.generate_sigmoid(
+            abstract_task, input_handle, output_handle)

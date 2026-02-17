@@ -766,6 +766,52 @@ class ConcatOp(Op):
 
 
 # =============================================================================
+# Sigmoid Operation (DPU LUT)
+# =============================================================================
+
+@dataclass
+class SigmoidOp(Op):
+    """Sigmoid activation via DPU LUT hardware.
+
+    Uses the DPU's lookup table to compute sigmoid in hardware.
+    Requires two separate NPU task submits (LUT upload + LUT execute).
+
+    Input/output use spatial [C/8, H, W, 8] FP16 layout — same as
+    conv2d features — so sigmoid can chain directly after convolution
+    without any CPU-side layout conversion.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor (shape: [H, W, C])
+        output: Output tensor (shape: [H, W, C], same as input)
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> list:
+        """Lower to [AbstractLutUploadTask, AbstractSigmoidTask]."""
+        from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask
+        H, W, C = self.input.shape
+        upload = AbstractLutUploadTask(
+            op_name=f"{self.name}_lut_upload",
+            activation='sigmoid',
+        )
+        execute = AbstractSigmoidTask(
+            op_name=f"{self.name}_lut_exec",
+            C=C, H=H, W=W,
+        )
+        return [upload, execute]
+
+    def __repr__(self) -> str:
+        H, W, C = self.input.shape
+        return f"SigmoidOp({self.name}, {H}x{W}x{C})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -782,6 +828,7 @@ __all__ = [
     'Conv2DOp',
     'MaxPoolOp',
     'ConcatOp',
+    'SigmoidOp',
 
     # Precision
     'Precision',

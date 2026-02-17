@@ -1,0 +1,98 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * NEON-accelerated scatter/gather for RK3588 NPU tiled FP16 layouts.
+ *
+ * Three functions exposed via ctypes:
+ *   npu_gather_spatial  — [G, H, W, 8] → [H, W, G*8]
+ *   npu_scatter_spatial — [H, W, C] → [G, H, W, 8]  (zero-pads partial group)
+ *   npu_gather_conv_output — [G, M_pad, 8] → [M, N]  (slice M_pad→M, G*8→N)
+ *
+ * Compile:  gcc -O2 -march=armv8-a+fp16 -shared -fPIC -o npu_transpose.so npu_transpose.c
+ */
+
+#include <stdint.h>
+#include <string.h>
+#include <arm_neon.h>
+
+/* Gather spatial: NPU [G, H, W, 8] → CPU [H, W, G*8]
+ *
+ * HW-outer loop for best cache behaviour (NPU data is [G, H, W, 8],
+ * and output is [H, W, G*8] which we write linearly per (h,w) position).
+ */
+void npu_gather_spatial(const uint16_t *src, uint16_t *dst,
+                        int G, int H, int W)
+{
+    const int HW8 = H * W * 8;
+    const int G8 = G * 8;
+
+    for (int h = 0; h < H; h++) {
+        for (int w = 0; w < W; w++) {
+            uint16_t *out = dst + (h * W + w) * G8;
+            for (int g = 0; g < G; g++) {
+                const uint16_t *in = src + g * HW8 + (h * W + w) * 8;
+                vst1q_u16(out + g * 8, vld1q_u16(in));
+            }
+        }
+    }
+}
+
+/* Scatter spatial: CPU [H, W, C] → NPU [G, H, W, 8]
+ *
+ * G-outer loop for sequential writes to NPU buffer.
+ * Zero-pads the last group if C is not a multiple of 8.
+ */
+void npu_scatter_spatial(const uint16_t *src, uint16_t *dst,
+                         int C, int H, int W, int G)
+{
+    const int HW8 = H * W * 8;
+    const int full_groups = C / 8;
+
+    for (int g = 0; g < G; g++) {
+        for (int h = 0; h < H; h++) {
+            for (int w = 0; w < W; w++) {
+                uint16_t *out = dst + g * HW8 + (h * W + w) * 8;
+                if (g < full_groups) {
+                    const uint16_t *in = src + (h * W + w) * C + g * 8;
+                    vst1q_u16(out, vld1q_u16(in));
+                } else if (g == full_groups && C % 8 != 0) {
+                    /* Partial last group: copy remaining, zero-pad */
+                    uint16_t tmp[8] = {0};
+                    int rem = C - g * 8;
+                    const uint16_t *in = src + (h * W + w) * C + g * 8;
+                    memcpy(tmp, in, rem * sizeof(uint16_t));
+                    vst1q_u16(out, vld1q_u16(tmp));
+                } else {
+                    /* Pure padding group: all zeros */
+                    vst1q_u16(out, vdupq_n_u16(0));
+                }
+            }
+        }
+    }
+}
+
+/* Gather conv output: NPU [G, M_pad, 8] → CPU [M, N]
+ *
+ * Slices M_pad→M and G*8→N.
+ */
+void npu_gather_conv_output(const uint16_t *src, uint16_t *dst,
+                            int G, int M, int N, int M_pad)
+{
+    const int Mp8 = M_pad * 8;
+
+    for (int m = 0; m < M; m++) {
+        uint16_t *out = dst + m * N;
+        int n_remaining = N;
+        for (int g = 0; g < G && n_remaining > 0; g++) {
+            const uint16_t *in = src + g * Mp8 + m * 8;
+            if (n_remaining >= 8) {
+                vst1q_u16(out + g * 8, vld1q_u16(in));
+                n_remaining -= 8;
+            } else {
+                /* Partial last group: copy only N mod 8 elements */
+                uint16_t tmp[8];
+                vst1q_u16(tmp, vld1q_u16(in));
+                memcpy(out + g * 8, tmp, n_remaining * sizeof(uint16_t));
+                n_remaining = 0;
+            }
+        }
+    }
+}

@@ -26,7 +26,7 @@ from rknpu.compute import _scatter_to_feature, _gather_from_feature
 from .weight_pack import pack_weight
 from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
                              scatter_elementwise, gather_conv2d_output,
-                             gather_elementwise)
+                             gather_pool_output, gather_elementwise)
 
 from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 
@@ -138,6 +138,10 @@ class CompiledModel:
         self._conv2d_residual_meta = plan.metadata.get('conv2d_residual_meta', {})
         # Maps output_name → residual_input_name for software residual add
         self._software_residual_map = plan.metadata.get('software_residual_map', {})
+
+        # MaxPool metadata
+        self._pool_input_meta = plan.metadata.get('pool_input_meta', {})
+        self._pool_output_meta = plan.metadata.get('pool_output_meta', {})
 
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
@@ -258,6 +262,10 @@ class CompiledModel:
                 # Residual: [H_out, W_out, N] → FP16 [N_al/8, M_pad, 1, 8]
                 N_r, H_out, W_out, N_al, M_pad = self._conv2d_residual_meta[name]
                 self._scatter_meta[name] = ('conv2d_residual', N_r, H_out, W_out, N_al, M_pad)
+            elif name in self._pool_input_meta:
+                # Pool input: same spatial layout as conv2d feature
+                C_in, H_in, W_in, C_al = self._pool_input_meta[name]
+                self._scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
             elif name in self._conv2d_input_meta:
                 # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
                 C_in, H_in, W_in, C_al = self._conv2d_input_meta[name]
@@ -277,7 +285,11 @@ class CompiledModel:
         self._gather_meta = {}  # name → (op_type, ...)
         for name in self._output_names:
             info = self._output_infos[name]
-            if name in self._conv2d_output_meta:
+            if name in self._pool_output_meta:
+                # Pool output: spatial [C_al/8, H_out, W_out, 8] → [H_out, W_out, C]
+                C_pool, H_out, W_out, C_al = self._pool_output_meta[name]
+                self._gather_meta[name] = ('pool', C_pool, H_out, W_out, C_al)
+            elif name in self._conv2d_output_meta:
                 # Conv2d output: FP16 [N_aligned/8, M_padded, 1, 8]
                 meta = self._conv2d_output_meta[name]
                 N_conv, H_out, W_out, N_al, M_pad = meta[0], meta[1], meta[2], meta[3], meta[4]
@@ -337,7 +349,7 @@ class CompiledModel:
             if name not in self.tensor_offsets:
                 raise ValueError(f"Unknown input tensor '{name}'. "
                                  f"Expected: {self._activation_names}")
-            data_fp16 = data.astype(np.float16)
+            data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
             meta = self._scatter_meta.get(name)
             if meta is None:
                 continue
@@ -383,7 +395,11 @@ class CompiledModel:
             if meta is None:
                 continue
 
-            if meta[0] == 'conv2d':
+            if meta[0] == 'pool':
+                _, C_pool, H_out, W_out, C_al = meta
+                npu_data = self._tensor_np(name, np.float16)
+                outputs[name] = gather_pool_output(npu_data, C_pool, H_out, W_out, C_al)
+            elif meta[0] == 'conv2d':
                 _, N_conv, H_out, W_out, N_al, M_pad = meta
                 npu_data = self._tensor_np(name, np.float16)
                 outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)

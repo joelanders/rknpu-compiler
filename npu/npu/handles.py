@@ -42,6 +42,10 @@ class TensorHandle:
     # DMA address (set by Allocator)
     dma_addr: int | None = None
 
+    # Concat aliasing: if set, this tensor's address is derived from its parent
+    alias_parent: 'TensorHandle | None' = None
+    alias_offset: int = 0
+
     @property
     def is_allocated(self) -> bool:
         """Whether this tensor has been allocated (has DMA address)."""

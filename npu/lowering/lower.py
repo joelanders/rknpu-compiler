@@ -59,6 +59,12 @@ class LoweringPass:
             if not isinstance(tasks, list):
                 tasks = [tasks]
 
+            # Zero-cost ops (e.g. ConcatOp) return empty task list.
+            # We still need to create TensorHandles for connectivity.
+            if len(tasks) == 0:
+                self._handle_zero_cost_op(op, ctx)
+                continue
+
             # Connect TensorHandles and add each task to graph
             for task in tasks:
                 # Tasks with _ir_inputs/_ir_outputs use per-task tensor connections
@@ -77,6 +83,46 @@ class LoweringPass:
         self._mark_inputs_outputs(op_graph, npu_graph, ctx)
 
         return npu_graph
+
+    def _handle_zero_cost_op(self, op, ctx: LoweringContext) -> None:
+        """Handle zero-cost ops like ConcatOp that generate no tasks.
+
+        Creates TensorHandles for all tensors and sets up concat aliasing
+        so that input tensors are aliases into the output buffer.
+        """
+        from npu.ir.ops import ConcatOp
+        from npu.npu.alignment import align_up
+
+        # Create handles for all tensors
+        for tensor in op.inputs:
+            ctx.get_or_create_handle(tensor)
+        for tensor in op.outputs:
+            ctx.get_or_create_handle(tensor)
+
+        # For ConcatOp: set up DMA aliasing
+        if isinstance(op, ConcatOp):
+            output_handle = ctx.get_or_create_handle(op.output)
+
+            # Compute total output size for proper allocation
+            H, W = op.concat_inputs[0].shape[0], op.concat_inputs[0].shape[1]
+            total_C = sum(t.shape[-1] for t in op.concat_inputs)
+            C_al_total = align_up(total_C, 8)
+            output_handle.size_bytes = C_al_total * H * W * 2
+
+            # Set up aliasing: each input gets an offset into the output buffer
+            channel_offset = 0
+            for inp_tensor in op.concat_inputs:
+                inp_handle = ctx.get_or_create_handle(inp_tensor)
+                C_i = inp_tensor.shape[-1]
+                C_i_al = align_up(C_i, 8)
+
+                # Set alias: input_handle.dma_addr = output.dma_addr + channel_offset
+                inp_handle.alias_parent = output_handle
+                inp_handle.alias_offset = channel_offset
+                # Update input handle size to match its slice of the output
+                inp_handle.size_bytes = C_i_al * H * W * 2
+
+                channel_offset += C_i_al * H * W * 2
 
     def _connect_tensor_handles_explicit(
         self,

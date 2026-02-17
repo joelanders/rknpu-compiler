@@ -4,6 +4,10 @@
 All functions operate on flat numpy arrays (FP16 for scatter, FP16/FP32 for
 gather).  Callers obtain the array from either a DMA ``Buffer`` (executor)
 or a ``_BufferView`` / ``np.frombuffer`` (compiled model).
+
+Two implementations are provided:
+- Fast path: reshape + transpose (no fancy indexing, ~10x faster)
+- Fallback: feature_index fancy indexing (for edge cases)
 """
 
 import os
@@ -37,14 +41,18 @@ def scatter_conv2d_feature(buf_np, data_fp16, C, H, W, C_al):
 
 
 def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
-    """Scatter [H_out, W_out, N] FP16 residual into NPU feature layout."""
-    buf_np[:] = 0
-    h_vals = np.arange(H_out, dtype=np.intp).reshape(H_out, 1, 1)
-    w_vals = np.arange(W_out, dtype=np.intp).reshape(1, W_out, 1)
-    m_vals = h_vals * W_out + w_vals  # [H_out, W_out, 1]
-    n_vals = np.arange(N, dtype=np.intp).reshape(1, 1, N)
-    idx = feature_index(N_al, M_pad, 1, C2, n_vals + 1, m_vals + 1, 1)
-    buf_np[idx.ravel()] = data_fp16.ravel()
+    """Scatter [H_out, W_out, N] FP16 residual into NPU feature layout.
+
+    NPU layout: [N_al/8, M_pad, 1, 8] where M = H_out * W_out.
+    """
+    M = H_out * W_out
+    data = data_fp16.reshape(H_out, W_out, N).reshape(M, N)
+    # Pad N to N_al and M to M_pad
+    padded = np.zeros((M_pad, N_al), dtype=np.float16)
+    padded[:M, :N] = data
+    # [M_pad, N_al] → [M_pad, N_al//8, 8] → [N_al//8, M_pad, 8]
+    tiled = padded.reshape(M_pad, N_al // 8, 8).transpose(1, 0, 2)
+    np.copyto(buf_np[:tiled.size], np.ascontiguousarray(tiled).ravel())
 
 
 def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
@@ -61,13 +69,28 @@ def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
 # ---------------------------------------------------------------------------
 
 def gather_conv2d_output(npu_data, N, H_out, W_out, N_al, M_pad):
-    """Gather NPU feature layout into [H_out, W_out, N] float32 array."""
-    h_vals = np.arange(H_out, dtype=np.intp).reshape(H_out, 1, 1)
-    w_vals = np.arange(W_out, dtype=np.intp).reshape(1, W_out, 1)
-    m_vals = h_vals * W_out + w_vals  # [H_out, W_out, 1]
-    n_vals = np.arange(N, dtype=np.intp).reshape(1, 1, N)
-    idx = feature_index(N_al, M_pad, 1, C2, n_vals + 1, m_vals + 1, 1)
-    return npu_data[idx.ravel()].reshape(H_out, W_out, N).astype(np.float32)
+    """Gather NPU feature layout [N_al/8, M_pad, 1, 8] into [H_out, W_out, N] FP16.
+
+    Returns float16 to avoid the expensive fp16→fp32 conversion (~70ms for
+    large tensors on ARM).  Callers should convert to fp32 only when needed.
+    """
+    M = H_out * W_out
+    # [N_al//8, M_pad, 8] → [M_pad, N_al//8, 8] → [M_pad, N_al]
+    tiled = npu_data[:N_al // 8 * M_pad * 8].reshape(N_al // 8, M_pad, 8)
+    linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(M_pad, N_al)
+    return linear[:M, :N].reshape(H_out, W_out, N).copy()
+
+
+def gather_pool_output(npu_data, C, H_out, W_out, C_al):
+    """Gather NPU spatial [C_al/8, H_out, W_out, 8] layout into [H_out, W_out, C] FP16.
+
+    Returns float16 for efficiency.
+    """
+    # [C_al//8, H_out, W_out, 8] → [H_out, W_out, C_al//8, 8] → [H_out, W_out, C_al]
+    tiled = npu_data[:C_al // 8 * H_out * W_out * 8].reshape(
+        C_al // 8, H_out, W_out, 8)
+    linear = np.ascontiguousarray(tiled.transpose(1, 2, 0, 3)).reshape(H_out, W_out, C_al)
+    return linear[:, :, :C].copy()
 
 
 def gather_elementwise(npu_data, H, C, H_al):

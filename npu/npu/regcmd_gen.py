@@ -60,6 +60,7 @@ _TASK_MASKS = {
     'standard': (TASK_ENABLE_MASK, TASK_INT_MASK, TASK_INT_CLEAR),
     'mode6':    (TASK_ENABLE_MASK_MODE6, TASK_INT_MASK_MODE6, TASK_INT_CLEAR_MODE6),
     'ew':       (TASK_EW_ENABLE_MASK, TASK_EW_INT_MASK, TASK_EW_INT_CLEAR),
+    'ppu':      (TASK_PPU_ENABLE_MASK, TASK_PPU_INT_MASK, TASK_PPU_INT_CLEAR),
 }
 
 
@@ -73,6 +74,10 @@ def _emit_task(n_cmds: int, kind: str, fill_fn) -> Task:
     ops = np.zeros(n_cmds, dtype=np.uint64)
     fill_fn(ops)
     return _make_task(_numpy_to_regcmds(ops, n_cmds), kind)
+
+
+OP_REG_PPU = 0x4001       # PPU register write opcode
+OP_REG_PPU_RDMA = 0x8001  # PPU_RDMA register write opcode
 
 
 def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
@@ -95,6 +100,10 @@ def _numpy_to_regcmds(ops: np.ndarray, count: int) -> list:
             block = BlockType.DPU
         elif op == OP_REG_DPU_RDMA:
             block = BlockType.DPU_RDMA
+        elif op == OP_REG_PPU:
+            block = BlockType.PPU
+        elif op == OP_REG_PPU_RDMA:
+            block = BlockType.PPU_RDMA
         elif op == OP_REG_PC:
             block = BlockType.PC
         elif op == OP_NONE or op == OP_40 or op == OP_ENABLE:
@@ -424,7 +433,7 @@ def compute_n_tile(N: int) -> int:
 # RegCmdGenerator
 # =============================================================================
 
-from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
+from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask, AbstractMaxPoolTask
 
 
 @dataclass
@@ -731,3 +740,109 @@ class RegCmdGenerator:
                 H_in=task.H, W_in=task.W, relu=task.relu,
             )
         return _emit_task(REGCMD_COUNT_MODE6, 'mode6', fill)
+
+    def generate_maxpool(
+        self,
+        task: AbstractMaxPoolTask,
+        input_handle: 'TensorHandle',
+        output_handle: 'TensorHandle',
+    ) -> Task:
+        """Generate RegCmds for max pooling via PPU hardware.
+
+        Ported from rknpu-py gen_pool() (regcmd.py:1368). Generates 30
+        regcmds (26 data + 4 PC tail) for the PPU+PPU_RDMA pipeline.
+
+        Args:
+            task: AbstractMaxPoolTask with pool dimensions
+            input_handle: Input tensor (shape: [H, W, C])
+            output_handle: Output tensor (shape: [H_out, W_out, C])
+
+        Returns:
+            Task with 30 RegCmds (PPU enable mask 0x0060)
+        """
+        input_dma = input_handle.dma_addr
+        output_dma = output_handle.dma_addr
+
+        C = task.C
+        H = task.H
+        W = task.W
+        kH = task.kH
+        kW = task.kW
+        stride_h = task.stride_h
+        stride_w = task.stride_w
+        pad_top = task.pad_top
+        pad_bottom = task.pad_bottom
+        pad_left = task.pad_left
+        pad_right = task.pad_right
+        H_out = task.H_out
+        W_out = task.W_out
+
+        c2 = 8   # FP16 channel group
+        elem = 2  # FP16 bytes per element
+        method = 1  # max pooling
+
+        def fill(ops):
+            i = 0
+            # S_POINTER registers
+            ops[i] = npuop(OP_REG_PPU, 0x0E, 0x6004); i += 1
+            ops[i] = npuop(OP_REG_PPU_RDMA, 0x0E, 0x7004); i += 1
+
+            # PPU: input/output cube dimensions
+            ops[i] = npuop(OP_REG_PPU, (W - 1) & 0x1FFF, 0x600C); i += 1
+            ops[i] = npuop(OP_REG_PPU, (H - 1) & 0x1FFF, 0x6010); i += 1
+            ops[i] = npuop(OP_REG_PPU, (C - 1) & 0x1FFF, 0x6014); i += 1
+            ops[i] = npuop(OP_REG_PPU, (W_out - 1) & 0x1FFF, 0x6018); i += 1
+            ops[i] = npuop(OP_REG_PPU, (H_out - 1) & 0x1FFF, 0x601C); i += 1
+            ops[i] = npuop(OP_REG_PPU, (C - 1) & 0x1FFF, 0x6020); i += 1
+
+            # Operation mode: method=1 (max), bit4=flying mode
+            mode = (method & 0x3) | (1 << 4)
+            ops[i] = npuop(OP_REG_PPU, mode, 0x6024); i += 1
+
+            # Kernel config
+            kernel_cfg = (
+                (((stride_h - 1) & 0xF) << 20) | (((stride_w - 1) & 0xF) << 16)
+                | (((kH - 1) & 0xFF) << 8) | ((kW - 1) & 0xFF)
+            )
+            ops[i] = npuop(OP_REG_PPU, kernel_cfg, 0x6034); i += 1
+
+            # Reciprocal kernel dims (0 for max pooling)
+            ops[i] = npuop(OP_REG_PPU, 0, 0x6038); i += 1
+            ops[i] = npuop(OP_REG_PPU, 0, 0x603C); i += 1
+
+            # Padding
+            pad_cfg = (
+                ((pad_bottom & 0xF) << 12) | ((pad_top & 0xF) << 8)
+                | ((pad_right & 0xF) << 4) | (pad_left & 0xF)
+            )
+            ops[i] = npuop(OP_REG_PPU, pad_cfg, 0x6040); i += 1
+            ops[i] = npuop(OP_REG_PPU, 0, 0x6044); i += 1
+            ops[i] = npuop(OP_REG_PPU, 0, 0x6048); i += 1
+
+            # Output destination
+            ops[i] = npuop(OP_REG_PPU, output_dma & 0xFFFFFFFF, 0x6070); i += 1
+            out_surf = H_out * W_out * c2 * elem
+            ops[i] = npuop(OP_REG_PPU, out_surf, 0x607C); i += 1
+
+            # Data format
+            prec = 3  # PREC_FLOAT16
+            data_fmt = out_surf | (prec & 0x7)
+            ops[i] = npuop(OP_REG_PPU, data_fmt, 0x6084); i += 1
+            ops[i] = npuop(OP_REG_PPU, 0x3, 0x60DC); i += 1
+
+            # PPU_RDMA: source read DMA
+            ops[i] = npuop(OP_REG_PPU_RDMA, (W - 1) & 0x1FFF, 0x700C); i += 1
+            ops[i] = npuop(OP_REG_PPU_RDMA, (H - 1) & 0x1FFF, 0x7010); i += 1
+            ops[i] = npuop(OP_REG_PPU_RDMA, (C - 1) & 0x1FFF, 0x7014); i += 1
+            ops[i] = npuop(OP_REG_PPU_RDMA, input_dma & 0xFFFFFFFF, 0x701C); i += 1
+
+            in_line_stride = W * c2 * elem
+            in_surf_stride = in_line_stride * H
+            ops[i] = npuop(OP_REG_PPU_RDMA, in_line_stride, 0x7024); i += 1
+            ops[i] = npuop(OP_REG_PPU_RDMA, in_surf_stride, 0x7028); i += 1
+            ops[i] = npuop(OP_REG_PPU_RDMA, prec & 0x7, 0x7030); i += 1
+
+            # PC control tail
+            _write_pc_tail(ops, 26, TASK_PPU_ENABLE_MASK)
+
+        return _emit_task(REGCMD_COUNT_PPU, 'ppu', fill)

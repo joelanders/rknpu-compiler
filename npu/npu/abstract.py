@@ -515,6 +515,86 @@ class AbstractConv2DTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract MaxPool Task
+# =============================================================================
+
+@dataclass
+class AbstractMaxPoolTask(AbstractTask):
+    """Abstract max pooling task via PPU hardware.
+
+    Uses the PPU (Post-Processing Unit) for hardware-accelerated max pooling.
+    Input/output use spatial [C/8, H, W, 8] FP16 layout.
+
+    Attributes:
+        op_name: Operation name
+        C: Number of channels
+        H: Input height
+        W: Input width
+        kH: Kernel height
+        kW: Kernel width
+        stride_h: Stride height
+        stride_w: Stride width
+        pad_top, pad_bottom, pad_left, pad_right: Padding
+    """
+    op_name: str
+    C: int
+    H: int
+    W: int
+    kH: int
+    kW: int
+    stride_h: int
+    stride_w: int
+    pad_top: int = 0
+    pad_bottom: int = 0
+    pad_left: int = 0
+    pad_right: int = 0
+
+    core_mask: int | None = None
+    allow_fuse: bool = True
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=self.allow_fuse,
+        )
+
+    @property
+    def H_out(self) -> int:
+        return (self.H + self.pad_top + self.pad_bottom - self.kH) // self.stride_h + 1
+
+    @property
+    def W_out(self) -> int:
+        return (self.W + self.pad_left + self.pad_right - self.kW) // self.stride_w + 1
+
+    @property
+    def C_aligned(self) -> int:
+        return align_up(self.C, 8)
+
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for NPU spatial layout.
+
+        Input:  C_aligned * H * W * 2 bytes (FP16 [C/8, H, W, 8])
+        Output: C_aligned * H_out * W_out * 2 bytes (FP16 [C/8, H_out, W_out, 8])
+        """
+        C_al = self.C_aligned
+        if len(self.inputs) >= 1:
+            _ensure_min_size(self.inputs[0], C_al * self.H * self.W * 2)
+        if self.outputs:
+            _ensure_min_size(self.outputs[0], C_al * self.H_out * self.W_out * 2)
+
+    def __repr__(self) -> str:
+        return (f"AbstractMaxPoolTask({self.op_name}, C={self.C}, "
+                f"{self.H}x{self.W}, k={self.kH}x{self.kW}, "
+                f"s={self.stride_h}x{self.stride_w}, "
+                f"out={self.H_out}x{self.W_out})")
+
+
+# =============================================================================
 # Abstract ReduceMean Task
 # ==============================================================================
 
@@ -652,6 +732,7 @@ __all__ = [
     'AbstractTask',
     'AbstractMatmulTask',
     'AbstractConv2DTask',
+    'AbstractMaxPoolTask',
     'AbstractElementwiseTask',
     'AbstractReduceMeanTask',
     'AbstractLayerNormTask',

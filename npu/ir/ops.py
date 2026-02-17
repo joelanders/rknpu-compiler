@@ -675,6 +675,97 @@ class Conv2DOp(Op):
 
 
 # =============================================================================
+# Pooling Operations
+# =============================================================================
+
+@dataclass
+class MaxPoolOp(Op):
+    """2D Max Pooling operation via PPU hardware.
+
+    Uses the PPU (Post-Processing Unit) for hardware-accelerated max pooling.
+    Input/output use spatial [C/8, H, W, 8] FP16 layout (same as conv2d features).
+
+    Attributes:
+        name: Operation name
+        input: Input tensor (shape: [H, W, C])
+        output: Output tensor (shape: [H_out, W_out, C])
+        kernel_size: (kH, kW)
+        strides: (sH, sW)
+        padding: (top, bottom, left, right)
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+    kernel_size: tuple[int, int]
+    strides: tuple[int, int]
+    padding: tuple[int, int, int, int]
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        """Lower to AbstractMaxPoolTask."""
+        from npu.npu.abstract import AbstractMaxPoolTask
+
+        H, W, C = self.input.shape
+        kH, kW = self.kernel_size
+        sH, sW = self.strides
+        pt, pb, pl, pr = self.padding
+
+        return AbstractMaxPoolTask(
+            op_name=self.name,
+            C=C, H=H, W=W,
+            kH=kH, kW=kW,
+            stride_h=sH, stride_w=sW,
+            pad_top=pt, pad_bottom=pb,
+            pad_left=pl, pad_right=pr,
+        )
+
+    def __repr__(self) -> str:
+        H, W, C = self.input.shape
+        return (f"MaxPoolOp({self.name}, {H}x{W}x{C}, "
+                f"k={self.kernel_size}, s={self.strides}, pad={self.padding})")
+
+
+# =============================================================================
+# Concat Operations
+# =============================================================================
+
+@dataclass
+class ConcatOp(Op):
+    """Channel-axis concatenation — zero-cost via DMA aliasing.
+
+    In the NPU's tiled [C/8, H, W, 8] layout, C-groups are the outermost
+    dimension, so concatenation on the channel axis is just adjacent memory
+    regions. No tasks are generated; the allocator sets addresses so that
+    each input writes into the correct offset of the output buffer.
+
+    Requires all input channel counts to be divisible by 8.
+
+    Attributes:
+        name: Operation name
+        concat_inputs: List of input tensors [H, W, C_i]
+        output: Output tensor [H, W, sum(C_i)]
+        axis: Concatenation axis (always -1 / channel axis in HWC)
+    """
+    name: str
+    concat_inputs: list[Tensor]
+    output: Tensor
+    axis: int = -1
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, list(self.concat_inputs), [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> list:
+        """Returns empty list — zero-cost, handled by allocator aliasing."""
+        return []
+
+    def __repr__(self) -> str:
+        c_dims = [t.shape[-1] for t in self.concat_inputs]
+        return f"ConcatOp({self.name}, channels={c_dims} -> {sum(c_dims)})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -689,6 +780,8 @@ __all__ = [
     'LayerNormOp',
     'CastOp',
     'Conv2DOp',
+    'MaxPoolOp',
+    'ConcatOp',
 
     # Precision
     'Precision',

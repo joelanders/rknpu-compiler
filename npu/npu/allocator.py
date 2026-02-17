@@ -89,6 +89,12 @@ class Allocator:
         analyzer = LivenessAnalyzer()
         analyzer.analyze(npu_graph)
 
+        # Step 1b: Resolve concat aliases — set DMA addresses from parent
+        for handle in npu_graph.tensors.values():
+            if handle.alias_parent is not None:
+                # Will be resolved after parent is allocated
+                pass
+
         # Step 2: Identify residual source tensor handles — these must not
         # be reused.  The NPU DPU_RDMA pipeline has a coherency hazard when
         # a residual source buffer is later reused as a WDMA destination at
@@ -116,6 +122,13 @@ class Allocator:
         # Protected: graph inputs + residual sources
         protected_ids = graph_input_ids | residual_source_ids
 
+        # Step 3b: Identify concat alias parents — must not be reused
+        alias_parent_ids: set[int] = set()
+        for handle in npu_graph.tensors.values():
+            if handle.alias_parent is not None:
+                alias_parent_ids.add(id(handle.alias_parent))
+        protected_ids = protected_ids | alias_parent_ids
+
         # Step 4: Allocate intermediate/output buffers in task order,
         # reusing freed buffers.  Protected tensors are never freed.
         for task_index, task in enumerate(npu_graph.tasks):
@@ -125,7 +138,7 @@ class Allocator:
             # Allocate inputs that haven't been allocated yet
             for handle in task.inputs:
                 handle_id = id(handle)
-                if handle_id not in self.allocated:
+                if handle_id not in self.allocated and handle.alias_parent is None:
                     addr = self._allocate_buffer(handle.size_bytes)
                     handle.dma_addr = addr
                     self.allocated[handle_id] = (handle, addr, handle.size_bytes)
@@ -133,10 +146,18 @@ class Allocator:
             # Allocate outputs
             for handle in task.outputs:
                 handle_id = id(handle)
-                if handle_id not in self.allocated:
+                if handle_id not in self.allocated and handle.alias_parent is None:
                     addr = self._allocate_buffer(handle.size_bytes)
                     handle.dma_addr = addr
                     self.allocated[handle_id] = (handle, addr, handle.size_bytes)
+
+        # Step 5: Resolve concat aliases — set DMA addresses from parent
+        for handle in npu_graph.tensors.values():
+            if handle.alias_parent is not None:
+                parent = handle.alias_parent
+                if parent.dma_addr is not None:
+                    handle.dma_addr = parent.dma_addr + handle.alias_offset
+                    self.allocated[id(handle)] = (handle, handle.dma_addr, handle.size_bytes)
 
         # Calculate total size used
         total_size = self.current_addr - self.base_addr

@@ -226,7 +226,8 @@ class ExecPlanBuilder:
         Returns:
             ExecPlan ready for execution
         """
-        from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
+        from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+                                     AbstractConv2DTask, AbstractMaxPoolTask)
 
         plan = ExecPlan(base_addr=self.base_addr)
 
@@ -279,6 +280,20 @@ class ExecPlanBuilder:
         plan.metadata['conv2d_input_meta'] = conv2d_input_meta
         plan.metadata['conv2d_output_meta'] = conv2d_output_meta
         plan.metadata['conv2d_bias_meta'] = conv2d_bias_meta
+
+        # MaxPool metadata for scatter/gather
+        pool_input_meta = {}   # input_name → (C, H, W, C_aligned)
+        pool_output_meta = {}  # output_name → (C, H_out, W_out, C_aligned)
+        for task_idx, abstract_task in enumerate(npu_graph.tasks):
+            if isinstance(abstract_task, AbstractMaxPoolTask):
+                t = abstract_task
+                if len(t.inputs) >= 1:
+                    pool_input_meta[t.inputs[0].name] = (t.C, t.H, t.W, t.C_aligned)
+                if t.outputs:
+                    pool_output_meta[t.outputs[0].name] = (
+                        t.C, t.H_out, t.W_out, t.C_aligned)
+        plan.metadata['pool_input_meta'] = pool_input_meta
+        plan.metadata['pool_output_meta'] = pool_output_meta
 
         # Residual metadata: same spatial FP16 layout as conv output.
         conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
@@ -381,12 +396,15 @@ class ExecPlanBuilder:
         Returns:
             Hardware Task
         """
-        from ..npu.abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask
+        from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+                                     AbstractConv2DTask, AbstractMaxPoolTask)
 
         if isinstance(abstract_task, AbstractMatmulTask):
             result = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractConv2DTask):
             result = self._build_conv2d_task(abstract_task, npu_graph, regcmd_generator)
+        elif isinstance(abstract_task, AbstractMaxPoolTask):
+            result = self._build_maxpool_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractElementwiseTask):
             result = self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
         else:
@@ -520,6 +538,28 @@ class ExecPlanBuilder:
             input_a,
             input_b,
             output,
+        )
+
+        return hw_task
+
+    def _build_maxpool_task(self, abstract_task, npu_graph, regcmd_generator):
+        """Build hardware Task for max pooling via PPU.
+
+        Args:
+            abstract_task: AbstractMaxPoolTask
+            npu_graph: NpuGraph with TensorHandles
+            regcmd_generator: RegCmdGenerator instance
+
+        Returns:
+            Hardware Task for max pooling
+        """
+        input_handle = abstract_task.inputs[0]
+        output_handle = abstract_task.outputs[0]
+
+        hw_task = regcmd_generator.generate_maxpool(
+            abstract_task,
+            input_handle,
+            output_handle,
         )
 
         return hw_task

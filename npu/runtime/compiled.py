@@ -237,6 +237,30 @@ class CompiledModel:
         self._trace_log('PATCH', f"{plan.total_regcmds} regcmds patched (base-offset)")
 
         # ------------------------------------------------------------------
+        # 5b. Separate regcmd buffers for LUT tasks
+        # ------------------------------------------------------------------
+        # The NPU hardware requires LUT execute regcmds at offset 0 of
+        # their DMA buffer — they time out at any non-zero offset within
+        # a shared buffer.  Allocate separate small DMA buffers for each
+        # LUT task and copy the already-patched regcmds into them.
+        self._lut_regcmd_bufs = []
+        self._lut_task_regcmd_addrs = {}  # task_index → dma_addr
+        for i in range(num_tasks):
+            meta = plan.metadata.get(f'task_{i}', {})
+            name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
+            if 'lut_upload' in name or 'lut_exec' in name:
+                regcmd_offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
+                n_cmds = len(plan.tasks[i].regcmds)
+                lut_buf = self.device.alloc(n_cmds * 8)
+                lut_arr = lut_buf.as_np(np.uint64, count=n_cmds)
+                lut_arr[:] = regcmd_array[regcmd_offset:regcmd_offset + n_cmds]
+                self.device.sync_to_device(lut_buf)
+                self._lut_regcmd_bufs.append(lut_buf)
+                self._lut_task_regcmd_addrs[i] = lut_buf.dma_addr
+                self._trace_log('LUT', f"task_{i} ({name}): separate regcmd buf "
+                                f"{n_cmds}×8B dma@0x{lut_buf.dma_addr:x}")
+
+        # ------------------------------------------------------------------
         # 6. PC-chain consecutive tasks (skip LUT barriers)
         # ------------------------------------------------------------------
         # Detect LUT task boundaries — LUT upload and execute cannot be
@@ -295,7 +319,10 @@ class CompiledModel:
             ts.int_clear = hw_task.int_clear
             ts.int_status = 0
             ts.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
-            ts.regcmd_addr = self.regcmd_buf.dma_addr + regcmd_offset * 8
+            if i in self._lut_task_regcmd_addrs:
+                ts.regcmd_addr = self._lut_task_regcmd_addrs[i]
+            else:
+                ts.regcmd_addr = self.regcmd_buf.dma_addr + regcmd_offset * 8
 
             self.task_buf.write_bytes(bytes(ts), offset=i * task_struct_size)
             self._trace_log('TASK', f"task_{i}  enable=0x{hw_task.enable_mask:04x}  "
@@ -550,9 +577,12 @@ class CompiledModel:
         self._closed = True
         self.device.free(self.mem)
         self.device.free(self.regcmd_buf)
+        for buf in self._lut_regcmd_bufs:
+            self.device.free(buf)
         self.device.free(self.task_buf)
         self.device.close()
-        self._trace_log('CLOSE', 'freed 3 buffers, closed device')
+        n_bufs = 3 + len(self._lut_regcmd_bufs)
+        self._trace_log('CLOSE', f'freed {n_bufs} buffers, closed device')
 
     def __enter__(self):
         return self

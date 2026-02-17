@@ -415,6 +415,8 @@ def _fill_dw_mode3_descriptors(
     has_bias: bool = False, bias_dma: int = 0,
     H_tile_out: int | None = None,
     m_offset: int = 0,
+    c_tile_offset: int = 0,
+    c_tile_channels: int | None = None,
 ):
     """Compute CNA/CORE/DPU descriptors for depthwise conv_mode=3.
 
@@ -422,12 +424,37 @@ def _fill_dw_mode3_descriptors(
     dimensions (H, pad_top, pad_bottom) and m_offset = h_start * W_out.
     This function computes the per-tile input window, per-tile padding,
     and address offsets internally.
+
+    For channel tiling (c_tile_channels is not None), the caller passes the
+    FULL C/N and c_tile_offset/c_tile_channels.  This function offsets DMA
+    addresses and uses c_tile_channels for all dimension/CBUF calculations.
     """
     pc = PREC_FP16_CFG
     elem_size = pc.elem_size
     C2 = 8  # FP16 channel group size
 
     assert N == C, f"Depthwise requires N==C, got N={N}, C={C}"
+
+    # Channel tiling: offset DMA addresses and reduce C/N to tile size.
+    # Must be done before any dimension calculations.
+    if c_tile_channels is not None:
+        # Compute M_padded_full from FULL spatial dims (for output stride)
+        H_out_full_global = (H + pad_top + pad_bottom - kH) // stride + 1
+        W_out_global = (W + pad_left + pad_right - kW) // stride + 1
+        M_padded_full_global = pad_m(H_out_full_global * W_out_global)
+
+        # Input [C/8, H, W, 8]: skip c_tile_offset/8 surfaces
+        input_dma += c_tile_offset * pad_m(H * W) * elem_size
+        # Weight flat [C_al32 * kH * kW]: skip c_tile_offset channels
+        weights_dma += c_tile_offset * kH * kW * elem_size
+        # Output [N_al/8, M_pad, 1, 8]: skip c_tile_offset/8 surfaces
+        output_dma += c_tile_offset * M_padded_full_global * elem_size
+        # Bias [N] FP32: skip c_tile_offset values
+        if has_bias:
+            bias_dma += c_tile_offset * 4
+
+        C = c_tile_channels
+        N = c_tile_channels
 
     # DW mode 3 requires C to be 32-aligned for CNA channel group processing.
     # Non-32-aligned C (e.g. 144) causes hardware timeout.
@@ -659,6 +686,8 @@ def fill_conv_mode0_descriptors(
     is_depthwise: bool = False,
     conv_mode: int = 0,
     mode3_n_idx: int = 0,
+    c_tile_offset: int = 0,
+    c_tile_channels: int | None = None,
 ):
     """Compute CNA/CORE/DPU descriptors for Mode 0 or Mode 3 convolution.
 
@@ -687,6 +716,7 @@ def fill_conv_mode0_descriptors(
             relu=relu, clip_max=clip_max,
             has_bias=has_bias, bias_dma=bias_dma,
             H_tile_out=H_tile_out, m_offset=m_offset,
+            c_tile_offset=c_tile_offset, c_tile_channels=c_tile_channels,
         )
 
     if conv_mode == 3:

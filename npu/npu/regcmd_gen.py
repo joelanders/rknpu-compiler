@@ -523,6 +523,8 @@ class RegCmdGenerator:
             is_depthwise=task.is_depthwise,
             conv_mode=task.conv_mode,
             mode3_n_idx=getattr(task, 'mode3_n_idx', 0),
+            c_tile_offset=task.c_tile_offset,
+            c_tile_channels=task.c_tile_channels,
         )
 
         # 130-regcmd template for bias/residual (DPU_RDMA block carries LINE_STRIDE)

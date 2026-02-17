@@ -356,6 +356,10 @@ class AbstractConv2DTask(AbstractTask):
     m_offset: int = 0               # offset in linearized M dimension (= h_start * W_out)
     H_tile_out: int | None = None   # output rows for this tile (None = use full H_out)
 
+    # Channel tiling (depthwise only — each channel is independent)
+    c_tile_offset: int = 0              # starting channel index (0 = no offset)
+    c_tile_channels: int | None = None  # channels for this tile (None = use full C)
+
     # Mode 3 multi-task: which output channel this task computes (0-indexed)
     mode3_n_idx: int = 0
 

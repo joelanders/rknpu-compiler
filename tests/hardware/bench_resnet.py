@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """ResNet50-v2 inference benchmark: our NPU compiler vs RKNNLite.
 
-Demonstrates BN folding, CPU MaxPool (stopgap until PPU support), and
-residual connections on a second model beyond MobileNetV2.
+Demonstrates BN folding, PPU MaxPool, and residual connections on a
+second model beyond MobileNetV2. Stem conv, MaxPool, and body are fused
+into a single CompiledModel for maximum throughput.
 
 Usage:
     python3 tests/hardware/bench_resnet.py --ours -n 10
@@ -61,46 +62,21 @@ def bn_to_depthwise_conv(gamma, beta, mean, var, eps=1e-5):
 
 
 # ===================================================================
-# CPU MaxPool (stopgap until PPU support)
-# ===================================================================
-
-def maxpool_3x3_s2_p1(x):
-    """3x3 MaxPool with stride 2 and padding 1.
-
-    Input: [H, W, C] float32
-    Output: [H_out, W_out, C] float32  where H_out = (H+1)//2
-    """
-    H, W, C = x.shape
-    # Pad input
-    padded = np.full((H + 2, W + 2, C), -np.inf, dtype=x.dtype)
-    padded[1:H+1, 1:W+1, :] = x
-    H_out = (H + 1) // 2
-    W_out = (W + 1) // 2
-    result = np.empty((H_out, W_out, C), dtype=x.dtype)
-    for h in range(H_out):
-        for w in range(W_out):
-            sh, sw = h * 2, w * 2
-            result[h, w, :] = padded[sh:sh+3, sw:sw+3, :].max(axis=(0, 1))
-    return result
-
-
-# ===================================================================
 # ONNX → OpGraph builder
 # ===================================================================
 
 def load_resnet50():
-    """Load ResNet50-v2 from ONNX and build two OpGraphs.
+    """Load ResNet50-v2 from ONNX and build a single unified OpGraph.
 
-    Returns (stem_graph, stem_weights, body_graph, body_weights, bn0_params)
+    Returns (graph, weights, bn0_params)
 
     Architecture: BN0(input) → Conv0+BN1+ReLU → MaxPool → body
-    The stem graph handles BN0→Conv0+BN1+ReLU.
-    The body graph handles everything after MaxPool.
-    BN0 is applied on CPU before stem inference.
+    BN0 is applied on CPU before inference.
+    Conv0, MaxPool (PPU hardware), and all body ops are fused into one graph.
     """
     import onnx
     from onnx import numpy_helper
-    from npu.ir import Tensor, Conv2DOp, MatmulOp, OpGraph
+    from npu.ir import Tensor, Conv2DOp, MaxPoolOp, MatmulOp, OpGraph
 
     model = onnx.load(ONNX_PATH)
     g = model.graph
@@ -131,51 +107,51 @@ def load_resnet50():
     # --- Node 0: Input BN (apply on CPU) ---
     bn0 = get_bn_params(nodes[0])
 
-    # --- Build stem graph: Conv0 + BN1 + ReLU ---
-    # After CPU preprocessing with BN0, input is [224, 224, 3]
-    # Conv0: 7x7, stride 2, pad 3 → 112x112x64
+    # --- Build unified graph: Conv0 + BN1 + ReLU + MaxPool + body ---
     conv0_w = inits[nodes[1].input[1]]  # [64, 3, 7, 7]
     bn1_params = get_bn_params(nodes[2])
     # Fold BN1 into Conv0
     stem_w, stem_b = fold_bn_into_conv(conv0_w, *bn1_params)
-    # ReLU (node 3) fused
+    # ReLU (node 3) fused into Conv0
 
-    stem_graph = OpGraph()
-    stem_weights = {}
-
-    inp_t = Tensor(name="input", shape=(224, 224, 3), dtype="float16")
-    stem_graph.add_tensor(inp_t)
-    w_t = Tensor(name="w0", shape=stem_w.shape, dtype="float16")
-    stem_graph.add_tensor(w_t)
-    stem_weights["w0"] = stem_w
-    b_t = Tensor(name="b0", shape=stem_b.shape, dtype="float32")
-    stem_graph.add_tensor(b_t)
-    stem_weights["b0"] = stem_b
-
-    out_t = Tensor(name="stem_out", shape=(112, 112, 64), dtype="float16")
-    stem_graph.add_tensor(out_t)
-
-    stem_graph.add_op(Conv2DOp(
-        name="conv0", input=inp_t, weight=w_t, output=out_t,
-        kernel_size=(7, 7), strides=(2, 2),
-        padding=(3, 3, 3, 3),  # top, bottom, left, right
-        relu=True, bias=b_t, mode=0, groups=1,
-    ))
-    stem_graph.set_inputs(["input", "w0", "b0"])
-    stem_graph.set_outputs(["stem_out"])
-
-    # --- Build body graph: everything after MaxPool ---
-    # Input: 56x56x64 (after MaxPool)
-    body_graph = OpGraph()
-    body_weights = {}
+    graph = OpGraph()
+    weights = {}
 
     # ONNX tensor name → IR Tensor
     tensor_map = {}
 
-    body_input = Tensor(name="input", shape=(56, 56, 64), dtype="float16")
-    body_graph.add_tensor(body_input)
-    tensor_map[nodes[4].output[0]] = body_input  # pool0_fwd → input
-    input_names = ["input"]
+    inp_t = Tensor(name="input", shape=(224, 224, 3), dtype="float16")
+    graph.add_tensor(inp_t)
+    w_t = Tensor(name="w_stem", shape=stem_w.shape, dtype="float16")
+    graph.add_tensor(w_t)
+    weights["w_stem"] = stem_w
+    b_t = Tensor(name="b_stem", shape=stem_b.shape, dtype="float32")
+    graph.add_tensor(b_t)
+    weights["b_stem"] = stem_b
+    input_names = ["input", "w_stem", "b_stem"]
+
+    # Stem conv: [224,224,3] → [112,112,64]
+    stem_out = Tensor(name="stem_out", shape=(112, 112, 64), dtype="float16")
+    graph.add_tensor(stem_out)
+
+    graph.add_op(Conv2DOp(
+        name="conv0", input=inp_t, weight=w_t, output=stem_out,
+        kernel_size=(7, 7), strides=(2, 2),
+        padding=(3, 3, 3, 3),  # top, bottom, left, right
+        relu=True, bias=b_t, mode=0, groups=1,
+    ))
+
+    # MaxPool: [112,112,64] → [56,56,64] (PPU hardware)
+    pool_out = Tensor(name="pool_out", shape=(56, 56, 64), dtype="float16")
+    graph.add_tensor(pool_out)
+
+    graph.add_op(MaxPoolOp(
+        name="maxpool0", input=stem_out, output=pool_out,
+        kernel_size=(3, 3), strides=(2, 2), padding=(1, 1, 1, 1),
+    ))
+
+    # Body: everything after MaxPool
+    tensor_map[nodes[4].output[0]] = pool_out  # pool0_fwd → pool_out
 
     op_idx = 0
 
@@ -195,14 +171,14 @@ def load_resnet50():
 
             wt_name = f"w{op_idx}"
             w_tensor = Tensor(name=wt_name, shape=dw_w.shape, dtype="float16")
-            body_graph.add_tensor(w_tensor)
-            body_weights[wt_name] = dw_w
+            graph.add_tensor(w_tensor)
+            weights[wt_name] = dw_w
             input_names.append(wt_name)
 
             bt_name = f"b{op_idx}"
             bias_tensor = Tensor(name=bt_name, shape=dw_b.shape, dtype="float32")
-            body_graph.add_tensor(bias_tensor)
-            body_weights[bt_name] = dw_b
+            graph.add_tensor(bias_tensor)
+            weights[bt_name] = dw_b
             input_names.append(bt_name)
 
             # Check if next node is ReLU
@@ -211,9 +187,9 @@ def load_resnet50():
 
             ot_name = f"t{op_idx}"
             out_tensor = Tensor(name=ot_name, shape=(H, W, C), dtype="float16")
-            body_graph.add_tensor(out_tensor)
+            graph.add_tensor(out_tensor)
 
-            body_graph.add_op(Conv2DOp(
+            graph.add_op(Conv2DOp(
                 name=f"bn_dw{op_idx}", input=inp_t, weight=w_tensor,
                 output=out_tensor, kernel_size=(1, 1), strides=(1, 1),
                 padding=(0, 0, 0, 0), relu=has_relu, bias=bias_tensor,
@@ -263,21 +239,21 @@ def load_resnet50():
             # Create tensors
             wt_name = f"w{op_idx}"
             w_tensor = Tensor(name=wt_name, shape=conv_w.shape, dtype="float16")
-            body_graph.add_tensor(w_tensor)
-            body_weights[wt_name] = conv_w
+            graph.add_tensor(w_tensor)
+            weights[wt_name] = conv_w
             input_names.append(wt_name)
 
             bias_tensor = None
             if conv_b is not None:
                 bt_name = f"b{op_idx}"
                 bias_tensor = Tensor(name=bt_name, shape=conv_b.shape, dtype="float32")
-                body_graph.add_tensor(bias_tensor)
-                body_weights[bt_name] = conv_b
+                graph.add_tensor(bias_tensor)
+                weights[bt_name] = conv_b
                 input_names.append(bt_name)
 
             ot_name = f"t{op_idx}"
             out_tensor = Tensor(name=ot_name, shape=(H_out, W_out, N_out), dtype="float16")
-            body_graph.add_tensor(out_tensor)
+            graph.add_tensor(out_tensor)
 
             # Check for residual Add after this Conv (for bottleneck expand Conv)
             residual_t = None
@@ -296,7 +272,7 @@ def load_resnet50():
                         tensor_map[nj.output[0]] = out_tensor
                     break
 
-            body_graph.add_op(Conv2DOp(
+            graph.add_op(Conv2DOp(
                 name=f"conv{op_idx}", input=inp_t, weight=w_tensor,
                 output=out_tensor, kernel_size=ks, strides=st,
                 padding=padding, relu=has_relu, bias=bias_tensor,
@@ -337,15 +313,15 @@ def load_resnet50():
             gap_w = np.full((C, 1, H, W), 1.0 / (H * W), dtype=np.float32)
             wt_name = f"w{op_idx}"
             w_tensor = Tensor(name=wt_name, shape=gap_w.shape, dtype="float16")
-            body_graph.add_tensor(w_tensor)
-            body_weights[wt_name] = gap_w
+            graph.add_tensor(w_tensor)
+            weights[wt_name] = gap_w
             input_names.append(wt_name)
 
             ot_name = f"t{op_idx}"
             out_tensor = Tensor(name=ot_name, shape=(1, C), dtype="float16")
-            body_graph.add_tensor(out_tensor)
+            graph.add_tensor(out_tensor)
 
-            body_graph.add_op(Conv2DOp(
+            graph.add_op(Conv2DOp(
                 name=f"gap{op_idx}", input=inp_t, weight=w_tensor,
                 output=out_tensor, kernel_size=(H, W), strides=(1, 1),
                 padding=(0, 0, 0, 0), relu=False, mode=0, groups=C,
@@ -372,20 +348,20 @@ def load_resnet50():
 
             wt_name = f"w{op_idx}"
             w_tensor = Tensor(name=wt_name, shape=(K, N), dtype="float16")
-            body_graph.add_tensor(w_tensor)
-            body_weights[wt_name] = w_data
+            graph.add_tensor(w_tensor)
+            weights[wt_name] = w_data
             input_names.append(wt_name)
 
             bt_name = f"b{op_idx}"
             bias_tensor = Tensor(name=bt_name, shape=(N,), dtype="float32")
-            body_graph.add_tensor(bias_tensor)
-            body_weights[bt_name] = b_data
+            graph.add_tensor(bias_tensor)
+            weights[bt_name] = b_data
             input_names.append(bt_name)
 
             out_tensor = Tensor(name="output", shape=(M, N), dtype="float16")
-            body_graph.add_tensor(out_tensor)
+            graph.add_tensor(out_tensor)
 
-            body_graph.add_op(MatmulOp(
+            graph.add_op(MatmulOp(
                 name="fc", A=inp_t, B=w_tensor, C=out_tensor, bias=bias_tensor,
             ))
             tensor_map[n.output[0]] = out_tensor
@@ -393,10 +369,10 @@ def load_resnet50():
 
         i += 1
 
-    body_graph.set_inputs(input_names)
-    body_graph.set_outputs(["output"])
+    graph.set_inputs(input_names)
+    graph.set_outputs(["output"])
 
-    return stem_graph, stem_weights, body_graph, body_weights, bn0
+    return graph, weights, bn0
 
 
 # ===================================================================
@@ -407,21 +383,15 @@ def benchmark_ours(n_iter=50, warmup=10, trace=False):
     """Benchmark our NPU compiler on ResNet50."""
     from npu.runtime import CompiledModel
 
-    print("  Loading ONNX model and building graphs...")
-    stem_graph, stem_weights, body_graph, body_weights, bn0_params = load_resnet50()
-    print(f"  Stem: {len(stem_graph.ops)} ops")
-    print(f"  Body: {len(body_graph.ops)} ops, {len(body_weights)} weights")
+    print("  Loading ONNX model and building graph...")
+    graph, weights, bn0_params = load_resnet50()
+    print(f"  Graph: {len(graph.ops)} ops, {len(weights)} weights")
 
-    print("  Compiling stem...")
+    print("  Compiling...")
     t0 = time.perf_counter()
-    stem_model = CompiledModel(stem_graph, weights=stem_weights, trace=trace)
-    print(f"  Stem compiled: {stem_model._num_tasks} tasks")
-
-    print("  Compiling body...")
-    body_model = CompiledModel(body_graph, weights=body_weights, trace=trace)
+    model = CompiledModel(graph, weights=weights, trace=trace)
     t1 = time.perf_counter()
-    print(f"  Body compiled: {body_model._num_tasks} tasks")
-    print(f"  Total compile time: {(t1-t0)*1000:.0f}ms")
+    print(f"  Compiled: {model._num_tasks} tasks in {(t1-t0)*1000:.0f}ms")
 
     # Prepare input
     np.random.seed(42)
@@ -437,9 +407,7 @@ def benchmark_ours(n_iter=50, warmup=10, trace=False):
         # Warmup
         print(f"  Warmup ({warmup} iterations)...")
         for _ in range(warmup):
-            stem_out = stem_model(input=img_bn)['stem_out']
-            pool_out = maxpool_3x3_s2_p1(stem_out)
-            result = body_model(input=pool_out)
+            result = model(input=img_bn)
 
         # Benchmark
         print(f"  Benchmarking ({n_iter} iterations)...")
@@ -448,19 +416,16 @@ def benchmark_ours(n_iter=50, warmup=10, trace=False):
         outputs = None
         for j in range(n_iter):
             t0 = time.perf_counter()
-            stem_out = stem_model(input=img_bn)['stem_out']
-            pool_out = maxpool_3x3_s2_p1(stem_out)
-            result = body_model(input=pool_out)
+            result = model(input=img_bn)
             t1 = time.perf_counter()
             wall_times.append((t1 - t0) * 1000)
-            hw_times.append((stem_model._last_hw_ns + body_model._last_hw_ns) / 1e6)
+            hw_times.append(model._last_hw_ns / 1e6)
             if j == 0:
                 outputs = result
 
         return wall_times, hw_times, outputs
     finally:
-        stem_model.close()
-        body_model.close()
+        model.close()
 
 
 def print_stats(name, times):

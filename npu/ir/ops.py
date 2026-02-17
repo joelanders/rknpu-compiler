@@ -550,12 +550,57 @@ class Conv2DOp(Op):
             needs_m_tiling = False
             H_tile_max = 0
             if is_depthwise:
-                # DW: check CBUF capacity — input H*W*C may exceed data banks
+                # DW: check if channel tiling needed.
+                # Channel tiling is needed when even the MINIMUM feature data
+                # (kH rows for one output row) plus weights exceeds CBUF.
+                # If total features are too large but minimum fits, M-tiling
+                # handles it (processes rows incrementally).
                 from npu.hardware import NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS
-                fd_per_row = W * ((C + 31) // 32) * 32 * 2  # bytes per input row as buffered (C padded to 32)
-                K_eff = C * kH * kW
-                wbpk = K_eff * 2
-                wb = max(1, (wbpk + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE)
+                from npu.npu.alignment import align_up as _au
+                C_al32 = _au(C, 32)
+                fd_min = kH * W * C_al32 * 2  # minimum feature data (kH rows)
+                wb_full = C_al32 * kH * kW * 2
+                fdb_min = (fd_min + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+                wbb = (wb_full + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+
+                if fdb_min + wbb > NPU_CBUF_BANKS:
+                    # Channel tiling: find largest 32-aligned C_tile that fits
+                    C_tile = C_al32
+                    while C_tile > 32:
+                        C_tile -= 32
+                        fd_t = kH * W * C_tile * 2
+                        wb_t = C_tile * kH * kW * 2
+                        fd_b = (fd_t + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+                        wb_b = (wb_t + NPU_CBUF_BANK_SIZE - 1) // NPU_CBUF_BANK_SIZE
+                        if fd_b + wb_b <= NPU_CBUF_BANKS:
+                            break
+
+                    tasks = []
+                    c = 0
+                    while c < C:
+                        ct = min(C_tile, C - c)
+                        tile = AbstractConv2DTask(
+                            op_name=f"{self.name}_ctile{len(tasks)}",
+                            C=C, H=H, W=W, N=N,
+                            kH=kH, kW=kW, stride=stride, mode=0,
+                            groups=self.groups,
+                            pad_top=pad_top, pad_bottom=pad_bottom,
+                            pad_left=pad_left, pad_right=pad_right,
+                            relu=self.relu,
+                            has_bias=self.bias is not None,
+                            clip_max=clip_max,
+                            is_depthwise=True,
+                            c_tile_offset=c,
+                            c_tile_channels=ct,
+                        )
+                        self._attach_ir_tensors(tile)
+                        tasks.append(tile)
+                        c += C_tile
+                    return tasks
+
+                # No channel tiling needed — check M-tiling
+                fd_per_row = W * C_al32 * 2  # bytes per input row as buffered (C padded to 32)
+                wb = max(1, wbb)
                 db = NPU_CBUF_BANKS - wb
                 max_h_input = db * NPU_CBUF_BANK_SIZE // fd_per_row if fd_per_row > 0 else H
                 if H > max_h_input:

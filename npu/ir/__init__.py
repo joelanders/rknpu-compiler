@@ -4,8 +4,9 @@
 from .tensors import Tensor
 from .ops import (Op, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp,
                   CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp,
-                  SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                  WhereOp, EqualOp, Precision)
+                  SigmoidCpuOp, SoftmaxOp, TransposeOp, SliceOp, GatherOp,
+                  ScatterNDOp, WhereOp, EqualOp, PowOp, SqrtOp, SplitOp,
+                  Precision)
 from .graph import OpGraph
 from .fusion import FusionPass
 
@@ -21,6 +22,7 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SigmoidCpuOp',
     'SoftmaxOp',
     'TransposeOp',
     'SliceOp',
@@ -28,6 +30,9 @@ __all__ = [
     'ScatterNDOp',
     'WhereOp',
     'EqualOp',
+    'PowOp',
+    'SqrtOp',
+    'SplitOp',
     'Precision',
     'OpGraph',
     'FusionPass',

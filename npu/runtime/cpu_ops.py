@@ -76,6 +76,49 @@ def _cpu_slice(inputs, params):
     return [x[tuple(slices)].copy()]
 
 
+def _cpu_pow(inputs, params):
+    """Element-wise power: base ** exponent."""
+    return [np.power(inputs[0], inputs[1])]
+
+
+def _cpu_sqrt(inputs, params):
+    """Element-wise square root."""
+    return [np.sqrt(inputs[0])]
+
+
+def _cpu_split(inputs, params):
+    """Split tensor along axis into parts."""
+    axis = params.get('axis', 0)
+    sizes = params.get('split_sizes', [])
+    indices = list(np.cumsum(sizes[:-1]))
+    return list(np.split(inputs[0], indices, axis=axis))
+
+
+def _cpu_layer_norm(inputs, params):
+    """LayerNorm: (x - mean) / sqrt(var + eps) * weight + bias."""
+    x = inputs[0].astype(np.float32)
+    weight = inputs[1].astype(np.float32) if len(inputs) > 1 else None
+    bias = inputs[2].astype(np.float32) if len(inputs) > 2 else None
+    eps = params.get('eps', 1e-5)
+    norm_shape = params['normalized_shape']
+    axis = tuple(range(-len(norm_shape), 0))
+    mean = x.mean(axis=axis, keepdims=True)
+    var = ((x - mean) ** 2).mean(axis=axis, keepdims=True)
+    out = (x - mean) / np.sqrt(var + eps)
+    if weight is not None:
+        out = out * weight
+    if bias is not None:
+        out = out + bias
+    return [out.astype(np.float16)]
+
+
+def _cpu_sigmoid(inputs, params):
+    """Sigmoid: 1 / (1 + exp(-x))."""
+    x = inputs[0].astype(np.float32)
+    x = np.clip(x, -88.0, 88.0)  # Avoid overflow in exp()
+    return [(1.0 / (1.0 + np.exp(-x))).astype(np.float16)]
+
+
 CPU_OPS = {
     'softmax': _cpu_softmax,
     'equal': _cpu_equal,
@@ -84,4 +127,9 @@ CPU_OPS = {
     'gather': _cpu_gather,
     'transpose': _cpu_transpose,
     'slice': _cpu_slice,
+    'pow': _cpu_pow,
+    'sqrt': _cpu_sqrt,
+    'split': _cpu_split,
+    'layer_norm': _cpu_layer_norm,
+    'sigmoid': _cpu_sigmoid,
 }

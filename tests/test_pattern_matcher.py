@@ -9,7 +9,8 @@ from onnx import helper, numpy_helper
 from npu.onnx import PatternMatcher
 from npu.ir import (MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp,
                     SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                    WhereOp, EqualOp)
+                    WhereOp, EqualOp, LayerNormOp, PowOp, SqrtOp, SplitOp,
+                    SigmoidCpuOp)
 
 
 def create_simple_matmul_onnx(M=1, K=128, N=256):
@@ -229,17 +230,15 @@ class TestPatternMatcher:
         assert op.is_binary
 
     def test_match_elementwise_unary(self):
-        """Test matching Sigmoid operation."""
+        """Test matching Sigmoid operation on 2D → SigmoidCpuOp."""
         onnx_model = create_elementwise_onnx('Sigmoid')
 
         matcher = PatternMatcher()
         graph = matcher.match(onnx_model)
 
         op = graph.ops[0]
-        assert isinstance(op, ElementwiseOp)
-        assert op.op_type == 'Sigmoid'
-        assert op.n_inputs == 1
-        assert op.is_unary
+        # 2D Sigmoid routes to CPU fallback (NPU LUT needs HWC layout)
+        assert isinstance(op, SigmoidCpuOp)
 
     def test_match_mlp(self):
         """Test matching 2-layer MLP."""
@@ -329,8 +328,8 @@ class TestPatternMatcher:
         assert isinstance(op_graph.ops[0], MatmulOp)
         assert isinstance(op_graph.ops[1], ElementwiseOp)
         assert op_graph.ops[1].op_type == 'Add'
-        assert isinstance(op_graph.ops[2], ElementwiseOp)
-        assert op_graph.ops[2].op_type == 'Sigmoid'
+        # 2D Sigmoid routes to CPU fallback
+        assert isinstance(op_graph.ops[2], SigmoidCpuOp)
 
 
     def test_match_conv2d(self):
@@ -704,6 +703,149 @@ class TestPatternMatcher:
         assert isinstance(op, EqualOp)
         assert op.a.shape == (4, 5)
         assert op.b.shape == (4, 5)
+
+
+    def test_match_layernorm_decomposed(self):
+        """Test fusing 9-node decomposed LayerNorm into a single LayerNormOp."""
+        # Build decomposed LayerNorm: ReduceMean→Sub→Pow(2)→ReduceMean→Add(eps)→Sqrt→Div→Mul(γ)→Add(β)
+        # Input shape: [1, 384]  (typical ViT hidden dim)
+        hidden = 384
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, hidden])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [1, hidden])
+
+        # Constants
+        eps_val = np.array([1e-5], dtype=np.float32)
+        eps_init = helper.make_tensor('eps', onnx.TensorProto.FLOAT, [1], eps_val)
+        exp_val = np.array([2.0], dtype=np.float32)
+        exp_init = helper.make_tensor('exp', onnx.TensorProto.FLOAT, [1], exp_val)
+        gamma_val = np.ones(hidden, dtype=np.float32)
+        gamma_init = helper.make_tensor('gamma', onnx.TensorProto.FLOAT, [hidden], gamma_val)
+        beta_val = np.zeros(hidden, dtype=np.float32)
+        beta_init = helper.make_tensor('beta', onnx.TensorProto.FLOAT, [hidden], beta_val)
+
+        # 9 nodes
+        nodes = [
+            helper.make_node('ReduceMean', ['input'], ['mean'], name='rm1', axes=[-1], keepdims=1),
+            helper.make_node('Sub', ['input', 'mean'], ['centered'], name='sub1'),
+            helper.make_node('Pow', ['centered', 'exp'], ['squared'], name='pow1'),
+            helper.make_node('ReduceMean', ['squared'], ['var'], name='rm2', axes=[-1], keepdims=1),
+            helper.make_node('Add', ['var', 'eps'], ['var_eps'], name='add_eps'),
+            helper.make_node('Sqrt', ['var_eps'], ['std'], name='sqrt1'),
+            helper.make_node('Div', ['centered', 'std'], ['normed'], name='div1'),
+            helper.make_node('Mul', ['normed', 'gamma'], ['scaled'], name='mul_gamma'),
+            helper.make_node('Add', ['scaled', 'beta'], ['output'], name='add_beta'),
+        ]
+
+        # value_info for intermediates
+        vi = [
+            helper.make_tensor_value_info('mean', onnx.TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info('centered', onnx.TensorProto.FLOAT, [1, hidden]),
+            helper.make_tensor_value_info('squared', onnx.TensorProto.FLOAT, [1, hidden]),
+            helper.make_tensor_value_info('var', onnx.TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info('var_eps', onnx.TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info('std', onnx.TensorProto.FLOAT, [1, 1]),
+            helper.make_tensor_value_info('normed', onnx.TensorProto.FLOAT, [1, hidden]),
+            helper.make_tensor_value_info('scaled', onnx.TensorProto.FLOAT, [1, hidden]),
+        ]
+
+        graph = helper.make_graph(
+            nodes, 'layernorm_test', [inp], [out],
+            [eps_init, exp_init, gamma_init, beta_init],
+        )
+        graph.value_info.extend(vi)
+
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 12
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        # Should produce a single fused LayerNormOp
+        assert len(op_graph.ops) == 1, f"Expected 1 op, got {len(op_graph.ops)}: {op_graph.ops}"
+        op = op_graph.ops[0]
+        assert isinstance(op, LayerNormOp), f"Expected LayerNormOp, got {type(op)}"
+        assert op.input.shape == (1, hidden)
+        assert op.output.shape == (1, hidden)
+        assert op.weight is not None
+        assert op.bias is not None
+        assert abs(op.eps - 1e-5) < 1e-10
+        assert op.normalized_shape == (hidden,)
+
+        # Verify no leftover Pow/Sqrt ops
+        for op in op_graph.ops:
+            assert not isinstance(op, PowOp), "Pow should be fused into LayerNorm"
+            assert not isinstance(op, SqrtOp), "Sqrt should be fused into LayerNorm"
+
+    def test_match_pow(self):
+        """Test matching Pow → PowOp."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [2, 3])
+        exp_val = np.array([2.0], dtype=np.float32)
+        exp_init = helper.make_tensor('exp', onnx.TensorProto.FLOAT, [1], exp_val)
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [2, 3])
+
+        pow_node = helper.make_node('Pow', ['input', 'exp'], ['output'], name='pow1')
+
+        graph = helper.make_graph([pow_node], 'pow_test', [inp], [out], [exp_init])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, PowOp)
+        assert op.base.shape == (2, 3)
+        assert op.output.shape == (2, 3)
+
+    def test_match_sqrt(self):
+        """Test matching Sqrt → SqrtOp."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [4, 5])
+        out = helper.make_tensor_value_info('output', onnx.TensorProto.FLOAT, [4, 5])
+
+        sqrt_node = helper.make_node('Sqrt', ['input'], ['output'], name='sqrt1')
+
+        graph = helper.make_graph([sqrt_node], 'sqrt_test', [inp], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, SqrtOp)
+        assert op.input.shape == (4, 5)
+        assert op.output.shape == (4, 5)
+
+    def test_match_split(self):
+        """Test matching Split → SplitOp."""
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 12])
+        out1 = helper.make_tensor_value_info('out1', onnx.TensorProto.FLOAT, [1, 4])
+        out2 = helper.make_tensor_value_info('out2', onnx.TensorProto.FLOAT, [1, 4])
+        out3 = helper.make_tensor_value_info('out3', onnx.TensorProto.FLOAT, [1, 4])
+
+        split_node = helper.make_node(
+            'Split', ['input'], ['out1', 'out2', 'out3'],
+            name='split1', axis=1, split=[4, 4, 4],
+        )
+
+        graph = helper.make_graph([split_node], 'split_test', [inp],
+                                  [out1, out2, out3])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 12
+
+        matcher = PatternMatcher()
+        op_graph = matcher.match(model)
+
+        assert len(op_graph.ops) == 1
+        op = op_graph.ops[0]
+        assert isinstance(op, SplitOp)
+        assert op.axis == 1
+        assert op.split_sizes == (4, 4, 4)
+        assert len(op.outputs) == 3
+        for out in op.outputs:
+            assert out.shape == (1, 4)
 
 
 class TestONNXLoader:

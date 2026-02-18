@@ -12,7 +12,7 @@ from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
 from ..ir import (Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp,
                   LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp,
                   SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                  WhereOp, EqualOp, Precision)
+                  WhereOp, EqualOp, PowOp, SqrtOp, SplitOp, Precision)
 
 
 def _get_node_attrs(node, defaults):
@@ -82,12 +82,35 @@ class PatternMatcher:
             )
             graph.add_tensor(tensor)
 
-        # Step 4: Match operations and create Ops
+        # Step 4a: Detect decomposed LayerNorm patterns (pre-pass)
+        fused_layernorms, consumed_nodes = self._detect_layernorm_patterns(onnx_model)
+
+        # Step 4b: Match operations and create Ops
         # (now that all tensors are added to the graph)
         for node in onnx_model.graph.node:
+            if node.name in consumed_nodes:
+                continue
             op = self._match_node(node, graph)
             if op is not None:
                 graph.add_op(op)
+
+        # Step 4c: Add fused LayerNorm ops
+        for ln_info in fused_layernorms:
+            input_tensor = graph.get_tensor(ln_info['input_name'])
+            output_tensor = graph.get_tensor(ln_info['output_name'])
+            weight_tensor = graph.get_tensor(ln_info['weight_name']) if ln_info['weight_name'] else None
+            bias_tensor = graph.get_tensor(ln_info['bias_name']) if ln_info['bias_name'] else None
+
+            op = LayerNormOp(
+                name=ln_info['name'],
+                input=input_tensor,
+                output=output_tensor,
+                normalized_shape=ln_info['normalized_shape'],
+                weight=weight_tensor,
+                bias=bias_tensor,
+                eps=ln_info['eps'],
+            )
+            graph.add_op(op)
 
         # Step 5: Mark graph inputs and outputs
         self._mark_inputs_outputs(onnx_model, graph)
@@ -144,11 +167,10 @@ class PatternMatcher:
                 value=value,
             )
 
-        # If value_info was empty, extract from inputs and outputs
-        # Also extract intermediate tensors from node connections
-        if not value_info:
-            # Add inputs
-            for inp in onnx_model.graph.input:
+        # Always add graph inputs and outputs (not just when value_info is empty).
+        # Graph inputs/outputs carry their own shape info and may not be in value_info.
+        for inp in onnx_model.graph.input:
+            if inp.name not in self.tensor_info:
                 dtype = dtype_from_onnx(inp.type.tensor_type.elem_type)
                 shape = tuple(inp.type.tensor_type.shape.dim)
                 shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
@@ -157,11 +179,11 @@ class PatternMatcher:
                     name=inp.name,
                     dtype=dtype,
                     shape=shape,
-                    is_constant=False,
+                    is_constant=inp.name in initializer_names,
                 )
 
-            # Add outputs
-            for outp in onnx_model.graph.output:
+        for outp in onnx_model.graph.output:
+            if outp.name not in self.tensor_info:
                 dtype = dtype_from_onnx(outp.type.tensor_type.elem_type)
                 shape = tuple(outp.type.tensor_type.shape.dim)
                 shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
@@ -208,6 +230,24 @@ class PatternMatcher:
                     )
                     all_tensor_names.add(output_name)
 
+        # Batch dimension collapse pass: [1, M, K] → [M, K]
+        # For tensors with 3D shape where leading dim is 1, collapse to 2D.
+        # This allows the NPU matmul/elementwise engines to handle them directly.
+        for name, info in self.tensor_info.items():
+            if (len(info.shape) == 3 and info.shape[0] == 1):
+                collapsed = info.shape[1:]
+                if info.is_constant and info.value is not None:
+                    new_value = info.value.reshape(collapsed) if info.value.ndim == 3 else info.value
+                    self.tensor_info[name] = ONNXTensorInfo(
+                        name=info.name, dtype=info.dtype, shape=collapsed,
+                        is_constant=info.is_constant, value=new_value,
+                    )
+                else:
+                    self.tensor_info[name] = ONNXTensorInfo(
+                        name=info.name, dtype=info.dtype, shape=collapsed,
+                        is_constant=info.is_constant, value=info.value,
+                    )
+
     def _infer_output_shapes(self, node: Any, known_tensor_names: set[str]) -> list[tuple[int, ...]]:
         """Infer output shapes for a node.
 
@@ -220,16 +260,25 @@ class PatternMatcher:
         """
         if node.op_type == 'MatMul':
             # MatMul(A, B) -> C
-            # A: [M, K], B: [K, N], C: [M, N]
+            # 2D: A: [M, K], B: [K, N], C: [M, N]
+            # 3D: A: [B, M, K], B: [K, N], C: [B, M, N]
             a_info = self.tensor_info.get(node.input[0])
             b_info = self.tensor_info.get(node.input[1])
 
             if a_info and a_info.shape and b_info and b_info.shape:
-                # Known shapes
-                M = a_info.shape[0]
-                K = a_info.shape[1]
-                N = b_info.shape[1]
-                return [(M, N)]
+                if len(a_info.shape) == 3 and len(b_info.shape) == 2:
+                    B_dim, M, K = a_info.shape
+                    N = b_info.shape[1]
+                    return [(B_dim, M, N)]
+                elif len(a_info.shape) == 2 and len(b_info.shape) == 2:
+                    M = a_info.shape[0]
+                    N = b_info.shape[1]
+                    return [(M, N)]
+                else:
+                    # Fallback: use last two dims
+                    M = a_info.shape[-2]
+                    N = b_info.shape[-1]
+                    return [a_info.shape[:-2] + (M, N)]
             else:
                 return [()]
 
@@ -456,8 +505,274 @@ class PatternMatcher:
                 return [a_info.shape]
             return [()]
 
+        elif node.op_type in ('Pow', 'Sqrt'):
+            # Pow/Sqrt: element-wise, output shape = input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'Split':
+            # Split: divide input along axis into N parts
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape:
+                attrs = _get_node_attrs(node, {'axis': 0})
+                axis = attrs['axis']
+                if axis < 0:
+                    axis = len(a_info.shape) + axis
+                dim = a_info.shape[axis]
+                num_outputs = len(node.output)
+
+                # Try to get split sizes from attribute (opset < 13)
+                split_attr = _get_node_attrs(node, {'split': []})
+                split_sizes = split_attr['split']
+
+                if not split_sizes and len(node.input) > 1:
+                    # opset >= 13: split sizes from second input
+                    split_info = self.tensor_info.get(node.input[1])
+                    if split_info and split_info.value is not None:
+                        split_sizes = [int(v) for v in split_info.value.flatten()]
+
+                if not split_sizes:
+                    # Equal split
+                    chunk_size = dim // num_outputs
+                    split_sizes = [chunk_size] * num_outputs
+
+                out_shapes = []
+                for sz in split_sizes:
+                    shape = list(a_info.shape)
+                    shape[axis] = sz
+                    out_shapes.append(tuple(shape))
+                return out_shapes
+            return [()] * len(node.output)
+
         else:
             return [()] * len(node.output)
+
+    def _detect_layernorm_patterns(self, onnx_model: Any) -> tuple[list[dict], set[int]]:
+        """Detect 9-node decomposed LayerNorm patterns and mark them for fusion.
+
+        At opset 12, F.layer_norm decomposes into:
+            ReduceMean → Sub → Pow(exp=2) → ReduceMean → Add(eps) → Sqrt → Div → Mul(gamma) → Add(beta)
+
+        Returns:
+            Tuple of (fused_layernorm_info_list, consumed_node_ids)
+            where consumed_node_ids is a set of id(node) for nodes consumed by fusion.
+        """
+        nodes = list(onnx_model.graph.node)
+        if not nodes:
+            return [], set()
+
+        # Build lookup tables
+        output_to_node = {}  # tensor_name → node that produces it
+        input_to_consumers = {}  # tensor_name → list of nodes that consume it
+
+        for node in nodes:
+            for out_name in node.output:
+                output_to_node[out_name] = node
+            for inp_name in node.input:
+                if inp_name not in input_to_consumers:
+                    input_to_consumers[inp_name] = []
+                input_to_consumers[inp_name].append(node)
+
+        fused = []
+        consumed = set()  # set of node names
+        ln_idx = 0
+
+        for node in nodes:
+            if node.name in consumed:
+                continue
+            if node.op_type != 'ReduceMean':
+                continue
+
+            # Try to match the 9-node chain starting from this ReduceMean
+            result = self._try_match_layernorm_chain(
+                node, output_to_node, input_to_consumers, ln_idx)
+            if result is not None:
+                ln_info, chain_nodes = result
+                for n in chain_nodes:
+                    consumed.add(n.name)
+                fused.append(ln_info)
+                ln_idx += 1
+
+        return fused, consumed
+
+    def _try_match_layernorm_chain(self, reduce_mean_1, output_to_node,
+                                    input_to_consumers, idx) -> tuple[dict, list] | None:
+        """Try to match a 9-node LayerNorm chain starting from a ReduceMean node.
+
+        Pattern: ReduceMean → Sub → Pow(2) → ReduceMean → Add(eps) → Sqrt → Div → Mul(gamma) → Add(beta)
+
+        Returns (info_dict, list_of_9_nodes) or None if pattern doesn't match.
+        """
+        # Node 1: ReduceMean (compute mean)
+        if reduce_mean_1.op_type != 'ReduceMean':
+            return None
+        rm1_output = reduce_mean_1.output[0]
+        rm1_input = reduce_mean_1.input[0]  # This is the LayerNorm input
+
+        # Get the axis from ReduceMean
+        attrs = _get_node_attrs(reduce_mean_1, {'axes': (), 'keepdims': True})
+        axes = attrs['axes']
+
+        # Node 2: Sub (x - mean)
+        # The Sub node consumes the original input AND the ReduceMean output
+        consumers = input_to_consumers.get(rm1_output, [])
+        sub_node = None
+        for c in consumers:
+            if c.op_type == 'Sub' and c.input[0] == rm1_input and c.input[1] == rm1_output:
+                sub_node = c
+                break
+        if sub_node is None:
+            return None
+
+        sub_output = sub_node.output[0]
+
+        # Node 3: Pow(x, 2) — squaring the difference
+        consumers = input_to_consumers.get(sub_output, [])
+        pow_node = None
+        for c in consumers:
+            if c.op_type == 'Pow':
+                # Verify exponent is constant 2
+                exp_info = self.tensor_info.get(c.input[1])
+                if exp_info and exp_info.value is not None:
+                    exp_val = float(exp_info.value.flatten()[0])
+                    if exp_val == 2.0:
+                        pow_node = c
+                        break
+        if pow_node is None:
+            return None
+
+        pow_output = pow_node.output[0]
+
+        # Node 4: ReduceMean (compute variance)
+        consumers = input_to_consumers.get(pow_output, [])
+        reduce_mean_2 = None
+        for c in consumers:
+            if c.op_type == 'ReduceMean':
+                reduce_mean_2 = c
+                break
+        if reduce_mean_2 is None:
+            return None
+
+        rm2_output = reduce_mean_2.output[0]
+
+        # Node 5: Add(eps) — variance + epsilon
+        consumers = input_to_consumers.get(rm2_output, [])
+        add_eps_node = None
+        eps_value = 1e-5  # default
+        for c in consumers:
+            if c.op_type == 'Add':
+                # One input should be a small scalar constant (epsilon)
+                for inp_idx in range(2):
+                    other_idx = 1 - inp_idx
+                    eps_info = self.tensor_info.get(c.input[inp_idx])
+                    if (eps_info and eps_info.is_constant and eps_info.value is not None
+                            and eps_info.value.size == 1):
+                        val = float(eps_info.value.flatten()[0])
+                        if val < 0.1:  # epsilon should be small
+                            if c.input[other_idx] == rm2_output:
+                                add_eps_node = c
+                                eps_value = val
+                                break
+                if add_eps_node is not None:
+                    break
+        if add_eps_node is None:
+            return None
+
+        add_eps_output = add_eps_node.output[0]
+
+        # Node 6: Sqrt
+        consumers = input_to_consumers.get(add_eps_output, [])
+        sqrt_node = None
+        for c in consumers:
+            if c.op_type == 'Sqrt':
+                sqrt_node = c
+                break
+        if sqrt_node is None:
+            return None
+
+        sqrt_output = sqrt_node.output[0]
+
+        # Node 7: Div (normalized = (x - mean) / sqrt(var + eps))
+        consumers = input_to_consumers.get(sqrt_output, [])
+        div_node = None
+        for c in consumers:
+            if c.op_type == 'Div' and c.input[0] == sub_output and c.input[1] == sqrt_output:
+                div_node = c
+                break
+        if div_node is None:
+            return None
+
+        div_output = div_node.output[0]
+
+        # Node 8: Mul(gamma) — scale by weight
+        consumers = input_to_consumers.get(div_output, [])
+        mul_gamma_node = None
+        weight_name = None
+        for c in consumers:
+            if c.op_type == 'Mul':
+                # One input should be the div output, other should be gamma (weight)
+                for inp_idx in range(2):
+                    other_idx = 1 - inp_idx
+                    if c.input[inp_idx] == div_output:
+                        gamma_info = self.tensor_info.get(c.input[other_idx])
+                        if gamma_info and gamma_info.is_constant:
+                            mul_gamma_node = c
+                            weight_name = c.input[other_idx]
+                            break
+                if mul_gamma_node is not None:
+                    break
+        if mul_gamma_node is None:
+            return None
+
+        mul_output = mul_gamma_node.output[0]
+
+        # Node 9: Add(beta) — shift by bias
+        consumers = input_to_consumers.get(mul_output, [])
+        add_beta_node = None
+        bias_name = None
+        for c in consumers:
+            if c.op_type == 'Add':
+                for inp_idx in range(2):
+                    other_idx = 1 - inp_idx
+                    if c.input[inp_idx] == mul_output:
+                        beta_info = self.tensor_info.get(c.input[other_idx])
+                        if beta_info and beta_info.is_constant:
+                            add_beta_node = c
+                            bias_name = c.input[other_idx]
+                            break
+                if add_beta_node is not None:
+                    break
+        if add_beta_node is None:
+            return None
+
+        # All 9 nodes matched! Compute normalized_shape from axes.
+        input_info = self.tensor_info.get(rm1_input)
+        rm1_attrs = _get_node_attrs(reduce_mean_1, {'axes': ()})
+        rm1_axes = rm1_attrs['axes']
+        if input_info and input_info.shape and rm1_axes:
+            # axes tells us which dims are normalized
+            # For LayerNorm, normalized_shape = input_shape[first_axis:]
+            first_axis = min(int(a) if a >= 0 else len(input_info.shape) + int(a) for a in rm1_axes)
+            normalized_shape = input_info.shape[first_axis:]
+        else:
+            normalized_shape = ()
+
+        chain_nodes = [reduce_mean_1, sub_node, pow_node, reduce_mean_2,
+                       add_eps_node, sqrt_node, div_node, mul_gamma_node, add_beta_node]
+
+        ln_info = {
+            'name': f'fused_layernorm_{idx}',
+            'input_name': rm1_input,
+            'output_name': add_beta_node.output[0],
+            'weight_name': weight_name,
+            'bias_name': bias_name,
+            'eps': eps_value,
+            'normalized_shape': normalized_shape,
+        }
+
+        return ln_info, chain_nodes
 
     def _match_node(self, node: Any, graph: OpGraph) -> Any:
         """Match ONNX node to IR Op.
@@ -540,6 +855,18 @@ class PatternMatcher:
         # Equal
         elif op_type == "Equal":
             return self._match_equal(node, graph)
+
+        # Pow
+        elif op_type == "Pow":
+            return self._match_pow(node, graph)
+
+        # Sqrt
+        elif op_type == "Sqrt":
+            return self._match_sqrt(node, graph)
+
+        # Split
+        elif op_type == "Split":
+            return self._match_split(node, graph)
 
         # Unsupported operation
         else:
@@ -637,7 +964,20 @@ class PatternMatcher:
 
         A = graph.get_tensor(a_name)
         B = graph.get_tensor(b_name)
+
+        # Broadcast constant operands to match shapes.
+        # Handles: scalar [] or [1] with [M,K], and 1D [N] with [M,N].
+        a_info = self.tensor_info.get(a_name)
+        b_info = self.tensor_info.get(b_name)
+        if a_info and b_info and A.shape != B.shape:
+            A, a_name = self._maybe_broadcast_constant(A, B, a_info, b_info, graph, node.name, 'a')
+            B, b_name = self._maybe_broadcast_constant(B, A, b_info, a_info, graph, node.name, 'b')
+
+        # Update output shape to match the (possibly broadcast) inputs
         C = graph.get_tensor(c_name)
+        if C.shape != A.shape and A.shape == B.shape:
+            C = Tensor(name=c_name, shape=A.shape, dtype=C.dtype)
+            graph.tensors[c_name] = C
 
         return ElementwiseOp(
             name=node.name,
@@ -646,7 +986,41 @@ class PatternMatcher:
             output=C,
         )
 
-    def _match_elementwise_unary(self, node: Any, op_type: str, graph: OpGraph) -> ElementwiseOp:
+    def _maybe_broadcast_constant(self, src, target, src_info, target_info, graph, node_name, suffix):
+        """Broadcast a constant tensor to match the target tensor's shape.
+
+        Returns (tensor, name) — unchanged if no broadcast needed.
+        """
+        if src.shape == target.shape:
+            return src, src.name
+        if not src_info.is_constant or src_info.value is None:
+            return src, src.name
+
+        target_shape = target.shape
+        src_shape = src_info.shape
+
+        # Scalar [] or [1] → broadcast to target shape
+        is_scalar = (src_shape == () or src_shape == (1,) or
+                     (len(src_shape) == 1 and src_shape[0] == 1))
+        # 1D [N] → broadcast to [M, N] if target is 2D
+        is_1d_bias = (len(src_shape) == 1 and len(target_shape) == 2 and
+                      src_shape[0] == target_shape[-1])
+
+        if is_scalar or is_1d_bias:
+            data = np.broadcast_to(src_info.value, target_shape).copy()
+            bc_name = f"{src.name}_bc_{node_name}_{suffix}"
+            bc_tensor = Tensor(name=bc_name, shape=target_shape, dtype=src.dtype)
+            graph.tensors[bc_name] = bc_tensor
+            # Register in tensor_info so downstream can find the constant data
+            self.tensor_info[bc_name] = ONNXTensorInfo(
+                name=bc_name, dtype=src_info.dtype, shape=target_shape,
+                is_constant=True, value=data,
+            )
+            return bc_tensor, bc_name
+
+        return src, src.name
+
+    def _match_elementwise_unary(self, node: Any, op_type: str, graph: OpGraph) -> 'ElementwiseOp | SoftmaxOp':
         """Match unary elementwise operation.
 
         Args:
@@ -655,7 +1029,7 @@ class PatternMatcher:
             graph: OpGraph being built
 
         Returns:
-            ElementwiseOp
+            ElementwiseOp, or a CPU-fallback op for Sigmoid on 2D tensors
         """
         # Unary op: B = op(A)
         a_name = node.input[0]
@@ -680,6 +1054,17 @@ class PatternMatcher:
             graph.tensors[B.name] = B
         else:
             B = graph.get_tensor(b_name)
+
+        # Sigmoid on 2D (non-HWC) data: route to CPU fallback.
+        # The NPU sigmoid LUT expects spatial [C/8, H, W, 8] layout.
+        # For 2D linear data (e.g., after MatMul in MLP), use CPU sigmoid.
+        if op_type == 'Sigmoid' and len(A.shape) == 2:
+            from npu.ir.ops import SigmoidCpuOp
+            return SigmoidCpuOp(
+                name=node.name,
+                input=A,
+                output=B,
+            )
 
         return ElementwiseOp(
             name=node.name,
@@ -1179,6 +1564,79 @@ class PatternMatcher:
             a=a_tensor,
             b=b_tensor,
             output=output_tensor,
+        )
+
+    def _match_pow(self, node: Any, graph: OpGraph) -> 'PowOp':
+        """Match Pow node → PowOp (CPU fallback)."""
+        base_tensor = graph.get_tensor(node.input[0])
+        exponent_tensor = graph.get_tensor(node.input[1])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return PowOp(
+            name=node.name,
+            base=base_tensor,
+            exponent=exponent_tensor,
+            output=output_tensor,
+        )
+
+    def _match_sqrt(self, node: Any, graph: OpGraph) -> 'SqrtOp':
+        """Match Sqrt node → SqrtOp (CPU fallback)."""
+        input_tensor = graph.get_tensor(node.input[0])
+        output_tensor = graph.get_tensor(node.output[0])
+
+        return SqrtOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+        )
+
+    def _match_split(self, node: Any, graph: OpGraph) -> 'SplitOp':
+        """Match Split node → SplitOp (CPU fallback).
+
+        Handles both opset < 13 (split sizes as attribute) and
+        opset >= 13 (split sizes as second input tensor).
+        """
+        input_tensor = graph.get_tensor(node.input[0])
+
+        # Get axis
+        attrs = _get_node_attrs(node, {'axis': 0})
+        axis = attrs['axis']
+        if axis < 0:
+            axis = len(input_tensor.shape) + axis
+
+        dim = input_tensor.shape[axis]
+        num_outputs = len(node.output)
+
+        # Get split sizes: try attribute first (opset < 13)
+        split_attr = _get_node_attrs(node, {'split': []})
+        split_sizes = split_attr['split']
+
+        if not split_sizes and len(node.input) > 1:
+            # opset >= 13: split sizes from second input tensor
+            split_info = self.tensor_info.get(node.input[1])
+            if split_info and split_info.value is not None:
+                split_sizes = [int(v) for v in split_info.value.flatten()]
+
+        if not split_sizes:
+            # Equal split
+            chunk_size = dim // num_outputs
+            split_sizes = [chunk_size] * num_outputs
+
+        # Create output tensors with computed shapes
+        output_tensors = []
+        for i, out_name in enumerate(node.output):
+            out_shape = list(input_tensor.shape)
+            out_shape[axis] = split_sizes[i]
+            out_tensor = Tensor(name=out_name, shape=tuple(out_shape), dtype=input_tensor.dtype)
+            graph.tensors[out_name] = out_tensor
+            output_tensors.append(out_tensor)
+
+        return SplitOp(
+            name=node.name,
+            input=input_tensor,
+            outputs=output_tensors,
+            axis=axis,
+            split_sizes=tuple(split_sizes),
         )
 
     def _mark_inputs_outputs(self, onnx_model: Any, graph: OpGraph) -> None:

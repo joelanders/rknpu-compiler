@@ -279,7 +279,12 @@ class CompiledModel:
         # Build submit groups: consecutive tasks that can be PC-chained.
         # Each LUT task (upload or execute) is a standalone single-task group.
         # The DPU state after LUT ops is not compatible with conv/EW PC chaining.
+        # CPU task positions also act as group breaks (segmented execution).
         lut_indices = lut_upload_indices | lut_execute_indices
+        cpu_break_positions = set(
+            plan.metadata.get('cpu_task_positions', {}).values()
+        )
+
         self._submit_groups = []  # list of (start, count)
         group_start = 0
         for i in range(num_tasks):
@@ -290,6 +295,11 @@ class CompiledModel:
                 # LUT task is its own group
                 self._submit_groups.append((i, 1))
                 group_start = i + 1
+            elif i in cpu_break_positions:
+                # CPU task boundary — close preceding group
+                if i > group_start:
+                    self._submit_groups.append((group_start, i - group_start))
+                group_start = i
         if group_start < num_tasks:
             self._submit_groups.append((group_start, num_tasks - group_start))
 
@@ -338,8 +348,7 @@ class CompiledModel:
         # ------------------------------------------------------------------
         for wname, wdata in weights.items():
             if wname not in self.tensor_offsets:
-                raise ValueError(f"Weight tensor '{wname}' not found in graph. "
-                                 f"Available: {list(self.tensor_offsets.keys())}")
+                continue  # Skip weights not used in the plan (e.g., pre-broadcast originals)
             buf_view = self._tensor_buf_view(wname)
             info = self.tensor_infos[wname]
             desc = pack_weight(buf_view, wdata, wname,
@@ -438,23 +447,94 @@ class CompiledModel:
                 self._sigmoid_zero_regions.append((off, sz))
 
         # ------------------------------------------------------------------
-        # 10. Detect CPU tasks and build execution segments
+        # 10. Build CPU scatter metadata and detect CPU tasks
         # ------------------------------------------------------------------
+        # For CPU outputs that feed downstream NPU tasks, we need to know
+        # the correct tiled layout to scatter into.  Build a map from
+        # output tensor name → scatter type.
+        self._cpu_scatter_meta = {}  # name → (type, ...)
+        # Inspect abstract tasks: if a CPU task output feeds a matmul input,
+        # scatter as matmul feature; if it feeds an EW input, scatter as EW.
+        from npu.npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+                                       AbstractConv2DTask, AbstractCpuTask)
+        for abstract_task in npu_graph.tasks:
+            if isinstance(abstract_task, AbstractCpuTask):
+                continue
+            for inp_handle in abstract_task.inputs:
+                name = inp_handle.name
+                if name in self._cpu_scatter_meta:
+                    continue
+                shape = inp_handle.shape
+                if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
+                    M, K = shape
+                    K_al = _align_up(K, 32)
+                    Mp = _pad_m(M)
+                    self._cpu_scatter_meta[name] = ('matmul', M, K, K_al, Mp)
+                elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
+                    H, C = shape
+                    H_al = _align_up(H, 8)
+                    self._cpu_scatter_meta[name] = ('ew', H, C, H_al)
+
         self._cpu_tasks = plan.metadata.get('cpu_tasks', {})
         self._has_cpu_tasks = len(self._cpu_tasks) > 0
 
         if self._has_cpu_tasks:
             # Build execution segments: interleaved NPU and CPU segments.
-            # CPU tasks are indexed by their position in npu_graph.tasks,
-            # but HW tasks in the plan are only the non-CPU ones.
-            # We track the original task ordering to correctly interleave.
-            self._cpu_task_details = []  # list of (cpu_task, input_handle_names, output_handle_names)
+            # Each segment is either:
+            #   ('npu', submit_groups, sync_from_regions)
+            #   ('cpu', cpu_task, inp_names, out_names, sync_to_regions)
+            cpu_positions = plan.metadata.get('cpu_task_positions', {})
+            self._exec_segments = []
+            sg_idx = 0  # index into self._submit_groups
+
+            for npu_idx, hw_pos in sorted(cpu_positions.items()):
+                # Collect submit groups for the NPU segment before this CPU task
+                npu_groups = []
+                while sg_idx < len(self._submit_groups):
+                    g_start, g_count = self._submit_groups[sg_idx]
+                    if g_start + g_count <= hw_pos:
+                        npu_groups.append((g_start, g_count))
+                        sg_idx += 1
+                    else:
+                        break
+
+                if npu_groups:
+                    # Compute sync-from regions: NPU outputs consumed by this CPU task
+                    cpu_task = self._cpu_tasks[npu_idx]
+                    sync_from = []
+                    for h in cpu_task.inputs:
+                        if h.name in self.tensor_offsets:
+                            sync_from.append((self.tensor_offsets[h.name],
+                                              self.tensor_sizes[h.name]))
+                    self._exec_segments.append(('npu', npu_groups, sync_from))
+
+                # CPU segment
+                cpu_task = self._cpu_tasks[npu_idx]
+                inp_names = [h.name for h in cpu_task.inputs]
+                out_names = [h.name for h in cpu_task.outputs]
+                # Compute sync-to regions: CPU outputs that feed next NPU segment
+                sync_to = []
+                for h in cpu_task.outputs:
+                    if h.name in self.tensor_offsets:
+                        sync_to.append((self.tensor_offsets[h.name],
+                                        self.tensor_sizes[h.name]))
+                self._exec_segments.append(('cpu', cpu_task, inp_names, out_names, sync_to))
+
+            # Trailing NPU segment (after last CPU task)
+            trailing_groups = self._submit_groups[sg_idx:]
+            if trailing_groups:
+                # Final NPU segment — sync from handled by normal output sync
+                self._exec_segments.append(('npu', trailing_groups, []))
+
+            # Also build legacy cpu_task_details for compatibility
+            self._cpu_task_details = []
             for idx, cpu_task in sorted(self._cpu_tasks.items()):
                 inp_names = [h.name for h in cpu_task.inputs]
                 out_names = [h.name for h in cpu_task.outputs]
                 self._cpu_task_details.append((cpu_task, inp_names, out_names))
 
-            self._trace_log('CPU', f"{len(self._cpu_tasks)} CPU tasks detected")
+            self._trace_log('CPU', f"{len(self._cpu_tasks)} CPU tasks, "
+                            f"{len(self._exec_segments)} execution segments")
 
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
@@ -528,37 +608,100 @@ class CompiledModel:
             self.mem._mmap[off:off + sz] = bytes(sz)
             self.device.sync_to_device(self.mem, offset=off, size=sz)
 
-        # 3. Submit — one ioctl per submit group (LUT barriers split groups)
-        # Re-sync task buffer before each submit to ensure the NPU sees
-        # correct task structs (the kernel may invalidate cache lines
-        # when writing int_status after a previous submit).
-        total_hw_ns = 0
-        for g_idx, (g_start, g_count) in enumerate(self._submit_groups):
-            self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count}")
-            self.device.sync_to_device(self.task_buf)
-            hw_ns = self.device.submit(
-                self.task_buf,
-                core_mask=self.core_mask,
-                num_tasks=g_count,
-                task_start=g_start,
-            )
-            total_hw_ns += hw_ns or 0
-        self._last_hw_ns = total_hw_ns
-        self._trace_log('SUBMIT', f"{self._num_tasks} tasks ({len(self._submit_groups)} groups)  "
-                        f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
-
-        # 4. Sync only output regions from device
-        for off, sz in self._output_sync_regions:
-            self.device.sync_from_device(self.mem, offset=off, size=sz)
-
-        # 5. Gather outputs
+        # 3. Execute — fast path (no CPU tasks) or segmented path
         outputs = {}
+
+        if not self._has_cpu_tasks:
+            # ---- Fast path: submit all HW tasks, then gather outputs ----
+            total_hw_ns = 0
+            for g_idx, (g_start, g_count) in enumerate(self._submit_groups):
+                self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count}")
+                self.device.sync_to_device(self.task_buf)
+                hw_ns = self.device.submit(
+                    self.task_buf,
+                    core_mask=self.core_mask,
+                    num_tasks=g_count,
+                    task_start=g_start,
+                )
+                total_hw_ns += hw_ns or 0
+            self._last_hw_ns = total_hw_ns
+            self._trace_log('SUBMIT', f"{self._num_tasks} tasks ({len(self._submit_groups)} groups)  "
+                            f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
+
+            # Sync output regions from device
+            for off, sz in self._output_sync_regions:
+                self.device.sync_from_device(self.mem, offset=off, size=sz)
+
+            # Gather outputs
+            self._gather_outputs(outputs, _raw_outputs)
+
+        else:
+            # ---- Segmented path: interleave NPU and CPU segments ----
+            total_hw_ns = 0
+            for seg in self._exec_segments:
+                if seg[0] == 'npu':
+                    _, groups, sync_from = seg
+                    for g_start, g_count in groups:
+                        self._trace_log('SEG_NPU', f"submit task_start={g_start} count={g_count}")
+                        self.device.sync_to_device(self.task_buf)
+                        hw_ns = self.device.submit(
+                            self.task_buf,
+                            core_mask=self.core_mask,
+                            num_tasks=g_count,
+                            task_start=g_start,
+                        )
+                        total_hw_ns += hw_ns or 0
+                    # Sync NPU outputs needed by next CPU task
+                    for off, sz in sync_from:
+                        self.device.sync_from_device(self.mem, offset=off, size=sz)
+
+                elif seg[0] == 'cpu':
+                    _, cpu_task, inp_names, out_names, sync_to = seg
+                    self._trace_log('SEG_CPU', f"cpu_op={cpu_task.cpu_op}")
+
+                    # Gather CPU inputs from DMA buffer
+                    cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
+
+                    # Execute CPU op
+                    cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
+
+                    # Scatter results back to DMA buffer and/or outputs dict
+                    self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
+
+                    # Sync CPU outputs to device for downstream NPU tasks
+                    for off, sz in sync_to:
+                        self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+            self._last_hw_ns = total_hw_ns
+            self._trace_log('SUBMIT', f"segmented: {len(self._exec_segments)} segments  "
+                            f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
+
+            # Sync final output regions from device
+            for off, sz in self._output_sync_regions:
+                self.device.sync_from_device(self.mem, offset=off, size=sz)
+
+            # Gather any remaining outputs not yet gathered
+            self._gather_outputs(outputs, _raw_outputs)
+
+        total_ms = (time.time() - start) * 1000
+        self._trace_log('DONE', f"inference done  {total_ms:.1f}ms")
+
+        return outputs
+
+    # ------------------------------------------------------------------
+    # Gather / scatter helpers
+    # ------------------------------------------------------------------
+
+    def _gather_outputs(self, outputs, _raw_outputs=None):
+        """Gather graph outputs from DMA buffer into outputs dict."""
         for name in self._output_names:
+            if name in outputs:
+                continue  # Already gathered (e.g., by CPU task)
             meta = self._gather_meta.get(name)
             if meta is None:
                 continue
 
-            # Raw output: return in NPU tiled layout [G, H, W, 8] FP16
+            # Raw output: return in NPU tiled layout
             if _raw_outputs and name in _raw_outputs:
                 if meta[0] == 'conv2d':
                     _, N, H_out, W_out, N_al, M_pad = meta
@@ -591,61 +734,72 @@ class CompiledModel:
                 npu_data = self._tensor_np(name, np.float16)
                 outputs[name] = gather_elementwise(npu_data, H, C, H_al)
 
-        # 6. Execute CPU fallback tasks (if any)
-        if self._has_cpu_tasks:
-            for cpu_task, inp_names, out_names in self._cpu_task_details:
-                # Gather inputs from DMA buffer into contiguous numpy arrays
-                cpu_inputs = []
-                for i, inp_name in enumerate(inp_names):
-                    if inp_name in outputs:
-                        # Input was already gathered as a graph output
-                        cpu_inputs.append(outputs[inp_name].astype(np.float32))
-                    elif inp_name in self.tensor_offsets:
-                        # Read from DMA buffer — try to gather from NPU layout
-                        shape = cpu_task.input_shapes[i] if i < len(cpu_task.input_shapes) else None
-                        meta = self._gather_meta.get(inp_name)
-                        if meta is not None:
-                            # Gather using known layout metadata
-                            npu_data = self._tensor_np(inp_name, np.float16)
-                            if meta[0] == 'conv2d':
-                                _, N_c, H_o, W_o, N_a, M_p = meta
-                                arr = gather_conv2d_output(npu_data, N_c, H_o, W_o, N_a, M_p)
-                            elif meta[0] == 'pool':
-                                _, C_p, H_o, W_o, C_a = meta
-                                arr = gather_pool_output(npu_data, C_p, H_o, W_o, C_a)
-                            else:
-                                arr = npu_data.astype(np.float32)
-                            cpu_inputs.append(arr)
-                        elif shape is not None:
-                            # Contiguous layout — read directly
-                            total_elems = 1
-                            for d in shape:
-                                total_elems *= d
-                            raw = self._tensor_np(inp_name, np.float16)[:total_elems]
-                            cpu_inputs.append(raw.reshape(shape).astype(np.float32))
-                        else:
-                            raw = self._tensor_np(inp_name, np.float16)
-                            cpu_inputs.append(raw.astype(np.float32))
+    def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
+        """Gather inputs for a CPU task from DMA buffer or outputs dict."""
+        cpu_inputs = []
+        for i, inp_name in enumerate(inp_names):
+            if inp_name in outputs:
+                # Input was already gathered as a graph output or CPU output
+                cpu_inputs.append(outputs[inp_name].astype(np.float32))
+            elif inp_name in self.tensor_offsets:
+                # Read from DMA buffer — try to gather from NPU layout
+                shape = cpu_task.input_shapes[i] if i < len(cpu_task.input_shapes) else None
+                meta = self._gather_meta.get(inp_name)
+                if meta is not None:
+                    npu_data = self._tensor_np(inp_name, np.float16)
+                    if meta[0] == 'conv2d':
+                        _, N_c, H_o, W_o, N_a, M_p = meta
+                        arr = gather_conv2d_output(npu_data, N_c, H_o, W_o, N_a, M_p)
+                    elif meta[0] == 'pool':
+                        _, C_p, H_o, W_o, C_a = meta
+                        arr = gather_pool_output(npu_data, C_p, H_o, W_o, C_a)
+                    elif meta[0] == 'matmul':
+                        _, M, N, N_al, Mp, C2 = meta
+                        out_data = self._tensor_np(inp_name, np.float32)
+                        arr = _gather_from_feature(out_data, M, N, N_al, Mp, C2)
+                    elif meta[0] == 'ew':
+                        _, H, C, C_al, H_al, C2 = meta
+                        arr = gather_elementwise(npu_data, H, C, H_al)
+                    else:
+                        arr = npu_data.astype(np.float32)
+                    cpu_inputs.append(arr)
+                elif shape is not None:
+                    total_elems = 1
+                    for d in shape:
+                        total_elems *= d
+                    raw = self._tensor_np(inp_name, np.float16)[:total_elems]
+                    cpu_inputs.append(raw.reshape(shape).astype(np.float32))
+                else:
+                    raw = self._tensor_np(inp_name, np.float16)
+                    cpu_inputs.append(raw.astype(np.float32))
+        return cpu_inputs
 
-                # Execute CPU op
-                cpu_fn = CPU_OPS[cpu_task.cpu_op]
-                cpu_results = cpu_fn(cpu_inputs, cpu_task.op_params)
-
-                # Scatter results back (or store as output)
-                for j, out_name in enumerate(out_names):
-                    result = cpu_results[j] if j < len(cpu_results) else cpu_results[0]
-                    if out_name in self._output_names:
-                        outputs[out_name] = result.astype(np.float32) if result.dtype != np.float32 else result
-                    if out_name in self.tensor_offsets:
-                        # Write back to DMA buffer for downstream NPU tasks
-                        buf = self._tensor_np(out_name, np.float16)
-                        result_fp16 = result.astype(np.float16) if result.dtype != np.float16 else result
-                        buf[:result_fp16.size] = result_fp16.ravel()
-
-        total_ms = (time.time() - start) * 1000
-        self._trace_log('DONE', f"inference done  {total_ms:.1f}ms")
-
-        return outputs
+    def _scatter_cpu_outputs(self, cpu_task, out_names, cpu_results, outputs):
+        """Scatter CPU task results back to DMA buffer and/or outputs dict."""
+        for j, out_name in enumerate(out_names):
+            result = cpu_results[j] if j < len(cpu_results) else cpu_results[0]
+            # Store in outputs dict if it's a graph output
+            if out_name in self._output_names:
+                outputs[out_name] = result.astype(np.float32) if result.dtype != np.float32 else result
+            # Also store if it's a CPU-to-CPU intermediate
+            elif out_name not in outputs:
+                outputs[out_name] = result.astype(np.float32) if result.dtype != np.float32 else result
+            # Write back to DMA buffer for downstream NPU tasks using proper layout
+            if out_name in self.tensor_offsets:
+                result_fp16 = result.astype(np.float16) if result.dtype != np.float16 else result
+                meta = self._cpu_scatter_meta.get(out_name)
+                if meta is not None:
+                    buf = self._tensor_np(out_name, np.float16)
+                    if meta[0] == 'matmul':
+                        _, M, K, K_al, Mp = meta
+                        _scatter_to_feature(buf, result_fp16, M, K, K_al, Mp, 8)
+                    elif meta[0] == 'ew':
+                        _, H, C, H_al = meta
+                        scatter_elementwise(buf, result_fp16, H, C, H_al)
+                else:
+                    # Fallback: flat FP16 write (for graph outputs or CPU-to-CPU)
+                    buf = self._tensor_np(out_name, np.float16)
+                    buf[:result_fp16.size] = result_fp16.ravel()
 
     # ------------------------------------------------------------------
     # Tensor access helpers

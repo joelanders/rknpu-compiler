@@ -350,27 +350,22 @@ class TestConvMode0Residual:
         atol = conv2d_atol(C, 1, 1) + 1.0
         assert_close(npu_out, ref, f"residual C={C} N={N}", atol=atol)
 
-    def test_residual_register_values(self):
-        """Verify residual conv uses hardware EW pipeline."""
+    def test_residual_is_separate_ew_task(self):
+        """A conv residual is lowered to conv + standalone EW Add.
+
+        The DPU's fused residual reader (ERDMA) reads its operand as
+        16-channel atoms, while conv outputs are 8-channel surfaces, so the
+        fused path read residuals from earlier layers with the wrong layout.
+        """
         graph = conv2d_graph(
             H=8, W=8, C=32, N=16, kH=1, kW=1, stride=1, bias=True, residual=True, relu=True)
         npu_graph = lower_graph(graph)
+        kinds = [type(t).__name__ for t in npu_graph.tasks]
+        assert kinds == ['AbstractConv2DTask', 'AbstractElementwiseTask'], kinds
+        assert not npu_graph.tasks[0].has_residual
         plan = build_plan(npu_graph)
-
-        assert len(plan.tasks) >= 1
         reg_map = _extract_regcmd_map(plan.tasks[0])
-
-        # DPU_EW_CFG should be 0x108202C0 (EW add pipeline active)
-        assert reg_map.get(0x4070) == 0x108202C0, (
-            f"DPU_EW_CFG: {reg_map.get(0x4070):#010x}, expected 0x108202c0 (EW add)")
-
-        # RDMA_5034 should be 0x40000008 (bias + EW enabled)
-        assert reg_map.get(0x5034) == 0x40000008, (
-            f"RDMA_5034: {reg_map.get(0x5034):#010x}, expected 0x40000008 (bias+EW)")
-
-        # Task should use 130-regcmd template (has bias + EW)
-        assert len(plan.tasks[0].regcmds) == 130, (
-            f"Expected 130 regcmds, got {len(plan.tasks[0].regcmds)}")
+        assert reg_map.get(0x5034) == 0x01, "conv task must not enable ERDMA"
 
     def test_residual_does_not_regress_bias(self):
         """Verify bias-only path still produces correct results."""

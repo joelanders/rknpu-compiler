@@ -273,7 +273,7 @@ class TestSmolVLMMlpShard:
         assert matmul_ops[1].N == 384   # mlp_dim → hidden
 
     def test_mlp_shard_cpu_ops(self):
-        """MLP shard should have LayerNorm as CPU fallback (no other CPU ops)."""
+        """MLP shard LayerNorm decomposes to NPU tasks + CPU tiling helpers."""
         model = create_mlp_shard_onnx(hidden=384, mlp_dim=1536)
 
         matcher = PatternMatcher()
@@ -286,8 +286,10 @@ class TestSmolVLMMlpShard:
 
         cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
         cpu_ops = {t.cpu_op for t in cpu_tasks}
-        assert cpu_ops == {'layer_norm'}, \
-            f"MLP shard should only have layer_norm CPU task, got {cpu_ops}"
+        # LayerNorm with 32-aligned K decomposes to NPU matmul/EW tasks
+        # plus CPU helpers for channel broadcast tiling and rsqrt
+        assert cpu_ops == {'rsqrt_tile', 'tile_channel_broadcast'}, \
+            f"MLP shard should have LayerNorm CPU helpers, got {cpu_ops}"
 
 
 class TestSmolVLMAttnShard:
@@ -319,7 +321,7 @@ class TestSmolVLMAttnShard:
         assert 'LayerNormOp' in op_types, f"Expected LayerNormOp in {op_types}"
 
     def test_attn_shard_has_cpu_tasks(self):
-        """Attn shard should have CPU tasks (LayerNorm, Split, Softmax, Transpose)."""
+        """Attn shard should have CPU tasks (LayerNorm helpers, Split, Softmax, Transpose)."""
         model = create_attn_shard_onnx(hidden=384, num_heads=6)
 
         matcher = PatternMatcher()
@@ -332,7 +334,9 @@ class TestSmolVLMAttnShard:
 
         cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
         cpu_ops = {t.cpu_op for t in cpu_tasks}
-        assert 'layer_norm' in cpu_ops, f"Expected layer_norm CPU task, got {cpu_ops}"
+        # LayerNorm decomposes to NPU tasks + CPU helpers (rsqrt_tile, tile_channel_broadcast)
+        assert 'rsqrt_tile' in cpu_ops, f"Expected rsqrt_tile CPU task, got {cpu_ops}"
+        assert 'tile_channel_broadcast' in cpu_ops, f"Expected tile_channel_broadcast CPU task, got {cpu_ops}"
         assert 'softmax' in cpu_ops, f"Expected softmax CPU task, got {cpu_ops}"
         assert 'split' in cpu_ops, f"Expected split CPU task, got {cpu_ops}"
         assert 'transpose' in cpu_ops, f"Expected transpose CPU task, got {cpu_ops}"
@@ -365,7 +369,8 @@ class TestSmolVLMAttnShard:
         # Verify CPU ops include expected types
         cpu_ops = {t.cpu_op for t in cpu_tasks}
         assert 'softmax' in cpu_ops, f"Expected softmax CPU task, got {cpu_ops}"
-        assert 'layer_norm' in cpu_ops, f"Expected layer_norm CPU task, got {cpu_ops}"
+        # LayerNorm decomposes to NPU tasks + CPU helpers
+        assert 'rsqrt_tile' in cpu_ops, f"Expected rsqrt_tile CPU task, got {cpu_ops}"
 
         # The task ordering should interleave HW and CPU (needed for segmented execution)
         task_types = []

@@ -326,6 +326,35 @@ def _cpu_split(inputs, params):
     return list(np.split(inputs[0], indices, axis=axis))
 
 
+def _cpu_tile_channel_broadcast(inputs, params):
+    """Tile [M, C_small] → [M, K] by repeating columns.
+
+    Used by LayerNorm decomposition to broadcast mean/inv_std from
+    [M, 16] to [M, K] before NPU elementwise ops.
+    """
+    x = inputs[0]  # [M, C_small] in float32
+    K = params['K']
+    C_small = x.shape[1]
+    repeats = (K + C_small - 1) // C_small
+    result = np.tile(x, (1, repeats))[:, :K]
+    return [result.astype(np.float16)]
+
+
+def _cpu_rsqrt_tile(inputs, params):
+    """Compute 1/sqrt(x + eps) then tile [M, C_small] → [M, K].
+
+    Used by LayerNorm decomposition: variance [M, 16] → inv_std [M, K].
+    """
+    x = inputs[0].astype(np.float32)  # [M, C_small] variance values
+    eps = float(params.get('eps', 1e-5))
+    K = params['K']
+    inv_std = np.reciprocal(np.sqrt(x + eps))  # [M, C_small]
+    C_small = inv_std.shape[1]
+    repeats = (K + C_small - 1) // C_small
+    result = np.tile(inv_std, (1, repeats))[:, :K]
+    return [result.astype(np.float16)]
+
+
 def _cpu_layer_norm(inputs, params):
     """LayerNorm: (x - mean) / sqrt(var + eps) * weight + bias."""
     x = inputs[0].astype(np.float32)
@@ -378,4 +407,6 @@ CPU_OPS = {
     'split': _cpu_split,
     'layer_norm': _cpu_layer_norm,
     'sigmoid': _cpu_sigmoid,
+    'tile_channel_broadcast': _cpu_tile_channel_broadcast,
+    'rsqrt_tile': _cpu_rsqrt_tile,
 }

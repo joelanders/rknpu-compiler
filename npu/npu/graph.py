@@ -30,6 +30,7 @@ class NpuGraph:
     tensors: dict[str, TensorHandle] = field(default_factory=dict)
     inputs: set[str] = field(default_factory=set)
     outputs: set[str] = field(default_factory=set)
+    derived_weights: dict = field(default_factory=dict)  # name → numpy array or derivation spec
 
     def add_task(self, task: AbstractTask) -> None:
         """Add a task to the graph.

@@ -719,11 +719,34 @@ class RegCmdGenerator:
         if op_type not in ('add', 'mul'):
             raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'Add' or 'Mul'")
 
-        # Generate register commands
-        def fill(ops):
-            gen_ew_op(ops, op_type, cube_w, cube_h, cube_c,
-                      src_a_dma, src_b_dma, dst_dma, surf_stride)
-        return _emit_task(REGCMD_COUNT_EW, 'ew', fill)
+        relu = getattr(task, 'relu', False)
+        clip_max = getattr(task, 'clip_max', 0.0)
+
+        def emit(cw, ch, cc, off_a, off_b, off_d):
+            def fill(ops):
+                gen_ew_op(ops, op_type, cw, ch, cc,
+                          src_a_dma + off_a, src_b_dma + off_b, dst_dma + off_d,
+                          surf_stride,
+                          relu=relu, clip_max=clip_max)
+            return _emit_task(REGCMD_COUNT_EW, 'ew', fill)
+
+        # The M dimension lands in a 13-bit cube field (channel in the
+        # transposed form, height otherwise), so M_pad > 8192 is split into
+        # several tasks.  EW is position-independent, so each chunk only has
+        # to cover its own byte range of A, B and the output.
+        MAX_M = 8184  # multiple of 8, below the 13-bit limit
+        if M_pad <= MAX_M:
+            return emit(cube_w, cube_h, cube_c, 0, 0, 0)
+        # A contiguous run of 16-byte atoms, each chunk a single 8-channel
+        # surface, so no surface stride is involved (a partial-height cube
+        # does not honour the full-height surface stride).
+        tasks = []
+        n_atoms = (C_aligned // C2) * M_pad
+        for a0 in range(0, n_atoms, MAX_M):
+            na = min(MAX_M, n_atoms - a0)
+            off = a0 * C2 * 2
+            tasks.append(emit(0, na - 1, C2 - 1, off, off, off))
+        return tasks
 
     def generate_softmax_prototype(
         self,

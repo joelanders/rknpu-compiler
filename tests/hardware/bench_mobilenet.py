@@ -269,6 +269,7 @@ def load_mobilenetv2(max_ops=None):
         op_graph.set_outputs(["output"])
 
     op_graph.set_inputs(input_names)
+    load_mobilenetv2.tensor_map = tensor_map   # ONNX name -> IR tensor (for debugging)
 
     return op_graph, weights_dict
 

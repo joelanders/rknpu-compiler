@@ -8,6 +8,7 @@ and bias/residual RDMA blocks.
 
 import math
 
+import struct as _struct
 import numpy as np
 
 from ..hardware import (
@@ -366,8 +367,13 @@ def gen_ew_op(
     src_b_dma: int,
     dst_dma: int,
     surf_stride: int,
+    relu: bool = False,
+    clip_max: float = 0.0,
 ) -> None:
     """Generate 73 register commands for DPU+DPU_RDMA elementwise operation.
+
+    relu / clip_max apply ReLU or Clip(0, clip_max) after the EW operation
+    (EW_RELU_BYPASS / EW_RELUX_EN in DPU_EW_CFG).
 
     Parameters
     ----------
@@ -425,10 +431,17 @@ def gen_ew_op(
     ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP); i += 1
 
     # EW — ACTIVE
-    ops[i] = npuop(OP_REG_DPU, cfg['ew_cfg'], DPU_EW_CFG); i += 1
+    ew_cfg = cfg['ew_cfg']
+    relux_cmp = 0
+    if relu or clip_max > 0:
+        ew_cfg &= ~(1 << 9)                     # EW_RELU_BYPASS = 0
+    if clip_max > 0:
+        ew_cfg |= 1 << 10                       # EW_RELUX_EN
+        relux_cmp = _struct.unpack('<I', _struct.pack('<f', clip_max))[0]
+    ops[i] = npuop(OP_REG_DPU, ew_cfg, DPU_EW_CFG); i += 1
     ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET); i += 1
     ops[i] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE); i += 1
-    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP); i += 1
+    ops[i] = npuop(OP_REG_DPU, relux_cmp, DPU_EW_RELUX_CMP); i += 1
 
     # Output conversion
     ops[i] = npuop(OP_REG_DPU, 0, DPU_OUT_CVT_OFFSET); i += 1

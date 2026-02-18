@@ -441,21 +441,205 @@ class LayerNormOp(Op):
             inputs.append(self.bias)
         Op.__init__(self, self.name, inputs, [self.output])
 
-    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        """Lower to AbstractCpuTask (CPU fallback for LayerNorm)."""
-        from npu.npu.abstract import AbstractCpuTask
-        inputs_shapes = [self.input.shape]
-        if self.weight is not None:
-            inputs_shapes.append(self.weight.shape)
-        if self.bias is not None:
-            inputs_shapes.append(self.bias.shape)
-        return AbstractCpuTask(
-            op_name=self.name,
-            cpu_op='layer_norm',
-            op_params={'eps': self.eps, 'normalized_shape': list(self.normalized_shape)},
-            input_shapes=inputs_shapes,
-            output_shapes=[self.output.shape],
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        """Lower LayerNorm to NPU task decomposition.
+
+        For 2D input [M, K] with weight and bias, decomposes into:
+          1. MatMul: neg_mean = x @ W_neg_mean   (W_neg_mean = -1/K)
+          2. CPU:    tile neg_mean [M,16] → [M,K]
+          3. EW Add: centered = x + neg_mean_tiled (= x - mean)
+          4. EW Mul: sq = centered * centered
+          5. MatMul: var = sq @ W_pos_mean         (W_pos_mean = 1/K)
+          6. CPU:    rsqrt_tile(var) [M,16] → [M,K]
+          7. EW Mul: normed = centered * inv_std_tiled
+          8. EW Mul: scaled = normed * weight_tiled (pre-tiled constant)
+          9. EW Add: output = scaled + bias_tiled   (pre-tiled constant)
+
+        Falls back to CPU for non-2D inputs or missing weight/bias.
+        """
+        import numpy as np
+        from npu.npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+                                       AbstractCpuTask)
+        from npu.npu.alignment import pad_m as _pad_m, align_up as _align_up
+
+        # Fall back to CPU for non-2D, missing weight/bias, or K not 32-aligned
+        # (K must be 32-aligned so matmul and EW ops use the same buffer layout)
+        can_decompose = (
+            len(self.input.shape) == 2
+            and self.weight is not None
+            and self.bias is not None
+            and self.input.shape[1] % 32 == 0
         )
+        # Also check if M needs matmul tiling. When M is large (>~200),
+        # the matmul reduction tiles become tiny and the tiling overhead
+        # exceeds the CPU LayerNorm cost. Fall back to CPU in that case.
+        if can_decompose:
+            M_check = self.input.shape[0]
+            K_check = self.input.shape[1]
+            Mp_check = _pad_m(M_check)
+            K_eff_check = _align_up(K_check, 32)
+            from npu.npu.regcmd_gen import compute_m_tile
+            m_tile_check = compute_m_tile(K_eff_check, Mp_check)
+            if Mp_check + 1 > 1023 or M_check > m_tile_check:
+                can_decompose = False
+        if not can_decompose:
+            inputs_shapes = [self.input.shape]
+            if self.weight is not None:
+                inputs_shapes.append(self.weight.shape)
+            if self.bias is not None:
+                inputs_shapes.append(self.bias.shape)
+            return AbstractCpuTask(
+                op_name=self.name,
+                cpu_op='layer_norm',
+                op_params={'eps': self.eps, 'normalized_shape': list(self.normalized_shape)},
+                input_shapes=inputs_shapes,
+                output_shapes=[self.output.shape],
+            )
+
+        M, K = self.input.shape
+        N_reduce = 16  # Reduction output channels (matches matmul N alignment)
+        pfx = self.name
+
+        # --- Create intermediate IR tensors ---
+        neg_mean_t = Tensor(f"{pfx}_neg_mean", (M, N_reduce), "float16")
+        neg_mean_tiled_t = Tensor(f"{pfx}_neg_mean_tiled", (M, K), "float16")
+        centered_t = Tensor(f"{pfx}_centered", (M, K), "float16")
+        sq_t = Tensor(f"{pfx}_sq", (M, K), "float16")
+        var_t = Tensor(f"{pfx}_var", (M, N_reduce), "float16")
+        inv_std_tiled_t = Tensor(f"{pfx}_inv_std_tiled", (M, K), "float16")
+        normed_t = Tensor(f"{pfx}_normed", (M, K), "float16")
+        scaled_t = Tensor(f"{pfx}_scaled", (M, K), "float16")
+
+        # --- Create constant weight tensors ---
+        w_neg_mean_t = Tensor(f"{pfx}_w_neg_mean", (K, N_reduce), "float16")
+        w_pos_mean_t = Tensor(f"{pfx}_w_pos_mean", (K, N_reduce), "float16")
+        weight_tiled_t = Tensor(f"{pfx}_weight_tiled", (M, K), "float16")
+        bias_tiled_t = Tensor(f"{pfx}_bias_tiled", (M, K), "float16")
+
+        # --- Store derived weight data/specs on the lowering context ---
+        if hasattr(ctx, 'npu_graph'):
+            npu_graph = ctx.npu_graph
+            # Constants computed from K alone
+            npu_graph.derived_weights[w_neg_mean_t.name] = np.full(
+                (K, N_reduce), -1.0 / K, dtype=np.float16)
+            npu_graph.derived_weights[w_pos_mean_t.name] = np.full(
+                (K, N_reduce), 1.0 / K, dtype=np.float16)
+            # Row-broadcast specs: tile gamma/beta [K] → [M, K]
+            npu_graph.derived_weights[weight_tiled_t.name] = {
+                'source': self.weight.name, 'op': 'row_broadcast', 'M': M, 'K': K,
+            }
+            npu_graph.derived_weights[bias_tiled_t.name] = {
+                'source': self.bias.name, 'op': 'row_broadcast', 'M': M, 'K': K,
+            }
+
+        # --- M-tiling helper for matmul tasks ---
+        def _make_matmul_tiles(name, M_full, K_mm, N_mm, ir_inputs, ir_outputs):
+            """Create M-tiled matmul tasks if needed."""
+            MAX_M_REG = 1020  # largest multiple of 4 where pad_m(M)+1 <= 1023
+            from npu.npu.regcmd_gen import compute_m_tile
+            K_eff = _align_up(K_mm, 32)
+            Mp = _pad_m(M_full)
+            m_tile_cbuf = compute_m_tile(K_eff, Mp)
+            MAX_M_EFF = min(MAX_M_REG, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M_REG
+            needs_tiling = Mp + 1 > 1023 or M_full > m_tile_cbuf
+
+            if not needs_tiling:
+                t = AbstractMatmulTask(op_name=name, M=M_full, K=K_mm, N=N_mm)
+                t._ir_inputs = list(ir_inputs)
+                t._ir_outputs = list(ir_outputs)
+                return [t]
+
+            tiles = []
+            m_off = 0
+            idx = 0
+            while m_off < M_full:
+                tile_m = min(MAX_M_EFF, M_full - m_off)
+                t = AbstractMatmulTask(
+                    op_name=f"{name}_mtile{idx}",
+                    M=M_full, K=K_mm, N=N_mm,
+                    M_tile=tile_m, is_mtile=True, m_offset=m_off,
+                    output_fp16=True,
+                )
+                t._ir_inputs = list(ir_inputs)
+                t._ir_outputs = list(ir_outputs)
+                tiles.append(t)
+                m_off += tile_m
+                idx += 1
+            return tiles
+
+        # --- Build task list ---
+        tasks = []
+
+        # Task 1: neg_mean = x @ W_neg_mean (M-tiled if needed)
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_matmul_neg_mean", M, K, N_reduce,
+            [self.input, w_neg_mean_t], [neg_mean_t]))
+
+        # Task 2 (CPU): tile neg_mean [M,16] → [M,K]
+        t2 = AbstractCpuTask(
+            op_name=f"{pfx}_tile_neg_mean",
+            cpu_op='tile_channel_broadcast',
+            op_params={'K': K},
+            input_shapes=[(M, N_reduce)],
+            output_shapes=[(M, K)],
+        )
+        t2._ir_inputs = [neg_mean_t]
+        t2._ir_outputs = [neg_mean_tiled_t]
+        tasks.append(t2)
+
+        # Task 3: centered = x + neg_mean_tiled
+        t3 = AbstractElementwiseTask(
+            op_name=f"{pfx}_center", op_type="Add", n_inputs=2, shape=(M, K))
+        t3._ir_inputs = [self.input, neg_mean_tiled_t]
+        t3._ir_outputs = [centered_t]
+        tasks.append(t3)
+
+        # Task 4: sq = centered * centered
+        t4 = AbstractElementwiseTask(
+            op_name=f"{pfx}_square", op_type="Mul", n_inputs=2, shape=(M, K))
+        t4._ir_inputs = [centered_t, centered_t]
+        t4._ir_outputs = [sq_t]
+        tasks.append(t4)
+
+        # Task 5: var = sq @ W_pos_mean (M-tiled if needed)
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_matmul_var", M, K, N_reduce,
+            [sq_t, w_pos_mean_t], [var_t]))
+
+        # Task 6 (CPU): rsqrt(var + eps) then tile [M,16] → [M,K]
+        t6 = AbstractCpuTask(
+            op_name=f"{pfx}_rsqrt_tile",
+            cpu_op='rsqrt_tile',
+            op_params={'eps': self.eps, 'K': K},
+            input_shapes=[(M, N_reduce)],
+            output_shapes=[(M, K)],
+        )
+        t6._ir_inputs = [var_t]
+        t6._ir_outputs = [inv_std_tiled_t]
+        tasks.append(t6)
+
+        # Task 7: normed = centered * inv_std_tiled
+        t7 = AbstractElementwiseTask(
+            op_name=f"{pfx}_norm_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t7._ir_inputs = [centered_t, inv_std_tiled_t]
+        t7._ir_outputs = [normed_t]
+        tasks.append(t7)
+
+        # Task 8: scaled = normed * weight_tiled
+        t8 = AbstractElementwiseTask(
+            op_name=f"{pfx}_scale_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t8._ir_inputs = [normed_t, weight_tiled_t]
+        t8._ir_outputs = [scaled_t]
+        tasks.append(t8)
+
+        # Task 9: output = scaled + bias_tiled
+        t9 = AbstractElementwiseTask(
+            op_name=f"{pfx}_bias_add", op_type="Add", n_inputs=2, shape=(M, K))
+        t9._ir_inputs = [scaled_t, bias_tiled_t]
+        t9._ir_outputs = [self.output]
+        tasks.append(t9)
+
+        return tasks
 
 
 @dataclass
@@ -558,6 +742,74 @@ class CastOp(Op):
 # Convolution Operations (Future)
 # =============================================================================
 
+def _residual_task(op, H_out: int, W_out: int, N: int):
+    """Residual add as its own elementwise task, in place on the conv output.
+
+    The DPU's fused residual path (ERDMA) reads its operand as 16-channel
+    32-byte atoms, while conv outputs are written as 8-channel surfaces, so a
+    fused residual coming from an earlier layer is read with the wrong
+    layout.  The standalone EW Add reads the 8-channel layout correctly.
+    """
+    from npu.npu.abstract import AbstractElementwiseTask
+    from npu.npu.alignment import align_up, pad_m
+    t = AbstractElementwiseTask(
+        op_name=f"{op.name}_residual",
+        op_type="Add",
+        n_inputs=2,
+        shape=(H_out * W_out, N),
+    )
+    t._ir_inputs = [op.output, op.residual]
+    t._ir_outputs = [op.output]
+    t.conv_residual_meta = (N, H_out, W_out, align_up(N, 16), pad_m(H_out * W_out))
+    return t
+
+
+def _dw_bias_task(op, ctx, H_out: int, W_out: int, C: int,
+                  clip_max: float):
+    """Depthwise bias (+ activation) as a separate EW Add.
+
+    In depthwise mode the DPU's per-channel operand readers (BS/BRDMA and
+    BN/NRDMA alike) give channel c the value at index 32*(c//32) + c%16, so
+    channels 16..31 of every 32-channel group get the bias of channels
+    0..15.  The EW Add reads a full [H_out*W_out, C] bias tensor instead,
+    and applies the activation after the add.
+    """
+    from npu.npu.abstract import AbstractElementwiseTask
+    from npu.ir.tensors import Tensor as _Tensor
+    M = H_out * W_out
+    bias_full = _Tensor(f"{op.name}_bias_full", (M, C), "float16")
+    ctx.npu_graph.derived_weights[bias_full.name] = {
+        'source': op.bias.name, 'op': 'row_broadcast', 'M': M, 'K': C,
+    }
+    t = AbstractElementwiseTask(
+        op_name=f"{op.name}_bias", op_type="Add", n_inputs=2, shape=(M, C))
+    t._ir_inputs = [op.output, bias_full]
+    t._ir_outputs = [op.output]
+    t.relu = bool(op.relu or clip_max > 0)
+    t.clip_max = clip_max
+    return t
+
+
+def _with_residual(op, compute_task, tasks, ctx=None, clip_max=0.0):
+    """Finish a mode-0 lowering: wire tensors, split off DW bias and residual."""
+    for t in tasks:
+        if not hasattr(t, '_ir_inputs'):
+            op._attach_ir_tensors(t)
+    tasks = list(tasks)
+    if getattr(compute_task, 'is_depthwise', False) and op.bias is not None:
+        for t in tasks:
+            t.has_bias = False
+            t.relu = False
+            t.clip_max = 0.0
+            t._ir_inputs = [op.input, op.weight]
+        tasks.append(_dw_bias_task(op, ctx, compute_task.H_out,
+                                   compute_task.W_out, compute_task.N, clip_max))
+    if op.residual is not None:
+        tasks.append(_residual_task(op, compute_task.H_out,
+                                    compute_task.W_out, compute_task.N))
+    return tasks if len(tasks) > 1 else tasks[0]
+
+
 @dataclass
 class Conv2DOp(Op):
     """2D Convolution operation.
@@ -629,8 +881,6 @@ class Conv2DOp(Op):
         task._ir_inputs = [self.input, self.weight]
         if self.bias is not None:
             task._ir_inputs.append(self.bias)
-        if self.residual is not None:
-            task._ir_inputs.append(self.residual)
         task._ir_outputs = [self.output]
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
@@ -685,7 +935,7 @@ class Conv2DOp(Op):
                 pad_right=pad_right,
                 relu=self.relu,
                 has_bias=self.bias is not None,
-                has_residual=self.residual is not None,
+                has_residual=False,
                 clip_max=clip_max,
                 is_depthwise=is_depthwise,
             )
@@ -703,13 +953,13 @@ class Conv2DOp(Op):
                         pad_left=pad_left, pad_right=pad_right,
                         relu=self.relu,
                         has_bias=self.bias is not None,
-                        has_residual=self.residual is not None,
+                        has_residual=False,
                         clip_max=clip_max,
                         mode3_n_idx=n_idx,
                     )
                     self._attach_ir_tensors(task)
                     tasks.append(task)
-                return tasks
+                return _with_residual(self, compute_task, tasks, ctx, clip_max)
 
             # Check if M-tiling needed.
             # Non-DW: feature_grains 10-bit limit (Mp + 1 <= 1023) OR
@@ -768,7 +1018,7 @@ class Conv2DOp(Op):
                         self._attach_ir_tensors(tile)
                         tasks.append(tile)
                         c += C_tile
-                    return tasks
+                    return _with_residual(self, compute_task, tasks, ctx, clip_max)
 
                 # No channel tiling needed — check M-tiling
                 fd_per_row = W * C_al32 * 2  # bytes per input row as buffered (C padded to 32)
@@ -846,7 +1096,7 @@ class Conv2DOp(Op):
                         pad_left=pad_left, pad_right=pad_right,
                         relu=self.relu,
                         has_bias=self.bias is not None,
-                        has_residual=self.residual is not None,
+                        has_residual=False,
                         clip_max=clip_max,
                         is_depthwise=is_depthwise,
                         is_mtile=True,
@@ -856,10 +1106,11 @@ class Conv2DOp(Op):
                     self._attach_ir_tensors(tile)
                     tasks.append(tile)
                     h += h_tile
-                return tasks
+                return _with_residual(self, compute_task, tasks, ctx, clip_max)
 
-            # Mode 0 handles bias+residual in DPU pipeline — no separate EW task
-            return compute_task
+            # Bias and activation run in the conv's DPU pipeline; a residual add
+            # becomes a separate EW task (see _residual_task).
+            return _with_residual(self, compute_task, [compute_task], ctx, clip_max)
         else:
             # Mode 6: legacy direct spatial convolution (C <= 32, no padding)
             compute_task = AbstractConv2DTask(

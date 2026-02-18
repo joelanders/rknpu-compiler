@@ -303,7 +303,12 @@ class ExecPlanBuilder:
         conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
         software_residual_map = {}  # output_name → residual_input_name (for graph-level inputs)
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
-            if isinstance(abstract_task, AbstractConv2DTask) and abstract_task.has_residual:
+            res_meta = getattr(abstract_task, 'conv_residual_meta', None)
+            if res_meta is not None:
+                res_name = abstract_task.inputs[1].name
+                conv2d_residual_meta[res_name] = res_meta
+                software_residual_map[abstract_task.outputs[0].name] = res_name
+            elif isinstance(abstract_task, AbstractConv2DTask) and abstract_task.has_residual:
                 t = abstract_task
                 residual_idx = 3 if t.has_bias else 2
                 if len(t.inputs) > residual_idx:

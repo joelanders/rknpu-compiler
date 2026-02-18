@@ -264,7 +264,12 @@ class AbstractElementwiseTask(AbstractTask):
             size = C_aligned * M_padded * 2  # FP16
 
             for tensor in self.inputs + self.outputs:
-                if tensor.shape == self.shape:
+                # A conv-shaped [H_out, W_out, N] tensor has the same
+                # [C_al/8, Mp, 1, 8] layout as [H_out * W_out, N].
+                if (tensor.shape == self.shape or
+                        (len(tensor.shape) == 3 and
+                         tensor.shape[0] * tensor.shape[1] == H and
+                         tensor.shape[2] == C)):
                     _ensure_min_size(tensor, size)
 
     @property

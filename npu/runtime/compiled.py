@@ -214,6 +214,10 @@ class CompiledModel:
         # Classify tensors
         self._weight_names = plan.metadata.get('weight_tensors', set())
         self._matmul_outputs = plan.metadata.get('matmul_outputs', set())
+        # Include derived weight names (from LayerNorm decomposition etc.)
+        # so they're excluded from activation scatter.
+        derived_weight_names = set(getattr(npu_graph, 'derived_weights', {}).keys())
+        self._weight_names = self._weight_names | derived_weight_names
         self._input_names = [t.name for t in plan.inputs]
         self._output_names = [t.name for t in plan.outputs]
         self._activation_names = [
@@ -420,9 +424,51 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 8. Pack weights into tensor buffer
         # ------------------------------------------------------------------
+
+        # 8a. Process derived weights from LayerNorm/etc decompositions
+        derived_weights = getattr(npu_graph, 'derived_weights', {})
+        for dname, spec in derived_weights.items():
+            if dname not in self.tensor_offsets:
+                continue
+            if isinstance(spec, np.ndarray):
+                # Direct constant (e.g., W_neg_mean, W_pos_mean)
+                weights[dname] = spec
+            elif isinstance(spec, dict) and spec.get('op') == 'row_broadcast':
+                # Row-broadcast: tile [K] → [M, K]
+                source_name = spec['source']
+                M_bcast = spec['M']
+                K_bcast = spec['K']
+                if source_name in weights:
+                    src = weights[source_name].astype(np.float16).ravel()[:K_bcast]
+                    weights[dname] = np.tile(src.reshape(1, -1), (M_bcast, 1))
+
+        # 8b. Identify feature-layout weights (EW operands, not matmul/conv weights)
+        # These need scatter_feature packing instead of pack_weights_fp16.
+        feature_weight_names = set()
+        for dname, spec in derived_weights.items():
+            if isinstance(spec, dict) and spec.get('op') == 'row_broadcast':
+                feature_weight_names.add(dname)
+
         for wname, wdata in weights.items():
             if wname not in self.tensor_offsets:
                 continue  # Skip weights not used in the plan (e.g., pre-broadcast originals)
+
+            if wname in feature_weight_names:
+                # Feature-layout weight: scatter as [G, Mp, 8] FP16
+                wdata_fp16 = wdata.astype(np.float16) if wdata.dtype != np.float16 else wdata
+                M_fw, K_fw = wdata_fp16.shape
+                K_al_fw = _align_up(K_fw, 16)
+                Mp_fw = _pad_m(M_fw)
+                G_fw = K_al_fw // 8
+                buf = self._tensor_np(wname, np.float16)
+                if _HAS_NEON:
+                    result = scatter_feature_neon(wdata_fp16, M_fw, K_fw, G_fw, Mp_fw)
+                    np.copyto(buf[:result.size], result)
+                else:
+                    _scatter_to_feature(buf, wdata_fp16, M_fw, K_fw, K_al_fw, Mp_fw, 8)
+                self._trace_log('PACK', f"'{wname}'  feature weight {M_fw}x{K_fw}")
+                continue
+
             buf_view = self._tensor_buf_view(wname)
             info = self.tensor_infos[wname]
             desc = pack_weight(buf_view, wdata, wname,
@@ -525,7 +571,7 @@ class CompiledModel:
                 self._sigmoid_zero_regions.append((off, sz))
 
         # ------------------------------------------------------------------
-        # 10. Build CPU scatter metadata and detect CPU tasks
+        # 10. Build CPU scatter/gather metadata and detect CPU tasks
         # ------------------------------------------------------------------
         # For CPU outputs that feed downstream NPU tasks, we need to know
         # the correct tiled layout to scatter into.  Build a map from
@@ -553,6 +599,29 @@ class CompiledModel:
                     C_al = _align_up(C, 16)
                     Mp = _pad_m(H)
                     self._cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
+
+        # Build gather metadata for intermediate tensors consumed by CPU tasks.
+        # _gather_meta only covers graph outputs; this covers NPU-produced
+        # intermediates that CPU tasks need to read from DMA.
+        self._cpu_gather_meta = {}  # name → (type, ...)
+        for abstract_task in npu_graph.tasks:
+            if isinstance(abstract_task, AbstractCpuTask):
+                continue
+            for out_handle in abstract_task.outputs:
+                name = out_handle.name
+                if name in self._cpu_gather_meta or name in self._gather_meta:
+                    continue
+                shape = out_handle.shape
+                if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
+                    M_g, N_g = shape
+                    N_al = _align_up(N_g, 16)
+                    Mp_g = _pad_m(M_g)
+                    self._cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
+                elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
+                    H_g, C_g = shape
+                    C_al_g = _align_up(C_g, 16)
+                    Mp_g = _pad_m(H_g)
+                    self._cpu_gather_meta[name] = ('matmul', H_g, C_g, C_al_g, Mp_g, 8)
 
         self._cpu_tasks = plan.metadata.get('cpu_tasks', {})
         self._has_cpu_tasks = len(self._cpu_tasks) > 0
@@ -825,7 +894,7 @@ class CompiledModel:
             elif inp_name in self.tensor_offsets:
                 # Read from DMA buffer — try to gather from NPU layout
                 shape = cpu_task.input_shapes[i] if i < len(cpu_task.input_shapes) else None
-                meta = self._gather_meta.get(inp_name)
+                meta = self._gather_meta.get(inp_name) or self._cpu_gather_meta.get(inp_name)
                 if meta is not None:
                     npu_data = self._tensor_np(inp_name, np.float16)
                     if meta[0] == 'conv2d':

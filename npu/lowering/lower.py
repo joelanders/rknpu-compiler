@@ -88,6 +88,12 @@ class LoweringPass:
         # Mark graph inputs and outputs
         self._mark_inputs_outputs(op_graph, npu_graph, ctx)
 
+        # Mark derived weight tensors as graph inputs so the allocator
+        # protects them (their data is packed at compile time, not runtime).
+        for name in npu_graph.derived_weights:
+            if name in npu_graph.tensors:
+                npu_graph.inputs.add(name)
+
         return npu_graph
 
     def _handle_zero_cost_op(self, op, ctx: LoweringContext) -> None:

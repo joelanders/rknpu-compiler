@@ -1055,12 +1055,12 @@ class PatternMatcher:
         else:
             B = graph.get_tensor(b_name)
 
-        # Sigmoid on 2D (non-HWC) data: route to CPU fallback.
-        # The NPU sigmoid LUT expects spatial [C/8, H, W, 8] layout.
-        # For 2D linear data (e.g., after MatMul in MLP), use CPU sigmoid.
+        # Sigmoid on 2D data: route to NPU LUT hardware.
+        # SigmoidOp handles [M, N] by treating as H=M, W=1, C=N,
+        # using the same [C_al/8, Mp, 1, 8] layout as matmul and EW.
         if op_type == 'Sigmoid' and len(A.shape) == 2:
-            from npu.ir.ops import SigmoidCpuOp
-            return SigmoidCpuOp(
+            from npu.ir.ops import SigmoidOp
+            return SigmoidOp(
                 name=node.name,
                 input=A,
                 output=B,

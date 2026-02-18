@@ -64,13 +64,12 @@ def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
     np.copyto(buf_np[:tiled.size], np.ascontiguousarray(tiled).ravel())
 
 
-def scatter_elementwise(buf_np, data_fp16, H, C, H_al):
-    """Scatter [H, C] FP16 data into NPU transposed [H_al/8, 1, C, 8] layout."""
-    buf_np[:] = 0
-    h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-    idx = feature_index(H_al, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
-    buf_np[idx] = data_fp16.ravel()
+def scatter_elementwise(buf_np, data_fp16, H, C, C_al, Mp):
+    """Scatter [H, C] FP16 data into NPU matmul-style [C_al/8, Mp, 1, 8] layout."""
+    padded = np.zeros((Mp, C_al), dtype=np.float16)
+    padded[:H, :C] = data_fp16.reshape(H, C)
+    tiled = padded.reshape(Mp, C_al // 8, 8).transpose(1, 0, 2)
+    np.copyto(buf_np[:tiled.size], np.ascontiguousarray(tiled).ravel())
 
 
 # ---------------------------------------------------------------------------
@@ -102,12 +101,12 @@ def gather_pool_output(npu_data, C, H_out, W_out, C_al):
     return linear[:, :, :C].copy()
 
 
-def gather_elementwise(npu_data, H, C, H_al):
-    """Gather NPU transposed [H_al/8, 1, C, 8] layout into [H, C] float32."""
-    h_vals = np.arange(H, dtype=np.intp).reshape(H, 1)
-    c_vals = np.arange(C, dtype=np.intp).reshape(1, C)
-    idx = feature_index(H_al, 1, C, C2, h_vals + 1, 1, c_vals + 1).ravel()
-    return npu_data[idx].reshape(H, C).astype(np.float32)
+def gather_elementwise(npu_data, H, C, C_al, Mp):
+    """Gather NPU matmul-style [C_al/8, Mp, 1, 8] layout into [H, C] float32."""
+    G = C_al // 8
+    tiled = npu_data[:G * Mp * 8].reshape(G, Mp, 8)
+    linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(Mp, C_al)
+    return linear[:H, :C].astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

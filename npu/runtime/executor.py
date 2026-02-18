@@ -255,7 +255,7 @@ class Executor:
             self._trace('ALLOC', f"task_structs  {num_tasks}×{task_size}B  dma@0x{task_buf.dma_addr:x}")
 
             # Prepare and scatter input data
-            C2_out = 4
+            C2_out = 8  # FP16 output (output_fp16=True)
             from .weight_pack import pack_weight
 
             for input_info in plan.inputs:
@@ -279,9 +279,10 @@ class Executor:
                     self._trace('DMA →', f"'{name}'  scatter conv2d {H_in}×{W_in}×{C_in} FP16")
                 elif op_type == 'elementwise' or input_info.dtype == 'elementwise':
                     H, C = data.shape
-                    H_aligned = align_up(H, 8)
-                    inp = buf.as_np(np.float16, count=H_aligned * C)
-                    scatter_elementwise(inp, data, H, C, H_aligned)
+                    C_al = align_up(C, 16)
+                    M_pad = pad_m(H)
+                    inp = buf.as_np(np.float16, count=C_al * M_pad)
+                    scatter_elementwise(inp, data, H, C, C_al, M_pad)
                     self._trace('DMA →', f"'{name}'  scatter {H}×{C} FP16 (elementwise)")
                 elif len(data.shape) == 2:
                     M, K = data.shape
@@ -428,13 +429,14 @@ class Executor:
                 outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
             elif op_type == 'matmul' and len(output_info.shape) == 2:
                 M, N = output_info.shape
-                out = buf.as_np(np.float32, count=Mp * N_aligned)
+                out = buf.as_np(np.float16, count=Mp * N_aligned)
                 outputs[name] = _gather_from_feature(out, M, N, N_aligned, Mp, C2_out)
             elif op_type == 'elementwise':
                 H, C = output_info.shape
-                H_aligned = align_up(H, 8)
-                npu_data = buf.as_np(np.float16, count=H_aligned * C)
-                outputs[name] = gather_elementwise(npu_data, H, C, H_aligned)
+                C_al = align_up(C, 16)
+                M_pad = pad_m(H)
+                npu_data = buf.as_np(np.float16, count=C_al * M_pad)
+                outputs[name] = gather_elementwise(npu_data, H, C, C_al, M_pad)
             else:
                 outputs[name] = buf.as_np(dtype=np.float32)
 
@@ -500,7 +502,7 @@ class Executor:
         # 6. Gather output data (only graph outputs)
         matmul_outputs = plan.metadata.get('matmul_outputs', set())
         conv2d_output_meta = plan.metadata.get('conv2d_output_meta', {})
-        C2_out = 4  # FP32 output uses C2=4
+        C2_out = 8  # FP16 output uses C2=8
         outputs = {}
         for output_info in plan.outputs:
             name = output_info.name
@@ -520,12 +522,12 @@ class Executor:
                 N_al = align_up(N, 16)
 
                 if name in matmul_outputs:
-                    out = buf.as_np(np.float32, count=Mp_local * N_al)
+                    out = buf.as_np(np.float16, count=Mp_local * N_al)
                     outputs[name] = _gather_from_feature(out, M, N, N_al, Mp_local, C2_out)
                 else:
-                    H_al = align_up(M, 8)
-                    npu_data = buf.as_np(np.float16, count=H_al * N)
-                    outputs[name] = gather_elementwise(npu_data, M, N, H_al)
+                    C_al = align_up(N, 16)
+                    npu_data = buf.as_np(np.float16, count=C_al * Mp_local)
+                    outputs[name] = gather_elementwise(npu_data, M, N, C_al, Mp_local)
 
                 self._trace('DMA ←', f"'{name}'  gather {output_info.shape}  {buf.size}B")
             else:
@@ -586,9 +588,9 @@ class Executor:
             # 4. Zero output buffer before each tile submission
             if output_name in buffers:
                 output_buf = buffers[output_name]
-                output_buf.zero(mp * n_tile_aligned * 4)
+                output_buf.zero(mp * n_tile_aligned * 2)  # FP16
                 self.device.sync_to_device(output_buf)
-                self._trace('ZERO', f"'{output_name}'  zeroed tile output  {mp * n_tile_aligned * 4}B")
+                self._trace('ZERO', f"'{output_name}'  zeroed tile output  {mp * n_tile_aligned * 2}B")
 
             # 5. Submit this single task
             self._trace('SUBMIT', f"task_{task_idx}  N-tile  n_offset={n_offset}  n_tile={n_tile}  core_mask=0x{self.core_mask:x}")
@@ -601,7 +603,7 @@ class Executor:
                 output_buf = buffers[output_name]
                 self.device.sync_from_device(output_buf)
 
-                tile_out = output_buf.as_np(np.float32, count=mp * n_tile_aligned)
+                tile_out = output_buf.as_np(np.float16, count=mp * n_tile_aligned)
                 tile_gathered = _gather_from_feature(
                     tile_out, m_tile, n_tile, n_tile_aligned, mp, C2_out
                 )

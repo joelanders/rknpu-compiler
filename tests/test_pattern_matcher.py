@@ -9,8 +9,8 @@ from onnx import helper, numpy_helper
 from npu.onnx import PatternMatcher
 from npu.ir import (MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp,
                     SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                    WhereOp, EqualOp, LayerNormOp, PowOp, SqrtOp, SplitOp,
-                    SigmoidCpuOp)
+                    WhereOp, EqualOp, LayerNormOp, PowOp, SqrtOp, SplitOp)
+from npu.ir.ops import SigmoidOp
 
 
 def create_simple_matmul_onnx(M=1, K=128, N=256):
@@ -230,15 +230,15 @@ class TestPatternMatcher:
         assert op.is_binary
 
     def test_match_elementwise_unary(self):
-        """Test matching Sigmoid operation on 2D → SigmoidCpuOp."""
+        """Test matching Sigmoid operation on 2D → SigmoidOp (NPU LUT)."""
         onnx_model = create_elementwise_onnx('Sigmoid')
 
         matcher = PatternMatcher()
         graph = matcher.match(onnx_model)
 
         op = graph.ops[0]
-        # 2D Sigmoid routes to CPU fallback (NPU LUT needs HWC layout)
-        assert isinstance(op, SigmoidCpuOp)
+        # 2D Sigmoid routes to NPU LUT hardware
+        assert isinstance(op, SigmoidOp)
 
     def test_match_mlp(self):
         """Test matching 2-layer MLP."""
@@ -328,8 +328,8 @@ class TestPatternMatcher:
         assert isinstance(op_graph.ops[0], MatmulOp)
         assert isinstance(op_graph.ops[1], ElementwiseOp)
         assert op_graph.ops[1].op_type == 'Add'
-        # 2D Sigmoid routes to CPU fallback
-        assert isinstance(op_graph.ops[2], SigmoidCpuOp)
+        # 2D Sigmoid routes to NPU LUT hardware
+        assert isinstance(op_graph.ops[2], SigmoidOp)
 
 
     def test_match_conv2d(self):

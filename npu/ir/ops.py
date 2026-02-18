@@ -168,6 +168,7 @@ class MatmulOp(Op):
                     M_tile=M_tile,
                     is_mtile=True,
                     m_offset=m_offset,
+                    output_fp16=True,
                 )
                 tasks.append(task)
                 m_offset += M_tile
@@ -183,6 +184,7 @@ class MatmulOp(Op):
                 N_tile=None,
                 is_ntile=False,
                 n_offset=0,
+                output_fp16=True,
             )
             tasks = [compute_task]
         else:
@@ -206,6 +208,7 @@ class MatmulOp(Op):
                     N_tile=N_tile,
                     is_ntile=True,
                     n_offset=n_offset,
+                    output_fp16=True,
                 )
                 tasks.append(task)
 
@@ -866,14 +869,14 @@ class SigmoidOp(Op):
     Uses the DPU's lookup table to compute sigmoid in hardware.
     Requires two separate NPU task submits (LUT upload + LUT execute).
 
-    Input/output use spatial [C/8, H, W, 8] FP16 layout — same as
-    conv2d features — so sigmoid can chain directly after convolution
-    without any CPU-side layout conversion.
+    Supports both 3D spatial [H, W, C] and 2D linear [M, N] inputs.
+    For 2D inputs, treats shape as H=M, W=1, C=N to reuse the same
+    [C_al/8, M_pad, 1, 8] feature layout used by matmul and EW ops.
 
     Attributes:
         name: Operation name
-        input: Input tensor (shape: [H, W, C])
-        output: Output tensor (shape: [H, W, C], same as input)
+        input: Input tensor (shape: [H, W, C] or [M, N])
+        output: Output tensor (same shape as input)
     """
     name: str
     input: Tensor
@@ -885,7 +888,11 @@ class SigmoidOp(Op):
     def to_task(self, ctx: dict[str, Any]) -> list:
         """Lower to [AbstractLutUploadTask, AbstractSigmoidTask]."""
         from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask
-        H, W, C = self.input.shape
+        if len(self.input.shape) == 2:
+            M, N = self.input.shape
+            H, W, C = M, 1, N
+        else:
+            H, W, C = self.input.shape
         upload = AbstractLutUploadTask(
             op_name=f"{self.name}_lut_upload",
             activation='sigmoid',
@@ -897,6 +904,9 @@ class SigmoidOp(Op):
         return [upload, execute]
 
     def __repr__(self) -> str:
+        if len(self.input.shape) == 2:
+            M, N = self.input.shape
+            return f"SigmoidOp({self.name}, {M}x1x{N})"
         H, W, C = self.input.shape
         return f"SigmoidOp({self.name}, {H}x{W}x{C})"
 

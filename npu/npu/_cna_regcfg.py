@@ -288,8 +288,14 @@ def _allocate_cbuf(fd_bytes: int, wbpk: int, N: int,
 def fill_matmul_descriptors(M: int, K: int, N: int,
                             input_dma: int, weights_dma: int, output_dma: int,
                             relu: bool, pc: PrecisionConfig,
-                            output_fp16: bool = False):
+                            output_fp16: bool = False,
+                            m_offset: int = 0,
+                            M_full: int | None = None):
     """Compute CNA/CORE/DPU descriptors for a matmul task.
+
+    For M-tiling, M is the tile size, M_full is the total M dimension,
+    and m_offset is the starting row in the full tensor.  The CBUF is
+    sized for the tile while DRAM surf strides use M_full's padding.
 
     Returns (cna, core, dpu) or raises ValueError on CBUF overflow.
     """
@@ -302,12 +308,20 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
             f"(1023)"
         )
 
-    wbpk = K * pc.elem_size
-    fd_bytes = Mp * K * pc.elem_size
+    # DRAM layout uses the full tensor's pad_m for surf strides
+    Mp_full = pad_m(M_full) if M_full is not None else Mp
+    C2 = 8
+    elem_size = pc.elem_size
+    dma_row_bytes = C2 * elem_size  # 16 bytes per row in one channel group
+
+    wbpk = K * elem_size
+    fd_bytes = Mp * K * elem_size
     data_bank, weight_bank, kernel_groups = _allocate_cbuf(
         fd_bytes, wbpk, N, dbl_buf_K=K)
 
-    surf = 1 * 4 * (Mp // 4 - 1)
+    # CNA input surf_stride: distance between channel groups in DRAM
+    # Uses Mp_full so the CNA correctly strides over the full tensor layout
+    surf = 1 * 4 * (Mp_full // 4 - 1)
     if surf < 0:
         surf += 1
 
@@ -334,7 +348,7 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
         kernel_groups=kernel_groups,
         data_entries=(K + pc.c2_divisor - 1) // pc.c2_divisor,
         pad_left=0, pad_top=0, pad_right=0, pad_bottom=0,
-        feature_base_addr=input_dma,
+        feature_base_addr=input_dma + m_offset * dma_row_bytes,
         line_stride=1 * 4,
         surf_stride=surf,
         dma_width=1,
@@ -352,7 +366,8 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
         dataout_channel=N - 1,
     )
 
-    dst_surf_stride = Mp * 1
+    # DPU output surf_stride uses Mp_full for correct DRAM layout
+    dst_surf_stride = Mp_full * 1
     if output_fp16:
         out_prec = PREC_FLOAT16
         fp16_en = 1
@@ -369,7 +384,7 @@ def fill_matmul_descriptors(M: int, K: int, N: int,
         out_precision=out_prec,
         in_precision=pc.cna_precision,
         proc_precision=pc.cna_precision,
-        dst_base_addr=output_dma,
+        dst_base_addr=output_dma + m_offset * dma_row_bytes,
         dst_surf_stride=dst_surf_stride,
         width=core.dataout_width,
         height=core.dataout_height,

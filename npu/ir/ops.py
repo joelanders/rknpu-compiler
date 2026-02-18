@@ -445,15 +445,18 @@ class LayerNormOp(Op):
         """Lower LayerNorm to NPU task decomposition.
 
         For 2D input [M, K] with weight and bias, decomposes into:
-          1. MatMul: neg_mean = x @ W_neg_mean   (W_neg_mean = -1/K)
-          2. CPU:    tile neg_mean [M,16] → [M,K]
-          3. EW Add: centered = x + neg_mean_tiled (= x - mean)
+          1. MatMul: neg_mean = x @ W_neg_mean      (W_neg_mean = -1/K)
+          2. CPU:    neg_mean_tiled = tile(neg_mean)  ([M,16] → [M,K])
+          3. EW Add: centered = x + neg_mean_tiled
           4. EW Mul: sq = centered * centered
-          5. MatMul: var = sq @ W_pos_mean         (W_pos_mean = 1/K)
-          6. CPU:    rsqrt_tile(var) [M,16] → [M,K]
+          5. MatMul: var = sq @ W_pos_mean            (W_pos_mean = 1/K)
+          6. CPU:    inv_std_tiled = rsqrt_tile(var)   ([M,16] → [M,K])
           7. EW Mul: normed = centered * inv_std_tiled
-          8. EW Mul: scaled = normed * weight_tiled (pre-tiled constant)
-          9. EW Add: output = scaled + bias_tiled   (pre-tiled constant)
+          8. EW Mul: scaled = normed * weight_tiled    (pre-tiled constant)
+          9. EW Add: output = scaled + bias_tiled      (pre-tiled constant)
+
+        CPU tiling steps are fast (~0.1ms each for small M) since they
+        operate on tiny [M, 16] tensors.
 
         Falls back to CPU for non-2D inputs or missing weight/bias.
         """
@@ -470,9 +473,10 @@ class LayerNormOp(Op):
             and self.bias is not None
             and self.input.shape[1] % 32 == 0
         )
-        # Also check if M needs matmul tiling. When M is large (>~200),
-        # the matmul reduction tiles become tiny and the tiling overhead
-        # exceeds the CPU LayerNorm cost. Fall back to CPU in that case.
+        # Fall back to CPU when the matmul reduction tasks would need M-tiling.
+        # M-tiling splits each matmul into multiple tasks with extra overhead
+        # from DMA offset strides and CPU tiling of larger intermediate tensors,
+        # currently exceeding CPU LayerNorm cost.
         if can_decompose:
             M_check = self.input.shape[0]
             K_check = self.input.shape[1]
@@ -575,7 +579,7 @@ class LayerNormOp(Op):
             f"{pfx}_matmul_neg_mean", M, K, N_reduce,
             [self.input, w_neg_mean_t], [neg_mean_t]))
 
-        # Task 2 (CPU): tile neg_mean [M,16] → [M,K]
+        # Task 2 (CPU): tile neg_mean [M, 16] → [M, K]
         t2 = AbstractCpuTask(
             op_name=f"{pfx}_tile_neg_mean",
             cpu_op='tile_channel_broadcast',
@@ -606,7 +610,7 @@ class LayerNormOp(Op):
             f"{pfx}_matmul_var", M, K, N_reduce,
             [sq_t, w_pos_mean_t], [var_t]))
 
-        # Task 6 (CPU): rsqrt(var + eps) then tile [M,16] → [M,K]
+        # Task 6 (CPU): rsqrt_tile: rsqrt(var + eps) and tile [M, 16] → [M, K]
         t6 = AbstractCpuTask(
             op_name=f"{pfx}_rsqrt_tile",
             cpu_op='rsqrt_tile',

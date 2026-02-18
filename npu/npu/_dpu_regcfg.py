@@ -367,6 +367,7 @@ def gen_ew_op(
     src_b_dma: int,
     dst_dma: int,
     surf_stride: int,
+    ew_surf_stride: int | None = None,
     relu: bool = False,
     clip_max: float = 0.0,
 ) -> None:
@@ -386,7 +387,13 @@ def gen_ew_op(
         DMA addresses for the two inputs and the output.
     surf_stride : int
         Bytes between channel surfaces.
+    ew_surf_stride : int or None
+        Override for DPU_RDMA_EW_SURF_STRIDE. Set to 0 for broadcast mode
+        (broadcasts channel group 0 of source B across all output groups).
+        None uses surf_stride (normal mode).
     """
+    if ew_surf_stride is None:
+        ew_surf_stride = surf_stride
     if op not in _EW_OP_TABLE:
         raise ValueError(f"Unknown op '{op}', expected 'add' or 'mul'")
     cfg = _EW_OP_TABLE[op]
@@ -471,7 +478,7 @@ def gen_ew_op(
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, cfg['rdma_5034'], DPU_RDMA_5034); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, src_b_dma & 0xFFFFFFFF, DPU_RDMA_EW_SRC_ADDR); i += 1
-    ops[i] = npuop(OP_REG_DPU_RDMA, surf_stride & 0xFFFFFFFF, DPU_RDMA_EW_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, ew_surf_stride & 0xFFFFFFFF, DPU_RDMA_EW_SURF_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0x17849, DPU_RDMA_LINE_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
     ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1

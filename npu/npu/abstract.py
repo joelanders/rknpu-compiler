@@ -232,6 +232,7 @@ class AbstractElementwiseTask(AbstractTask):
     op_type: str  # e.g., "Add", "Mul", "Sigmoid", "Tanh", "ReLU"
     n_inputs: int
     shape: tuple[int, ...]
+    broadcast_b: bool = False  # True: set EW_SURF_STRIDE=0 to broadcast source B group 0
     core_mask: int | None = None  # None = use executor default (0x1)
 
     # Elementwise ops can usually be fused
@@ -256,6 +257,10 @@ class AbstractElementwiseTask(AbstractTask):
         This must be called after TensorHandles are connected to the task.
         Elementwise uses the same [C_al/8, Mp, 1, 8] FP16 layout as matmul,
         where C_aligned = align_up(C, 16) and Mp = pad_m(H).
+
+        When broadcast_b=True, the second input (source B) is smaller than
+        source A / output — its physical size is based on its own shape, not
+        the output shape.
         """
         if len(self.shape) == 2:  # [H, C] format
             H, C = self.shape

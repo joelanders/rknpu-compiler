@@ -641,12 +641,19 @@ class RegCmdGenerator:
 
             print(f"[DEBUG N-TILING] weights_dma after: 0x{weights_dma:x}")
 
+        # M-tiling: pass m_offset and M_full so fill_matmul_descriptors can
+        # offset DMA addresses and use the full tensor's surf_stride.
+        m_offset = task.m_offset if task.is_mtile else 0
+        M_full = task.M if task.is_mtile else None
+
         # Fill descriptors with ALIGNED dimensions (critical for hardware correctness)
         cna, core, dpu = fill_matmul_descriptors(
             M_actual, K_aligned, N_aligned,
             input_dma, weights_dma, output_dma,
             task.relu, pc,
             output_fp16=getattr(task, 'output_fp16', False),
+            m_offset=m_offset,
+            M_full=M_full,
         )
 
         # Debug: Print key descriptor fields for N-tiled tasks
@@ -719,6 +726,10 @@ class RegCmdGenerator:
         if op_type not in ('add', 'mul'):
             raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'Add' or 'Mul'")
 
+        # Broadcast mode: set EW_SURF_STRIDE=0 so source B channel group 0
+        # is repeated for every output channel group.
+        ew_surf = 0 if getattr(task, 'broadcast_b', False) else None
+
         relu = getattr(task, 'relu', False)
         clip_max = getattr(task, 'clip_max', 0.0)
 
@@ -726,7 +737,7 @@ class RegCmdGenerator:
             def fill(ops):
                 gen_ew_op(ops, op_type, cw, ch, cc,
                           src_a_dma + off_a, src_b_dma + off_b, dst_dma + off_d,
-                          surf_stride,
+                          surf_stride, ew_surf_stride=ew_surf,
                           relu=relu, clip_max=clip_max)
             return _emit_task(REGCMD_COUNT_EW, 'ew', fill)
 
@@ -737,6 +748,8 @@ class RegCmdGenerator:
         MAX_M = 8184  # multiple of 8, below the 13-bit limit
         if M_pad <= MAX_M:
             return emit(cube_w, cube_h, cube_c, 0, 0, 0)
+        if ew_surf == 0:
+            raise ValueError(f"broadcast EW with M_pad={M_pad} > {MAX_M} is not supported")
         # A contiguous run of 16-byte atoms, each chunk a single 8-channel
         # surface, so no surface stride is involved (a partial-height cube
         # does not honour the full-height surface stride).

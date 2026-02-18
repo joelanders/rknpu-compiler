@@ -355,6 +355,18 @@ def _cpu_rsqrt_tile(inputs, params):
     return [result.astype(np.float16)]
 
 
+def _cpu_rsqrt(inputs, params):
+    """Compute 1/sqrt(x + eps) without tiling.
+
+    Used by LayerNorm broadcast decomposition: variance [M, N_reduce] → inv_std [M, N_reduce].
+    The broadcast to full K channels is done by the NPU via EW_SURF_STRIDE=0.
+    """
+    x = inputs[0].astype(np.float32)
+    eps = float(params.get('eps', 1e-5))
+    inv_std = np.reciprocal(np.sqrt(x + eps))
+    return [inv_std.astype(np.float16)]
+
+
 def _cpu_layer_norm(inputs, params):
     """LayerNorm: (x - mean) / sqrt(var + eps) * weight + bias."""
     x = inputs[0].astype(np.float32)
@@ -409,4 +421,5 @@ CPU_OPS = {
     'sigmoid': _cpu_sigmoid,
     'tile_channel_broadcast': _cpu_tile_channel_broadcast,
     'rsqrt_tile': _cpu_rsqrt_tile,
+    'rsqrt': _cpu_rsqrt,
 }

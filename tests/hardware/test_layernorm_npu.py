@@ -138,6 +138,14 @@ if __name__ == "__main__":
     ok2, nt2, ng2 = test_layernorm(128, 768, label="Medium (SmolVLM)")
     results.append(("Medium [128,768]", ok2, nt2, ng2))
 
+    # Test 3: Max M that fits in CBUF for K=768 (212 rows, no M-tiling)
+    ok3, nt3, ng3 = test_layernorm(212, 768, label="Max CBUF (K=768)")
+    results.append(("Max CBUF [212,768]", ok3, nt3, ng3))
+
+    # Test 4: Large M with small K (no M-tiling needed)
+    ok4, nt4, ng4 = test_layernorm(512, 128, label="Large M, small K")
+    results.append(("Large [512,128]", ok4, nt4, ng4))
+
     print("\n" + "=" * 60)
     print("SUMMARY")
     print("=" * 60)

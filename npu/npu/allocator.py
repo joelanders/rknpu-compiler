@@ -109,8 +109,21 @@ class Allocator:
                 if len(task.inputs) > res_idx:
                     residual_source_ids.add(id(task.inputs[res_idx]))
 
-        # Step 3: Allocate graph inputs first (host-written, must persist
-        # for the entire execution — cannot be reused by intermediates)
+        # Step 2b: Identify external constants — tensors used as task inputs
+        # but never produced as any task's output.  These are weight matrices,
+        # pre-broadcast constants, etc. that are packed once at compile time
+        # and must persist throughout execution.
+        produced_ids: set[int] = set()
+        consumed_ids: set[int] = set()
+        for task in npu_graph.tasks:
+            for h in task.outputs:
+                produced_ids.add(id(h))
+            for h in task.inputs:
+                consumed_ids.add(id(h))
+        external_constant_ids = consumed_ids - produced_ids
+
+        # Step 3: Allocate graph inputs AND external constants first
+        # (host-written, must persist — cannot be reused by intermediates)
         graph_input_ids: set[int] = set()
         for name in npu_graph.inputs:
             handle = npu_graph.get_tensor(name)
@@ -121,6 +134,16 @@ class Allocator:
                     addr = self._allocate_buffer(handle.size_bytes)
                     handle.dma_addr = addr
                     self.allocated[handle_id] = (handle, addr, handle.size_bytes)
+
+        # Also allocate external constants (weights not in graph.inputs)
+        for task in npu_graph.tasks:
+            for h in task.inputs:
+                handle_id = id(h)
+                if handle_id in external_constant_ids and handle_id not in self.allocated:
+                    addr = self._allocate_buffer(h.size_bytes)
+                    h.dma_addr = addr
+                    self.allocated[handle_id] = (h, addr, h.size_bytes)
+                    graph_input_ids.add(handle_id)
 
         # Protected: graph inputs + residual sources
         protected_ids = graph_input_ids | residual_source_ids

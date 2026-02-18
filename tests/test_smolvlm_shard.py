@@ -287,7 +287,7 @@ class TestSmolVLMMlpShard:
         cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
         cpu_ops = {t.cpu_op for t in cpu_tasks}
         # LayerNorm with 32-aligned K decomposes to NPU matmul/EW tasks
-        # plus CPU helpers for channel broadcast tiling and rsqrt
+        # plus CPU helpers for channel broadcast tiling and rsqrt+tile
         assert cpu_ops == {'rsqrt_tile', 'tile_channel_broadcast'}, \
             f"MLP shard should have LayerNorm CPU helpers, got {cpu_ops}"
 
@@ -321,7 +321,7 @@ class TestSmolVLMAttnShard:
         assert 'LayerNormOp' in op_types, f"Expected LayerNormOp in {op_types}"
 
     def test_attn_shard_has_cpu_tasks(self):
-        """Attn shard should have CPU tasks (LayerNorm helpers, Split, Softmax, Transpose)."""
+        """Attn shard should have CPU tasks (LayerNorm rsqrt, Split, Softmax, Transpose)."""
         model = create_attn_shard_onnx(hidden=384, num_heads=6)
 
         matcher = PatternMatcher()

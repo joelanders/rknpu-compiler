@@ -92,25 +92,29 @@ def _cpu_rotary_embedding(inputs, params):
 
 def _cpu_rmsnorm(inputs, params):
     """RMSNorm: x / sqrt(mean(x^2) + eps) * weight."""
-    x, weight = inputs[0], inputs[1]
+    x = inputs[0].astype(np.float32, copy=False)
+    weight = inputs[1].astype(np.float32, copy=False)
     eps = float(params.get('eps', 1e-5))
     axis = int(params.get('axis', -1))
-    mean_sq = np.mean(x * x, axis=axis, keepdims=True)
-    inv_rms = 1.0 / np.sqrt(mean_sq + eps)
+    mean_sq = np.mean(x * x, axis=axis, keepdims=True, dtype=np.float32)
+    inv_rms = np.reciprocal(np.sqrt(mean_sq + eps, dtype=np.float32), dtype=np.float32)
     return [x * inv_rms * weight]
 
 
 def _cpu_skip_rmsnorm(inputs, params):
     """SkipRMSNorm: y = rmsnorm(x + residual), optional residual output."""
-    x, residual, weight = inputs[0], inputs[1], inputs[2]
+    x = inputs[0].astype(np.float32, copy=False)
+    residual = inputs[1].astype(np.float32, copy=False)
+    weight = inputs[2].astype(np.float32, copy=False)
     eps = float(params.get('eps', 1e-5))
     axis = int(params.get('axis', -1))
     return_residual = bool(params.get('return_residual', False))
 
-    summed = x + residual
-    mean_sq = np.mean(summed * summed, axis=axis, keepdims=True)
-    inv_rms = 1.0 / np.sqrt(mean_sq + eps)
-    normed = summed * inv_rms * weight
+    summed = np.add(x, residual, dtype=np.float32)
+    mean_sq = np.mean(summed * summed, axis=axis, keepdims=True, dtype=np.float32)
+    inv_rms = np.reciprocal(np.sqrt(mean_sq + eps, dtype=np.float32), dtype=np.float32)
+    normed = summed * inv_rms
+    normed *= weight
     if return_residual:
         return [normed, summed]
     return [normed]

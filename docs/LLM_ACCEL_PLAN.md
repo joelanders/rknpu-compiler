@@ -49,6 +49,8 @@ Increase end-to-end LLM throughput by maximizing on-NPU execution and minimizing
 - Optimized CPU `group_query_attention` kernel to grouped-head computation
   (avoids explicit KV head repetition), reducing temporary memory traffic
   and preparing cleaner QK/PV split boundaries for future NPU offload.
+- Tightened CPU `skip_rmsnorm`/`rmsnorm` kernels with copy-avoid casting and
+  leaner math path; kept exact output semantics (including residual output).
 
 5. `WS5` NPU Softmax bring-up
 - Status: `in_progress`

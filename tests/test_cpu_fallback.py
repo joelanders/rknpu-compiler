@@ -8,7 +8,7 @@ from npu.runtime.cpu_ops import CPU_OPS
 from npu.npu.abstract import AbstractCpuTask
 from npu.ir import (
     Tensor, OpGraph, SoftmaxOp, TransposeOp, SliceOp,
-    GatherOp, ScatterNDOp, WhereOp, EqualOp,
+    GatherOp, ScatterNDOp, WhereOp, EqualOp, ConcatOp, RoPEOp,
 )
 from npu.lowering import LoweringPass
 
@@ -79,6 +79,20 @@ class TestCpuOps:
             'starts': [0], 'ends': [10], 'axes': [0], 'steps': [2],
         })
         np.testing.assert_array_equal(result, [0, 2, 4, 6, 8])
+
+    def test_concat(self):
+        a = np.array([[1.0, 2.0]], dtype=np.float32)
+        b = np.array([[3.0, 4.0]], dtype=np.float32)
+        [result] = CPU_OPS['concat']([a, b], {'axis': -1})
+        np.testing.assert_array_equal(result, [[1.0, 2.0, 3.0, 4.0]])
+
+    def test_rope(self):
+        # x shape [1, 4], half=2
+        x = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
+        cos = np.ones_like(x, dtype=np.float32)
+        sin = np.zeros_like(x, dtype=np.float32)
+        [result] = CPU_OPS['rope']([x, cos, sin], {})
+        np.testing.assert_array_equal(result, x)
 
 
 # =============================================================================
@@ -249,6 +263,41 @@ class TestCpuOpsLowering:
         assert len(npu_graph.tasks) == 1
         assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
         assert npu_graph.tasks[0].cpu_op == 'slice'
+
+    def test_concat_2d_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        a = Tensor(name="a", shape=(1, 4), dtype="float32")
+        b = Tensor(name="b", shape=(1, 4), dtype="float32")
+        out = Tensor(name="out", shape=(1, 8), dtype="float32")
+        graph.add_tensor(a)
+        graph.add_tensor(b)
+        graph.add_tensor(out)
+        graph.add_op(ConcatOp(name="cat1", concat_inputs=[a, b], output=out, axis=-1))
+        graph.set_inputs(["a", "b"])
+        graph.set_outputs(["out"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'concat'
+
+    def test_rope_lowers_to_cpu_task_without_decompose(self):
+        # Direct RoPEOp lowering path remains as a fallback.
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(1, 8), dtype="float32")
+        cos = Tensor(name="cos", shape=(1, 8), dtype="float32")
+        sin = Tensor(name="sin", shape=(1, 8), dtype="float32")
+        out = Tensor(name="out", shape=(1, 8), dtype="float32")
+        graph.add_tensor(x)
+        graph.add_tensor(cos)
+        graph.add_tensor(sin)
+        graph.add_tensor(out)
+        rope = RoPEOp(name="rope1", input=x, cos=cos, sin=sin, output=out)
+        # Call to_task directly (decomposition pass runs only in LoweringPass)
+        tasks = rope.to_task({})
+        assert len(tasks) == 1
+        assert isinstance(tasks[0], AbstractCpuTask)
+        assert tasks[0].cpu_op == 'rope'
 
 
 if __name__ == '__main__':

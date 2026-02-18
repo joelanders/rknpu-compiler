@@ -20,6 +20,37 @@ def _cpu_softmax(inputs, params):
     return [e / np.sum(e, axis=axis, keepdims=True)]
 
 
+def _cpu_sigmoid(inputs, params):
+    """Sigmoid: 1 / (1 + exp(-x))."""
+    x = inputs[0]
+    return [1.0 / (1.0 + np.exp(-x))]
+
+
+def _cpu_silu(inputs, params):
+    """SiLU/Swish: x * sigmoid(x)."""
+    x = inputs[0]
+    s = 1.0 / (1.0 + np.exp(-x))
+    return [x * s]
+
+
+def _cpu_concat(inputs, params):
+    """Concat tensors along axis."""
+    axis = params.get('axis', -1)
+    return [np.concatenate(inputs, axis=axis)]
+
+
+def _cpu_rope(inputs, params):
+    """RoPE fallback using rotate-half formulation."""
+    x, cos, sin = inputs[0], inputs[1], inputs[2]
+    d = x.shape[-1]
+    if d % 2 != 0:
+        raise ValueError(f"RoPE requires even last dimension, got {d}")
+    half = d // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    rot = np.concatenate([-x2, x1], axis=-1)
+    return [x * cos + rot * sin]
+
+
 def _cpu_equal(inputs, params):
     """Element-wise equality comparison."""
     return [np.equal(inputs[0], inputs[1])]
@@ -78,6 +109,10 @@ def _cpu_slice(inputs, params):
 
 CPU_OPS = {
     'softmax': _cpu_softmax,
+    'sigmoid': _cpu_sigmoid,
+    'silu': _cpu_silu,
+    'concat': _cpu_concat,
+    'rope': _cpu_rope,
     'equal': _cpu_equal,
     'scatternd': _cpu_scatternd,
     'where': _cpu_where,

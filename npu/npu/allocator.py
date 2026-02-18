@@ -59,15 +59,18 @@ class Allocator:
     """
     base_addr: int = 0xDEAD0000  # Must match compiled.py BASE (avoids config value collision)
     alignment: int = 16
+    kv_arena_size: int = 0  # Extra persistent bytes reserved after tensor allocations.
 
     # Internal state
     current_addr: int = field(init=False)
+    kv_arena_addr: int | None = field(default=None, init=False)
     allocated: dict[int, tuple['TensorHandle', int, int]] = field(default_factory=dict)  # id -> (handle, addr, size)
     free_list: list[tuple[int, int]] = field(default_factory=list)  # (addr, size)
 
     def __post_init__(self):
         """Initialize allocator state."""
         self.current_addr = self.base_addr
+        self.kv_arena_addr = None
         self.allocated = {}
         self.free_list = []
 
@@ -158,6 +161,12 @@ class Allocator:
                 if parent.dma_addr is not None:
                     handle.dma_addr = parent.dma_addr + handle.alias_offset
                     self.allocated[id(handle)] = (handle, handle.dma_addr, handle.size_bytes)
+
+        # Step 6: Reserve persistent KV arena region (optional).
+        if self.kv_arena_size > 0:
+            aligned_kv = ((self.kv_arena_size + self.alignment - 1) // self.alignment) * self.alignment
+            self.kv_arena_addr = self.current_addr
+            self.current_addr += aligned_kv
 
         # Calculate total size used
         total_size = self.current_addr - self.base_addr

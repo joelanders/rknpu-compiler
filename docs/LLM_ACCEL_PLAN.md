@@ -1,0 +1,49 @@
+# LLM Acceleration Plan (Unified NN + LLM Runtime)
+
+## Goal
+Increase end-to-end LLM throughput by maximizing on-NPU execution and minimizing CPU/NPU transitions and host-device copies.
+
+## Workstreams
+1. `WS1` SiLU/SwiGLU NPU path
+- Status: `in_progress`
+- Implement `Sigmoid` matching/lowering that uses NPU LUT on spatial tensors and safe fallback otherwise.
+- Add `SiLU` IR op and fusion (`Sigmoid + Mul -> SiLU`) to reduce graph overhead and prepare dedicated lowering.
+- Extend CPU fallback table with `sigmoid`/`silu` for unsupported shapes.
+
+2. `WS2` RoPE decomposition for NPU
+- Status: `planned`
+- Introduce a canonical decomposition pass that rewrites RoPE to `Mul/Add/Sub/Slice/Concat` with precomputed sin/cos tensors.
+- Keep sin/cos as persistent constants in device memory.
+- Add focused correctness tests against NumPy reference.
+
+3. `WS3` Persistent KV-cache arena
+- Status: `planned`
+- Reserve fixed KV buffers in allocator/runtime for `max_context_len`.
+- Add per-step offset metadata and patching helpers for decode writes/reads.
+- Avoid per-token allocation churn and host round-trips.
+
+4. `WS4` ONNX canonicalization for LLM-friendly subset
+- Status: `planned`
+- Normalize model-specific patterns into compiler-supported primitives:
+  - RMSNorm decomposition
+  - SwiGLU decomposition
+  - RoPE decomposition
+- Keep this pass architecture-agnostic (Llama/Qwen first).
+
+5. `WS5` NPU Softmax bring-up
+- Status: `planned`
+- Add `AbstractSoftmaxTask` + regcmd generation + runtime integration.
+- Gate rollout behind per-shape validation vs CPU reference.
+
+## Parallelization Notes
+- `WS1` and `WS4` can proceed immediately in parallel with runtime CPU/NPU ordering fixes.
+- `WS2` can start with rewrite + tests before scheduler work lands.
+- `WS3` can progress in allocator/metadata layers before decode loop integration.
+- `WS5` is independent and can be advanced as a dedicated hardware bring-up track.
+
+## Near-Term Milestones
+1. Land `WS1` (matcher + fusion + lowering + tests).
+2. Land canonical decomposition skeleton (`WS4`) with one model-family target.
+3. Add KV arena metadata and allocator reservation hooks (`WS3`).
+4. Add RoPE decomposition + validation tests (`WS2`).
+5. Start softmax hardware prototype (`WS5`).

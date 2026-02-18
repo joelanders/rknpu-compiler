@@ -264,6 +264,30 @@ class TestAllocator:
         # Total is A + B (C reused B's slot)
         assert total_size == 256
 
+    def test_kv_arena_reservation(self):
+        """Allocator reserves a persistent KV region after tensor allocations."""
+        allocator = Allocator(base_addr=0x30000000, kv_arena_size=1000)
+
+        graph = NpuGraph()
+        A = TensorHandle(name="A", shape=(1, 64), dtype="float16", size_bytes=128)
+        B = TensorHandle(name="B", shape=(1, 64), dtype="float16", size_bytes=256)
+        graph.add_tensor(A)
+        graph.add_tensor(B)
+        graph.set_inputs(["A", "B"])
+
+        total_size = allocator.allocate(graph)
+
+        # Tensors allocated first (input iteration order is not stable).
+        assert {A.dma_addr, B.dma_addr} == {0x30000000, 0x30000100}
+
+        # KV arena starts after tensor allocation footprint.
+        tensor_footprint = 128 + 256
+        assert allocator.kv_arena_addr == 0x30000000 + tensor_footprint
+
+        # KV arena size is aligned to allocator alignment (16).
+        aligned_kv = ((1000 + 15) // 16) * 16
+        assert total_size == tensor_footprint + aligned_kv
+
     def test_matmul_allocation(self):
         """Test allocation for matmul task."""
         allocator = Allocator()

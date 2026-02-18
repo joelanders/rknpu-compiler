@@ -10,7 +10,7 @@ import numpy as np
 
 from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
 from ..ir import (Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp,
-                  LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp,
+                  LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp, SiLUOp, RoPEOp,
                   SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
                   WhereOp, EqualOp, Precision)
 
@@ -482,8 +482,14 @@ class PatternMatcher:
             return self._match_elementwise_binary(node, op_type, graph)
 
         # Elementwise unary
-        elif op_type in ("Relu", "Sigmoid", "Tanh"):
+        elif op_type in ("Relu", "Tanh"):
             return self._match_elementwise_unary(node, op_type, graph)
+        elif op_type == "Sigmoid":
+            return self._match_sigmoid(node, graph)
+        elif op_type in ("SiLU", "Swish"):
+            return self._match_silu(node, graph)
+        elif op_type in ("RotaryEmbedding", "RoPE", "Rope"):
+            return self._match_rope(node, graph)
 
         # Reduction operations
         elif op_type == "ReduceMean":
@@ -716,6 +722,55 @@ class PatternMatcher:
             output=output_tensor,
             axes=axes,
             keepdims=keepdims,
+        )
+
+    def _match_sigmoid(self, node: Any, graph: OpGraph) -> SigmoidOp:
+        """Match Sigmoid node to SigmoidOp.
+
+        SigmoidOp lowers to NPU LUT tasks for HWC tensors and CPU fallback
+        for non-spatial tensors.
+        """
+        input_name = node.input[0]
+        output_name = node.output[0]
+
+        input_tensor = graph.get_tensor(input_name)
+        output_tensor = graph.get_tensor(output_name)
+        return SigmoidOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+        )
+
+    def _match_silu(self, node: Any, graph: OpGraph) -> SiLUOp:
+        """Match SiLU/Swish node to SiLUOp."""
+        input_name = node.input[0]
+        output_name = node.output[0]
+        input_tensor = graph.get_tensor(input_name)
+        output_tensor = graph.get_tensor(output_name)
+        return SiLUOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+        )
+
+    def _match_rope(self, node: Any, graph: OpGraph) -> RoPEOp:
+        """Match RotaryEmbedding/RoPE custom node to RoPEOp.
+
+        Expected input order: [x, cos, sin]
+        """
+        if len(node.input) < 3:
+            raise ValueError(f"RoPE node '{node.name}' expects at least 3 inputs [x, cos, sin]")
+
+        x = graph.get_tensor(node.input[0])
+        cos = graph.get_tensor(node.input[1])
+        sin = graph.get_tensor(node.input[2])
+        out = graph.get_tensor(node.output[0])
+        return RoPEOp(
+            name=node.name,
+            input=x,
+            cos=cos,
+            sin=sin,
+            output=out,
         )
 
     def _match_layernorm(self, node: Any, graph: OpGraph) -> LayerNormOp:

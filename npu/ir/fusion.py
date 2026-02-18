@@ -10,7 +10,7 @@ Patterns:
 from __future__ import annotations
 
 from .graph import OpGraph
-from .ops import MatmulOp, Conv2DOp, ElementwiseOp
+from .ops import MatmulOp, Conv2DOp, ElementwiseOp, SigmoidOp, SiLUOp
 from .tensors import Tensor
 
 
@@ -24,7 +24,75 @@ class FusionPass:
             changed = False
             changed |= self._fuse_relu(graph)
             changed |= self._fuse_bias(graph)
+            changed |= self._fuse_silu(graph)
         return graph
+
+    def _fuse_silu(self, graph: OpGraph) -> bool:
+        """Fuse Sigmoid + Mul into SiLU when mul computes x * sigmoid(x).
+
+        Pattern:
+          x -> SigmoidOp -> s
+          x,s -> ElementwiseOp(Mul) -> y
+        Rewritten as:
+          x -> SiLUOp -> y
+        """
+        for op in list(graph.ops):
+            if not isinstance(op, ElementwiseOp):
+                continue
+            if op.op_type != "Mul" or len(op.inputs) != 2:
+                continue
+
+            a, b = op.inputs
+            sig_tensor = None
+            x_tensor = None
+            if isinstance(a.producer, SigmoidOp) and a.producer.input is b:
+                sig_tensor, x_tensor = a, b
+            elif isinstance(b.producer, SigmoidOp) and b.producer.input is a:
+                sig_tensor, x_tensor = b, a
+            if sig_tensor is None or x_tensor is None:
+                continue
+
+            sig_op = sig_tensor.producer
+            assert isinstance(sig_op, SigmoidOp)
+
+            # Keep conservative rewrite rules for correctness.
+            if len(sig_tensor.users) != 1:
+                continue
+            if len(x_tensor.users) != 2:
+                continue
+            if sig_op not in x_tensor.users or op not in x_tensor.users:
+                continue
+
+            out_tensor = op.output
+
+            # Remove old consumer links.
+            if op in x_tensor.users:
+                x_tensor.users.remove(op)
+            if op in sig_tensor.users:
+                sig_tensor.users.remove(op)
+            if sig_op in x_tensor.users:
+                x_tensor.users.remove(sig_op)
+
+            # Replace with SiLU op.
+            silu = SiLUOp(
+                name=f"{op.name}_silu",
+                input=x_tensor,
+                output=out_tensor,
+            )
+            out_tensor.set_producer(silu)
+
+            # Mutate graph: drop sigmoid + mul, add silu at mul's index.
+            sig_idx = graph.ops.index(sig_op)
+            graph.ops.remove(sig_op)
+            graph.ops.remove(op)
+            graph.ops.insert(sig_idx, silu)
+
+            if sig_tensor.name in graph.tensors:
+                del graph.tensors[sig_tensor.name]
+
+            return True
+
+        return False
 
     def _fuse_relu(self, graph: OpGraph) -> bool:
         """Fuse ReLU/Clip(0,*) into preceding MatmulOp or Conv2DOp.

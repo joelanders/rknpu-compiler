@@ -8,7 +8,7 @@ from onnx import helper, numpy_helper
 
 from npu.onnx import PatternMatcher
 from npu.ir import (MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp,
-                    SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
+                    SigmoidOp, SiLUOp, RoPEOp, SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
                     WhereOp, EqualOp)
 
 
@@ -236,10 +236,37 @@ class TestPatternMatcher:
         graph = matcher.match(onnx_model)
 
         op = graph.ops[0]
-        assert isinstance(op, ElementwiseOp)
-        assert op.op_type == 'Sigmoid'
-        assert op.n_inputs == 1
-        assert op.is_unary
+        assert isinstance(op, SigmoidOp)
+
+    def test_match_silu_custom_op(self):
+        """Test matching custom SiLU op to SiLUOp."""
+        A = helper.make_tensor_value_info('A', onnx.TensorProto.FLOAT, [1, 64])
+        B = helper.make_tensor_value_info('B', onnx.TensorProto.FLOAT, [1, 64])
+        silu_node = helper.make_node('SiLU', ['A'], ['B'], name='silu1')
+        graph = helper.make_graph([silu_node], 'silu_graph', [A], [B])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        matched = matcher.match(model)
+        assert len(matched.ops) == 1
+        assert isinstance(matched.ops[0], SiLUOp)
+
+    def test_match_rope_custom_op(self):
+        """Test matching RotaryEmbedding custom op to RoPEOp."""
+        X = helper.make_tensor_value_info('X', onnx.TensorProto.FLOAT, [1, 8])
+        C = helper.make_tensor_value_info('C', onnx.TensorProto.FLOAT, [1, 8])
+        S = helper.make_tensor_value_info('S', onnx.TensorProto.FLOAT, [1, 8])
+        Y = helper.make_tensor_value_info('Y', onnx.TensorProto.FLOAT, [1, 8])
+        rope_node = helper.make_node('RotaryEmbedding', ['X', 'C', 'S'], ['Y'], name='rope1')
+        graph = helper.make_graph([rope_node], 'rope_graph', [X, C, S], [Y])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matcher = PatternMatcher()
+        matched = matcher.match(model)
+        assert len(matched.ops) == 1
+        assert isinstance(matched.ops[0], RoPEOp)
 
     def test_match_mlp(self):
         """Test matching 2-layer MLP."""
@@ -329,8 +356,7 @@ class TestPatternMatcher:
         assert isinstance(op_graph.ops[0], MatmulOp)
         assert isinstance(op_graph.ops[1], ElementwiseOp)
         assert op_graph.ops[1].op_type == 'Add'
-        assert isinstance(op_graph.ops[2], ElementwiseOp)
-        assert op_graph.ops[2].op_type == 'Sigmoid'
+        assert isinstance(op_graph.ops[2], SigmoidOp)
 
 
     def test_match_conv2d(self):

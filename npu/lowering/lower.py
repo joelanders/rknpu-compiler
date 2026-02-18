@@ -32,9 +32,13 @@ class LoweringPass:
             NpuGraph with AbstractTasks
         """
         from npu.ir.fusion import FusionPass
+        from npu.ir.rope_decompose import RoPEDecompositionPass
 
         if config is None:
             config = {}
+
+        # Rewrite high-level RoPE op into primitive ops first.
+        RoPEDecompositionPass().run(op_graph)
 
         # Run fusion pass before lowering
         FusionPass().run(op_graph)

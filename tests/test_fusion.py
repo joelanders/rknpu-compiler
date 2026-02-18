@@ -13,6 +13,8 @@ from npu.ir import (
     MatmulOp,
     Conv2DOp,
     ElementwiseOp,
+    SigmoidOp,
+    SiLUOp,
     OpGraph,
     FusionPass,
 )
@@ -267,6 +269,33 @@ class TestFusionPass:
 
         # Should NOT fuse because matmul already has relu=True
         assert len(graph.ops) == 2
+
+    def test_silu_fusion_sigmoid_mul(self):
+        """Sigmoid + Mul(x, sigmoid(x)) should fuse into SiLUOp."""
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(1, 64), dtype="float16")
+        sig = Tensor(name="sig", shape=(1, 64), dtype="float16")
+        y = Tensor(name="y", shape=(1, 64), dtype="float16")
+
+        graph.add_tensor(x)
+        graph.add_tensor(sig)
+        graph.add_tensor(y)
+
+        sig_op = SigmoidOp(name="sigmoid", input=x, output=sig)
+        mul_op = ElementwiseOp(name="mul", op_type="Mul", inputs=[x, sig], output=y)
+
+        graph.add_op(sig_op)
+        graph.add_op(mul_op)
+        graph.set_inputs(["x"])
+        graph.set_outputs(["y"])
+
+        FusionPass().run(graph)
+
+        assert len(graph.ops) == 1
+        assert isinstance(graph.ops[0], SiLUOp)
+        assert graph.ops[0].input.name == "x"
+        assert graph.ops[0].output.name == "y"
+        assert "sig" not in graph.tensors
 
     def test_matmul_bias_fusion(self):
         """MatmulOp followed by Add(bias) should fuse."""

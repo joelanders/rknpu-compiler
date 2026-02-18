@@ -34,6 +34,41 @@ from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
 BASE = 0xDEAD0000  # Allocator base address (must not collide with HW config values like 0x108202C0)
 
 
+def _compute_kv_arena_layout(kv_cache_bytes: int, kv_cache_slots: int, alignment: int = 16) -> dict:
+    """Compute aligned KV arena/slot sizes.
+
+    Returns dict:
+      - enabled: bool
+      - slot_size_bytes: int
+      - num_slots: int
+      - arena_size_bytes: int
+    """
+    if kv_cache_bytes < 0:
+        raise ValueError(f"kv_cache_bytes must be >= 0, got {kv_cache_bytes}")
+    if kv_cache_slots < 0:
+        raise ValueError(f"kv_cache_slots must be >= 0, got {kv_cache_slots}")
+
+    if kv_cache_bytes == 0:
+        return {
+            'enabled': False,
+            'slot_size_bytes': 0,
+            'num_slots': 0,
+            'arena_size_bytes': 0,
+        }
+
+    if kv_cache_slots == 0:
+        kv_cache_slots = 1
+
+    slot_size = ((kv_cache_bytes + alignment - 1) // alignment) * alignment
+    arena_size = slot_size * kv_cache_slots
+    return {
+        'enabled': True,
+        'slot_size_bytes': slot_size,
+        'num_slots': kv_cache_slots,
+        'arena_size_bytes': arena_size,
+    }
+
+
 def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
     """PC-chain tasks within a range [start, start+count), leaving other tasks untouched."""
     from ..npu.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
@@ -107,7 +142,8 @@ class CompiledModel:
     """
 
     def __init__(self, graph, weights=None, precision="float16",
-                 core_mask=0x1, trace=False, task_transform=None):
+                 core_mask=0x1, trace=False, task_transform=None,
+                 kv_cache_bytes: int = 0, kv_cache_slots: int = 0):
         """Compile graph and allocate persistent device buffers.
 
         Args:
@@ -118,6 +154,8 @@ class CompiledModel:
             trace: Enable execution tracing (or set RKNPU_TRACE=1).
             task_transform: Optional callable(task) applied to each AbstractTask
                 after lowering but before plan building.
+            kv_cache_bytes: Per-slot persistent KV arena bytes (0 disables).
+            kv_cache_slots: Number of KV slots reserved in the arena.
         """
         if weights is None:
             weights = {}
@@ -127,15 +165,29 @@ class CompiledModel:
         self._closed = False
 
         # ------------------------------------------------------------------
+        # 0. Optional persistent KV arena layout
+        # ------------------------------------------------------------------
+        kv_layout = _compute_kv_arena_layout(kv_cache_bytes, kv_cache_slots)
+
+        # ------------------------------------------------------------------
         # 1. Compile graph → ExecPlan
         # ------------------------------------------------------------------
         npu_graph = LoweringPass(default_precision=precision).run(graph)
         if task_transform is not None:
             for task in npu_graph.tasks:
                 task_transform(task)
-        total_size = Allocator(base_addr=BASE).allocate(npu_graph)
+        allocator = Allocator(base_addr=BASE, kv_arena_size=kv_layout['arena_size_bytes'])
+        total_size = allocator.allocate(npu_graph)
         plan = ExecPlanBuilder(base_addr=BASE).build(
             npu_graph, RegCmdGenerator(base_addr=BASE))
+
+        if kv_layout['enabled']:
+            plan.metadata['kv_cache'] = {
+                'arena_addr': allocator.kv_arena_addr,
+                'arena_size_bytes': kv_layout['arena_size_bytes'],
+                'slot_size_bytes': kv_layout['slot_size_bytes'],
+                'num_slots': kv_layout['num_slots'],
+            }
 
         self._plan = plan
         self._total_size = total_size
@@ -180,6 +232,7 @@ class CompiledModel:
 
         # Sigmoid output metadata
         self._sigmoid_output_meta = plan.metadata.get('sigmoid_output_meta', {})
+        self._kv_cache = None
 
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
@@ -204,6 +257,20 @@ class CompiledModel:
         # ONE buffer for all tensors
         self.mem = self.device.alloc(total_size)
         self._trace_log('ALLOC', f"tensor_buf  {total_size}B  dma@0x{self.mem.dma_addr:x}")
+
+        kv_meta = plan.metadata.get('kv_cache')
+        if isinstance(kv_meta, dict) and kv_meta.get('arena_addr') is not None:
+            kv_offset = int(kv_meta['arena_addr']) - BASE
+            self._kv_cache = {
+                **kv_meta,
+                'arena_offset': kv_offset,
+                'arena_dma': self.mem.dma_addr + kv_offset,
+            }
+            self._trace_log(
+                'KV',
+                f"arena {kv_meta['arena_size_bytes']}B  slots={kv_meta['num_slots']}  "
+                f"slot={kv_meta['slot_size_bytes']}B  dma@0x{self._kv_cache['arena_dma']:x}",
+            )
 
         # RegCmd buffer
         regcmd_size = len(plan.regcmd_buffer)
@@ -664,6 +731,54 @@ class CompiledModel:
         offset = self.tensor_offsets[name]
         size = self.tensor_sizes[name]
         return _BufferView(self.mem._mmap, offset, size)
+
+    # ------------------------------------------------------------------
+    # KV cache helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def kv_cache_info(self):
+        """Return persistent KV arena metadata, or None if disabled."""
+        return self._kv_cache
+
+    def kv_cache_slot_offset(self, slot: int, byte_offset: int = 0) -> int:
+        """Return absolute arena byte offset for (slot, byte_offset)."""
+        if self._kv_cache is None:
+            raise RuntimeError("KV cache arena is not enabled for this model")
+        num_slots = int(self._kv_cache['num_slots'])
+        slot_size = int(self._kv_cache['slot_size_bytes'])
+        if slot < 0 or slot >= num_slots:
+            raise IndexError(f"KV slot {slot} out of range [0, {num_slots})")
+        if byte_offset < 0 or byte_offset > slot_size:
+            raise ValueError(f"byte_offset {byte_offset} out of range [0, {slot_size}]")
+        return int(self._kv_cache['arena_offset']) + slot * slot_size + byte_offset
+
+    def kv_cache_np(self, slot: int, dtype=np.float16, count=-1, byte_offset: int = 0):
+        """Return numpy view into a KV slot region."""
+        off = self.kv_cache_slot_offset(slot, byte_offset=byte_offset)
+        slot_size = int(self._kv_cache['slot_size_bytes'])
+        if count < 0:
+            count = (slot_size - byte_offset) // np.dtype(dtype).itemsize
+        return np.frombuffer(self.mem._mmap, dtype=dtype, count=count, offset=off)
+
+    def clear_kv_cache(self, slot: int | None = None) -> None:
+        """Zero entire KV arena or a single slot, then sync to device."""
+        if self._kv_cache is None:
+            return
+        arena_off = int(self._kv_cache['arena_offset'])
+        slot_size = int(self._kv_cache['slot_size_bytes'])
+        num_slots = int(self._kv_cache['num_slots'])
+        if slot is None:
+            arena_size = int(self._kv_cache['arena_size_bytes'])
+            self.mem._mmap[arena_off:arena_off + arena_size] = bytes(arena_size)
+            self.device.sync_to_device(self.mem, offset=arena_off, size=arena_size)
+            return
+
+        if slot < 0 or slot >= num_slots:
+            raise IndexError(f"KV slot {slot} out of range [0, {num_slots})")
+        off = arena_off + slot * slot_size
+        self.mem._mmap[off:off + slot_size] = bytes(slot_size)
+        self.device.sync_to_device(self.mem, offset=off, size=slot_size)
 
     # ------------------------------------------------------------------
     # Lifecycle

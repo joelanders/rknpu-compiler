@@ -4,10 +4,11 @@
 from .tensors import Tensor
 from .ops import (Op, MatmulOp, ElementwiseOp, ReduceMeanOp, LayerNormOp,
                   CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp,
-                  SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
+                  SiLUOp, RoPEOp, SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
                   WhereOp, EqualOp, Precision)
 from .graph import OpGraph
 from .fusion import FusionPass
+from .rope_decompose import RoPEDecompositionPass
 
 __all__ = [
     'Tensor',
@@ -21,6 +22,8 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SiLUOp',
+    'RoPEOp',
     'SoftmaxOp',
     'TransposeOp',
     'SliceOp',
@@ -31,4 +34,5 @@ __all__ = [
     'Precision',
     'OpGraph',
     'FusionPass',
+    'RoPEDecompositionPass',
 ]

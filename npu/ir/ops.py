@@ -801,9 +801,25 @@ class ConcatOp(Op):
     def __post_init__(self):
         Op.__init__(self, self.name, list(self.concat_inputs), [self.output])
 
-    def to_task(self, ctx: dict[str, Any]) -> list:
-        """Returns empty list — zero-cost, handled by allocator aliasing."""
-        return []
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        """Zero-cost for HWC channel-concat; CPU fallback otherwise."""
+        # Zero-cost path: HWC channel concat, all inputs 8-aligned for tiled layout.
+        if (
+            len(self.output.shape) == 3
+            and self.axis in (-1, 2)
+            and all(len(t.shape) == 3 for t in self.concat_inputs)
+            and all((t.shape[-1] % 8) == 0 for t in self.concat_inputs)
+        ):
+            return []
+
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='concat',
+            op_params={'axis': self.axis},
+            input_shapes=[t.shape for t in self.concat_inputs],
+            output_shapes=[self.output.shape],
+        )
 
     def __repr__(self) -> str:
         c_dims = [t.shape[-1] for t in self.concat_inputs]
@@ -838,22 +854,130 @@ class SigmoidOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> list:
-        """Lower to [AbstractLutUploadTask, AbstractSigmoidTask]."""
-        from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask
-        H, W, C = self.input.shape
-        upload = AbstractLutUploadTask(
-            op_name=f"{self.name}_lut_upload",
-            activation='sigmoid',
-        )
-        execute = AbstractSigmoidTask(
-            op_name=f"{self.name}_lut_exec",
-            C=C, H=H, W=W,
-        )
-        return [upload, execute]
+        """Lower to NPU LUT tasks for HWC tensors, CPU fallback otherwise."""
+        from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask, AbstractCpuTask
+
+        # NPU path: spatial HWC tensors.
+        if len(self.input.shape) == 3:
+            H, W, C = self.input.shape
+            upload = AbstractLutUploadTask(
+                op_name=f"{self.name}_lut_upload",
+                activation='sigmoid',
+            )
+            execute = AbstractSigmoidTask(
+                op_name=f"{self.name}_lut_exec",
+                C=C, H=H, W=W,
+            )
+            return [upload, execute]
+
+        # Fallback path: non-spatial tensors (e.g., [H, C] in LLM blocks).
+        return [AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='sigmoid',
+            op_params={},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )]
 
     def __repr__(self) -> str:
-        H, W, C = self.input.shape
-        return f"SigmoidOp({self.name}, {H}x{W}x{C})"
+        return f"SigmoidOp({self.name}, shape={self.input.shape})"
+
+
+# =============================================================================
+# SiLU Operation (NPU + CPU fallback)
+# =============================================================================
+
+@dataclass
+class SiLUOp(Op):
+    """SiLU/Swish activation: y = x * sigmoid(x).
+
+    For HWC tensors this lowers to NPU tasks:
+      LUT upload -> LUT execute(sigmoid) -> EW mul(input, sigmoid_out)
+    For non-HWC tensors it lowers to a CPU fallback op.
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> list:
+        from npu.npu.abstract import (
+            AbstractCpuTask,
+            AbstractElementwiseTask,
+            AbstractLutUploadTask,
+            AbstractSigmoidTask,
+        )
+
+        if len(self.input.shape) == 3:
+            H, W, C = self.input.shape
+            upload = AbstractLutUploadTask(
+                op_name=f"{self.name}_lut_upload",
+                activation='sigmoid',
+            )
+            execute = AbstractSigmoidTask(
+                op_name=f"{self.name}_lut_exec",
+                C=C, H=H, W=W,
+            )
+            mul_task = AbstractElementwiseTask(
+                op_name=f"{self.name}_mul",
+                op_type="Mul",
+                n_inputs=2,
+                shape=self.output.shape,
+            )
+            # Run mul in-place on output tensor: output = input * output(sigmoid(input))
+            mul_task._ir_inputs = [self.input, self.output]
+            mul_task._ir_outputs = [self.output]
+            return [upload, execute, mul_task]
+
+        return [AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='silu',
+            op_params={},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )]
+
+    def __repr__(self) -> str:
+        return f"SiLUOp({self.name}, shape={self.input.shape})"
+
+
+# =============================================================================
+# RoPE Operation (decomposed before lowering)
+# =============================================================================
+
+@dataclass
+class RoPEOp(Op):
+    """Rotary position embedding op.
+
+    Semantics: output = rope(input, cos, sin)
+    Expected for decomposition:
+      - input shape [..., D], D even
+      - cos/sin shape broadcast-compatible with input
+    """
+    name: str
+    input: Tensor
+    cos: Tensor
+    sin: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input, self.cos, self.sin], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> list:
+        # Fallback if decomposition pass is skipped.
+        from npu.npu.abstract import AbstractCpuTask
+        return [AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='rope',
+            op_params={},
+            input_shapes=[self.input.shape, self.cos.shape, self.sin.shape],
+            output_shapes=[self.output.shape],
+        )]
+
+    def __repr__(self) -> str:
+        return f"RoPEOp({self.name}, input={self.input.shape})"
 
 
 # =============================================================================
@@ -1174,6 +1298,8 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SiLUOp',
+    'RoPEOp',
     'SoftmaxOp',
     'TransposeOp',
     'SliceOp',

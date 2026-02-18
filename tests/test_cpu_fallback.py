@@ -9,7 +9,7 @@ from npu.npu.abstract import AbstractCpuTask
 from npu.ir import (
     Tensor, OpGraph, SoftmaxOp, TransposeOp, SliceOp,
     GatherOp, ScatterNDOp, WhereOp, EqualOp, ConcatOp, RoPEOp,
-    RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ShapeOp, ReduceSumOp,
+    RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ShapeOp, ReduceSumOp, RotaryEmbeddingOp,
 )
 from npu.lowering import LoweringPass
 
@@ -148,6 +148,14 @@ class TestCpuOps:
         np.testing.assert_allclose(div, np.array([2.0, 2.0, 2.0], dtype=np.float32), rtol=1e-5)
         np.testing.assert_array_equal(relu, np.array([0.0, 0.0, 2.0], dtype=np.float32))
         np.testing.assert_allclose(tanh, np.tanh(a), rtol=1e-5)
+
+    def test_rotary_embedding(self):
+        x = np.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=np.float32)  # groups=1, d_half=2
+        pos = np.array([[0]], dtype=np.int64)
+        cos = np.array([[1.0, 1.0]], dtype=np.float32)
+        sin = np.array([[0.0, 0.0]], dtype=np.float32)
+        [out] = CPU_OPS['rotary_embedding']([x, pos, cos, sin], {})
+        np.testing.assert_allclose(out, x, rtol=1e-5, atol=1e-5)
 
 
 # =============================================================================
@@ -458,6 +466,35 @@ class TestCpuOpsLowering:
         assert len(npu_graph.tasks) == 1
         assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
         assert npu_graph.tasks[0].cpu_op == 'reducesum'
+
+    def test_rotary_embedding_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(1, 1, 64), dtype="float32")
+        pos = Tensor(name="pos", shape=(1, 1), dtype="int64")
+        cos = Tensor(name="cos", shape=(8192, 32), dtype="float32")
+        sin = Tensor(name="sin", shape=(8192, 32), dtype="float32")
+        y = Tensor(name="y", shape=(1, 1, 64), dtype="float32")
+        graph.add_tensor(x)
+        graph.add_tensor(pos)
+        graph.add_tensor(cos)
+        graph.add_tensor(sin)
+        graph.add_tensor(y)
+        graph.add_op(RotaryEmbeddingOp(
+            name="rope_ort1",
+            input=x,
+            position_ids=pos,
+            cos_cache=cos,
+            sin_cache=sin,
+            output=y,
+        ))
+        graph.set_inputs(["x", "pos", "cos", "sin"])
+        graph.set_outputs(["y"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        task = npu_graph.tasks[0]
+        assert isinstance(task, AbstractCpuTask)
+        assert task.cpu_op == 'rotary_embedding'
 
 
 if __name__ == '__main__':

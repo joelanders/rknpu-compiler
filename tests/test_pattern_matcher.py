@@ -9,7 +9,8 @@ from onnx import helper, numpy_helper
 from npu.onnx import PatternMatcher
 from npu.ir import (MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp,
                     SigmoidOp, SiLUOp, RoPEOp, SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                    WhereOp, EqualOp, RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ReduceSumOp, ShapeOp)
+                    WhereOp, EqualOp, RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ReduceSumOp, ShapeOp,
+                    RotaryEmbeddingOp)
 
 
 def create_simple_matmul_onnx(M=1, K=128, N=256):
@@ -267,6 +268,22 @@ class TestPatternMatcher:
         matched = matcher.match(model)
         assert len(matched.ops) == 1
         assert isinstance(matched.ops[0], RoPEOp)
+
+    def test_match_rotary_embedding_ort_op(self):
+        """Test matching ORT RotaryEmbedding signature to RotaryEmbeddingOp."""
+        X = helper.make_tensor_value_info('X', onnx.TensorProto.FLOAT, [1, 1, 64])
+        P = helper.make_tensor_value_info('P', onnx.TensorProto.INT64, [1, 1])
+        C = helper.make_tensor_value_info('C', onnx.TensorProto.FLOAT, [8192, 32])
+        S = helper.make_tensor_value_info('S', onnx.TensorProto.FLOAT, [8192, 32])
+        Y = helper.make_tensor_value_info('Y', onnx.TensorProto.FLOAT, [1, 1, 64])
+        rope_node = helper.make_node('RotaryEmbedding', ['X', 'P', 'C', 'S'], ['Y'], name='rope_ort1')
+        graph = helper.make_graph([rope_node], 'rope_ort_graph', [X, P, C, S], [Y])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matched = PatternMatcher().match(model)
+        assert len(matched.ops) == 1
+        assert isinstance(matched.ops[0], RotaryEmbeddingOp)
 
     def test_match_simplified_layernorm(self):
         """Test matching SimplifiedLayerNormalization → RMSNormOp."""

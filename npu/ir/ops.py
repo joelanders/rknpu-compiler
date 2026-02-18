@@ -1104,6 +1104,33 @@ class RoPEOp(Op):
         return f"RoPEOp({self.name}, input={self.input.shape})"
 
 
+@dataclass
+class RotaryEmbeddingOp(Op):
+    """ONNX Runtime RotaryEmbedding op with position_ids + cos/sin caches."""
+    name: str
+    input: Tensor
+    position_ids: Tensor
+    cos_cache: Tensor
+    sin_cache: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input, self.position_ids, self.cos_cache, self.sin_cache], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='rotary_embedding',
+            op_params={},
+            input_shapes=[self.input.shape, self.position_ids.shape, self.cos_cache.shape, self.sin_cache.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"RotaryEmbeddingOp({self.name}, input={self.input.shape})"
+
+
 # =============================================================================
 # Softmax Operation (CPU fallback)
 # =============================================================================
@@ -1498,6 +1525,7 @@ __all__ = [
     'SigmoidOp',
     'SiLUOp',
     'RoPEOp',
+    'RotaryEmbeddingOp',
     'SoftmaxOp',
     'GroupQueryAttentionOp',
     'TransposeOp',

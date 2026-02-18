@@ -40,6 +40,9 @@ Increase end-to-end LLM throughput by maximizing on-NPU execution and minimizing
 - Added safe elementwise lowering split:
   NPU EW only for `Add`/`Mul`; unsupported variants (`Sub`/`Div`/`Tanh`/`Relu`)
   now lower to CPU fallback instead of failing regcmd generation.
+- Fixed ONNX Runtime `RotaryEmbedding` parsing to its 4-input signature
+  (`x, position_ids, cos_cache, sin_cache`) and added a dedicated CPU op.
+  This removes the previous bad RoPE decomposition path for ORT exports.
 
 5. `WS5` NPU Softmax bring-up
 - Status: `in_progress`

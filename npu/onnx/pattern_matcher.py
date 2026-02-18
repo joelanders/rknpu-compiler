@@ -10,7 +10,7 @@ import numpy as np
 
 from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
 from ..ir import (Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, ReduceSumOp, ShapeOp,
-                  LayerNormOp, RMSNormOp, SkipRMSNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp, SiLUOp, RoPEOp,
+                  LayerNormOp, RMSNormOp, SkipRMSNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp, SiLUOp, RoPEOp, RotaryEmbeddingOp,
                   SoftmaxOp, GroupQueryAttentionOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
                   WhereOp, EqualOp, Precision)
 
@@ -875,20 +875,31 @@ class PatternMatcher:
 
         Expected input order: [x, cos, sin]
         """
-        if len(node.input) < 3:
-            raise ValueError(f"RoPE node '{node.name}' expects at least 3 inputs [x, cos, sin]")
+        # ONNX Runtime RotaryEmbedding variant:
+        #   [x, position_ids, cos_cache, sin_cache]
+        if len(node.input) >= 4:
+            x = graph.get_tensor(node.input[0])
+            pos = graph.get_tensor(node.input[1])
+            cos = graph.get_tensor(node.input[2])
+            sin = graph.get_tensor(node.input[3])
+            out = graph.get_tensor(node.output[0])
+            return RotaryEmbeddingOp(
+                name=node.name,
+                input=x,
+                position_ids=pos,
+                cos_cache=cos,
+                sin_cache=sin,
+                output=out,
+            )
 
+        # Legacy/custom variant: [x, cos, sin]
+        if len(node.input) < 3:
+            raise ValueError(f"RoPE node '{node.name}' expects at least 3 inputs")
         x = graph.get_tensor(node.input[0])
         cos = graph.get_tensor(node.input[1])
         sin = graph.get_tensor(node.input[2])
         out = graph.get_tensor(node.output[0])
-        return RoPEOp(
-            name=node.name,
-            input=x,
-            cos=cos,
-            sin=sin,
-            output=out,
-        )
+        return RoPEOp(name=node.name, input=x, cos=cos, sin=sin, output=out)
 
     def _match_layernorm(self, node: Any, graph: OpGraph) -> LayerNormOp:
         """Match LayerNormalization node.

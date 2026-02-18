@@ -51,6 +51,40 @@ def _cpu_rope(inputs, params):
     return [x * cos + rot * sin]
 
 
+def _cpu_rotary_embedding(inputs, params):
+    """ONNX Runtime RotaryEmbedding reference for [x, position_ids, cos_cache, sin_cache]."""
+    x = inputs[0].astype(np.float32)
+    position_ids = inputs[1].astype(np.int64)
+    cos_cache = inputs[2].astype(np.float32)
+    sin_cache = inputs[3].astype(np.float32)
+
+    d_half = int(cos_cache.shape[-1])
+    rotary_dim = d_half * 2
+    x_last = int(x.shape[-1])
+    if rotary_dim <= 0 or x_last < rotary_dim:
+        raise ValueError(f"Invalid rotary dims: x_last={x_last}, rotary_dim={rotary_dim}")
+    if x_last % rotary_dim != 0:
+        raise ValueError(f"x_last={x_last} must be multiple of rotary_dim={rotary_dim}")
+
+    groups = x_last // rotary_dim
+    xg = x.reshape(*x.shape[:-1], groups, rotary_dim)
+    x1 = xg[..., :d_half]
+    x2 = xg[..., d_half:rotary_dim]
+
+    pos = position_ids
+    while pos.ndim < x.ndim - 1:
+        pos = np.expand_dims(pos, axis=0)
+    cos = cos_cache[pos]  # [..., d_half]
+    sin = sin_cache[pos]  # [..., d_half]
+    cos = np.expand_dims(cos, axis=-2)  # [..., 1, d_half]
+    sin = np.expand_dims(sin, axis=-2)
+
+    out1 = x1 * cos - x2 * sin
+    out2 = x2 * cos + x1 * sin
+    out = np.concatenate([out1, out2], axis=-1).reshape(x.shape)
+    return [out]
+
+
 def _cpu_rmsnorm(inputs, params):
     """RMSNorm: x / sqrt(mean(x^2) + eps) * weight."""
     x, weight = inputs[0], inputs[1]
@@ -238,6 +272,7 @@ CPU_OPS = {
     'silu': _cpu_silu,
     'concat': _cpu_concat,
     'rope': _cpu_rope,
+    'rotary_embedding': _cpu_rotary_embedding,
     'rmsnorm': _cpu_rmsnorm,
     'skip_rmsnorm': _cpu_skip_rmsnorm,
     'group_query_attention': _cpu_group_query_attention,

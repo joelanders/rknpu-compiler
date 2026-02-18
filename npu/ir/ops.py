@@ -124,16 +124,55 @@ class MatmulOp(Op):
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
         """Lower to AbstractMatmulTask(s).
 
-        Returns a single task for N <= 8192, or multiple tasks for N > 8192
-        (N-tiling required). When bias is set, appends an EW Add task.
+        Returns a single task for small M/N, or multiple tasks for:
+        - N > 8192 (N-tiling)
+        - M_padded + 1 > 1023 (M-tiling, 10-bit register limit)
+        When bias is set, appends an EW Add task.
         """
         from npu.npu.abstract import AbstractMatmulTask, AbstractElementwiseTask
+        from npu.npu.alignment import pad_m as _pad_m, align_up as _align_up
 
         # NPU_MAX_N_PER_SUBMIT = 8192 (from rknpu-py hardware limits)
         MAX_N_PER_TILE = 8192
+        # feature_grains 10-bit limit: Mp + 1 <= 1023
+        MAX_M = 1020  # largest multiple of 4 where pad_m(M) + 1 <= 1023
 
-        # Single task case: N <= 8192
-        if self.N <= MAX_N_PER_TILE:
+        # Check if M-tiling is needed
+        Mp = _pad_m(self.M)
+        needs_m_tiling = Mp + 1 > 1023
+
+        # Also check CBUF capacity (same as Conv2D 1x1 path)
+        from npu.npu.regcmd_gen import compute_m_tile
+        K_eff = _align_up(self.K, 32)
+        m_tile_cbuf = compute_m_tile(K_eff, Mp)
+        if m_tile_cbuf < Mp:
+            needs_m_tiling = True
+        # Always use the minimum of register limit and CBUF limit
+        MAX_M = min(MAX_M, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M
+
+        if needs_m_tiling:
+            # M-tiling: split along M dimension
+            tasks = []
+            m_offset = 0
+            tile_idx = 0
+
+            while m_offset < self.M:
+                M_tile = min(MAX_M, self.M - m_offset)
+                task = AbstractMatmulTask(
+                    op_name=f"{self.name}_mtile{tile_idx}",
+                    M=self.M,
+                    K=self.K,
+                    N=self.N,
+                    precision=self.precision,
+                    relu=self.relu,
+                    M_tile=M_tile,
+                    is_mtile=True,
+                    m_offset=m_offset,
+                )
+                tasks.append(task)
+                m_offset += M_tile
+                tile_idx += 1
+        elif self.N <= MAX_N_PER_TILE:
             compute_task = AbstractMatmulTask(
                 op_name=self.name,
                 M=self.M,
@@ -400,13 +439,19 @@ class LayerNormOp(Op):
         Op.__init__(self, self.name, inputs, [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        """Lower to AbstractLayerNormTask."""
-        from npu.npu.abstract import AbstractLayerNormTask
-        return AbstractLayerNormTask(
+        """Lower to AbstractCpuTask (CPU fallback for LayerNorm)."""
+        from npu.npu.abstract import AbstractCpuTask
+        inputs_shapes = [self.input.shape]
+        if self.weight is not None:
+            inputs_shapes.append(self.weight.shape)
+        if self.bias is not None:
+            inputs_shapes.append(self.bias.shape)
+        return AbstractCpuTask(
             op_name=self.name,
-            shape=self.input.shape,
-            normalized_shape=self.normalized_shape,
-            eps=self.eps,
+            cpu_op='layer_norm',
+            op_params={'eps': self.eps, 'normalized_shape': list(self.normalized_shape)},
+            input_shapes=inputs_shapes,
+            output_shapes=[self.output.shape],
         )
 
 
@@ -1132,6 +1177,44 @@ class RotaryEmbeddingOp(Op):
 
 
 # =============================================================================
+# Sigmoid CPU Fallback Operation (for 2D linear data)
+# =============================================================================
+
+@dataclass
+class SigmoidCpuOp(Op):
+    """Sigmoid activation — CPU fallback for 2D (non-HWC) tensors.
+
+    The NPU sigmoid LUT expects spatial [C/8, H, W, 8] layout. For 2D
+    linear data (e.g., after MatMul in MLP blocks), we use CPU fallback.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor (shape: [M, N], 2D)
+        output: Output tensor (shape: [M, N], same as input)
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        """Lower to AbstractCpuTask for sigmoid."""
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='sigmoid',
+            op_params={},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"SigmoidCpuOp({self.name}, shape={self.input.shape})"
+
+
+# =============================================================================
 # Softmax Operation (CPU fallback)
 # =============================================================================
 
@@ -1516,6 +1599,127 @@ class EqualOp(Op):
 
 
 # =============================================================================
+# Pow Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class PowOp(Op):
+    """Pow operation — CPU fallback.
+
+    Rockchip also uses CPU fallback for Pow. Typically appears in
+    decomposed LayerNorm (Pow(x, 2) for variance computation).
+
+    Attributes:
+        name: Operation name
+        base: Base tensor
+        exponent: Exponent tensor
+        output: Output tensor
+    """
+    name: str
+    base: Tensor
+    exponent: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.base, self.exponent], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='pow',
+            op_params={},
+            input_shapes=[self.base.shape, self.exponent.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"PowOp({self.name})"
+
+
+# =============================================================================
+# Sqrt Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class SqrtOp(Op):
+    """Sqrt operation — CPU fallback.
+
+    Rockchip also uses CPU fallback for Sqrt. Typically appears in
+    decomposed LayerNorm (sqrt of variance + epsilon).
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        output: Output tensor
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='sqrt',
+            op_params={},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )
+
+    def __repr__(self) -> str:
+        return f"SqrtOp({self.name})"
+
+
+# =============================================================================
+# Split Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class SplitOp(Op):
+    """Split operation — CPU fallback.
+
+    Splits a tensor into multiple parts along an axis.
+    Rockchip also uses CPU fallback for Split (especially int64).
+    Typically used by torch.chunk in attention blocks.
+
+    Attributes:
+        name: Operation name
+        input: Input tensor
+        outputs: List of output tensors
+        axis: Axis along which to split
+        split_sizes: Size of each split
+    """
+    name: str
+    input: Tensor
+    outputs: list[Tensor]
+    axis: int
+    split_sizes: tuple[int, ...]
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], self.outputs)
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='split',
+            op_params={
+                'axis': self.axis,
+                'split_sizes': list(self.split_sizes),
+            },
+            input_shapes=[self.input.shape],
+            output_shapes=[o.shape for o in self.outputs],
+        )
+
+    def __repr__(self) -> str:
+        return f"SplitOp({self.name}, axis={self.axis}, sizes={self.split_sizes})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -1537,6 +1741,7 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SigmoidCpuOp',
     'SiLUOp',
     'RoPEOp',
     'RotaryEmbeddingOp',
@@ -1548,6 +1753,9 @@ __all__ = [
     'ScatterNDOp',
     'WhereOp',
     'EqualOp',
+    'PowOp',
+    'SqrtOp',
+    'SplitOp',
 
     # Precision
     'Precision',

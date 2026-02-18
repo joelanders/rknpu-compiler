@@ -353,12 +353,14 @@ class ExecPlanBuilder:
 
         # Track CPU tasks for segmented execution
         cpu_tasks = {}  # task_index → AbstractCpuTask
+        cpu_task_positions = {}  # task_index → HW task count at that point
 
         # Generate hardware tasks for each abstract task
         for task_index, abstract_task in enumerate(npu_graph.tasks):
             # CPU tasks skip HW regcmd generation
             if isinstance(abstract_task, AbstractCpuTask):
                 cpu_tasks[task_index] = abstract_task
+                cpu_task_positions[task_index] = len(plan.tasks)  # HW count so far
                 continue
 
             hw_result = self._build_hw_task(abstract_task, npu_graph, regcmd_generator)
@@ -402,6 +404,7 @@ class ExecPlanBuilder:
 
         # Store CPU task metadata for segmented execution
         plan.metadata['cpu_tasks'] = cpu_tasks
+        plan.metadata['cpu_task_positions'] = cpu_task_positions
 
         # Pack RegCmds into buffer
         plan.pack_regcmds()

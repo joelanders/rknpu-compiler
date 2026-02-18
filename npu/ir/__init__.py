@@ -2,10 +2,38 @@
 """IR package exports."""
 
 from .tensors import Tensor
-from .ops import (Op, MatmulOp, ElementwiseOp, ReduceMeanOp, ReduceSumOp, ShapeOp, LayerNormOp,
-                  RMSNormOp, SkipRMSNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp,
-                  SiLUOp, RoPEOp, RotaryEmbeddingOp, SoftmaxOp, GroupQueryAttentionOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                  WhereOp, EqualOp, Precision)
+from .ops import (
+    Op,
+    MatmulOp,
+    ElementwiseOp,
+    ReduceMeanOp,
+    ReduceSumOp,
+    ShapeOp,
+    LayerNormOp,
+    RMSNormOp,
+    SkipRMSNormOp,
+    CastOp,
+    Conv2DOp,
+    MaxPoolOp,
+    ConcatOp,
+    SigmoidOp,
+    SigmoidCpuOp,
+    SiLUOp,
+    RoPEOp,
+    RotaryEmbeddingOp,
+    SoftmaxOp,
+    GroupQueryAttentionOp,
+    TransposeOp,
+    SliceOp,
+    GatherOp,
+    ScatterNDOp,
+    WhereOp,
+    EqualOp,
+    PowOp,
+    SqrtOp,
+    SplitOp,
+    Precision,
+)
 from .graph import OpGraph
 from .fusion import FusionPass
 from .rope_decompose import RoPEDecompositionPass
@@ -26,6 +54,7 @@ __all__ = [
     'MaxPoolOp',
     'ConcatOp',
     'SigmoidOp',
+    'SigmoidCpuOp',
     'SiLUOp',
     'RoPEOp',
     'RotaryEmbeddingOp',
@@ -37,6 +66,9 @@ __all__ = [
     'ScatterNDOp',
     'WhereOp',
     'EqualOp',
+    'PowOp',
+    'SqrtOp',
+    'SplitOp',
     'Precision',
     'OpGraph',
     'FusionPass',

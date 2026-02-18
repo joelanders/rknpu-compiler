@@ -53,10 +53,10 @@ def _cpu_rope(inputs, params):
 
 def _apply_rotary_embedding_cache(x, position_ids, cos_cache, sin_cache):
     """Apply ORT rotary cache to x with shape [..., H*D]."""
-    x = x.astype(np.float32)
-    position_ids = position_ids.astype(np.int64)
-    cos_cache = cos_cache.astype(np.float32)
-    sin_cache = sin_cache.astype(np.float32)
+    x = x.astype(np.float32, copy=False)
+    position_ids = position_ids.astype(np.int64, copy=False)
+    cos_cache = cos_cache.astype(np.float32, copy=False)
+    sin_cache = sin_cache.astype(np.float32, copy=False)
 
     d_half = int(cos_cache.shape[-1])
     rotary_dim = d_half * 2
@@ -121,9 +121,9 @@ def _cpu_group_query_attention(inputs, params):
     if len(inputs) < 3:
         raise ValueError(f"group_query_attention expects at least 3 inputs, got {len(inputs)}")
 
-    q_flat = inputs[0].astype(np.float32)
-    k_flat = inputs[1].astype(np.float32)
-    v_flat = inputs[2].astype(np.float32)
+    q_flat = inputs[0].astype(np.float32, copy=False)
+    k_flat = inputs[1].astype(np.float32, copy=False)
+    v_flat = inputs[2].astype(np.float32, copy=False)
     idx = 3
 
     has_rotary = bool(params.get('has_rotary', False))
@@ -159,10 +159,10 @@ def _cpu_group_query_attention(inputs, params):
     past_k = None
     past_v = None
     if has_past_key and idx < len(inputs):
-        past_k = inputs[idx].astype(np.float32) if inputs[idx].size > 0 else None
+        past_k = inputs[idx].astype(np.float32, copy=False) if inputs[idx].size > 0 else None
         idx += 1
     if has_past_value and idx < len(inputs):
-        past_v = inputs[idx].astype(np.float32) if inputs[idx].size > 0 else None
+        past_v = inputs[idx].astype(np.float32, copy=False) if inputs[idx].size > 0 else None
         idx += 1
 
     if past_k is not None and past_v is not None and past_k.ndim == 4 and past_v.ndim == 4:
@@ -185,7 +185,7 @@ def _cpu_group_query_attention(inputs, params):
 
     # Optional additive attention bias/mask input.
     if has_attn_mask and idx < len(inputs) and inputs[idx].size > 0:
-        mask = inputs[idx].astype(np.float32)
+        mask = inputs[idx].astype(np.float32, copy=False)
         # Typical mask forms: [B,1,Sq,St], [B,1,1,St], [B,Sq,St]
         if mask.ndim == 3:
             mask = mask[:, None, None, :, :]
@@ -200,11 +200,11 @@ def _cpu_group_query_attention(inputs, params):
         # Present for API compatibility; currently not needed by this reference path.
         _ = inputs[idx]
 
-    scores = scores - np.max(scores, axis=-1, keepdims=True)
-    probs = np.exp(scores)
-    probs /= np.sum(probs, axis=-1, keepdims=True)
+    scores -= np.max(scores, axis=-1, keepdims=True)
+    np.exp(scores, out=scores)
+    scores /= np.sum(scores, axis=-1, keepdims=True)
 
-    ctx = np.einsum("bgrst,bgtd->bgrsd", probs, v_total)  # [B,Hkv,rep,Sq,D]
+    ctx = np.einsum("bgrst,bgtd->bgrsd", scores, v_total)  # [B,Hkv,rep,Sq,D]
     out = ctx.reshape(B, num_heads, S_q, head_dim).transpose(0, 2, 1, 3)
     out = out.reshape(B, S_q, num_heads * head_dim)
 

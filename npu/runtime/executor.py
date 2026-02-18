@@ -16,6 +16,11 @@ from .device import Device, MEM_TASK, RknpuTask
 from ..npu.alignment import align_up, pad_m
 from .scatter_gather import (scatter_conv2d_feature, scatter_elementwise,
                              gather_conv2d_output, gather_elementwise)
+try:
+    from .npu_transpose import scatter_feature_neon, gather_conv_output_neon
+    _HAS_NEON = True
+except (ImportError, OSError):
+    _HAS_NEON = False
 
 if TYPE_CHECKING:
     from .exec_plan import ExecPlan
@@ -289,7 +294,12 @@ class Executor:
                     K_al = align_up(K, 32)
                     Mp_local = pad_m(M)
                     inp = buf.as_np(np.float16, count=Mp_local * K_al)
-                    _scatter_to_feature(inp, data, M, K, K_al, Mp_local, 8)
+                    if _HAS_NEON:
+                        G = K_al // 8
+                        result = scatter_feature_neon(data, M, K, G, Mp_local)
+                        np.copyto(inp[:result.size], result)
+                    else:
+                        _scatter_to_feature(inp, data, M, K, K_al, Mp_local, 8)
                     self._trace('DMA →', f"'{name}'  scatter {M}×{K} FP16")
 
                 self.device.sync_to_device(buf)
@@ -374,7 +384,8 @@ class Executor:
     def _execute_single_submission(self, plan, buffers, regcmd_buf, task_buf,
                                     addr_ranges, op_type, Mp, N_aligned, C2_out):
         """Execute with single submission (current behavior for non-tiled ops)."""
-        from rknpu.compute import _gather_from_feature
+        if not _HAS_NEON:
+            from rknpu.compute import _gather_from_feature
 
         # Patch RegCmds with actual DMA addresses (range-based)
         regcmds = self._patch_regcmds(plan.regcmd_buffer, addr_ranges)
@@ -430,7 +441,11 @@ class Executor:
             elif op_type == 'matmul' and len(output_info.shape) == 2:
                 M, N = output_info.shape
                 out = buf.as_np(np.float16, count=Mp * N_aligned)
-                outputs[name] = _gather_from_feature(out, M, N, N_aligned, Mp, C2_out)
+                if _HAS_NEON:
+                    G = N_aligned // 8
+                    outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
+                else:
+                    outputs[name] = _gather_from_feature(out, M, N, N_aligned, Mp, C2_out)
             elif op_type == 'elementwise':
                 H, C = output_info.shape
                 C_al = align_up(C, 16)
@@ -452,7 +467,8 @@ class Executor:
         Intermediate matmul outputs use hardware fp32→fp16 conversion
         (DPU fp32tofp16_en=1) so no CPU intervention is needed between tasks.
         """
-        from rknpu.compute import _gather_from_feature
+        if not _HAS_NEON:
+            from rknpu.compute import _gather_from_feature
 
         num_tasks = len(plan.tasks)
         task_size = ctypes.sizeof(RknpuTask)
@@ -523,7 +539,11 @@ class Executor:
 
                 if name in matmul_outputs:
                     out = buf.as_np(np.float16, count=Mp_local * N_al)
-                    outputs[name] = _gather_from_feature(out, M, N, N_al, Mp_local, C2_out)
+                    if _HAS_NEON:
+                        G = N_al // 8
+                        outputs[name] = gather_conv_output_neon(out, G, M, N, Mp_local)
+                    else:
+                        outputs[name] = _gather_from_feature(out, M, N, N_al, Mp_local, C2_out)
                 else:
                     C_al = align_up(N, 16)
                     npu_data = buf.as_np(np.float16, count=C_al * Mp_local)
@@ -543,7 +563,8 @@ class Executor:
         After each submission we read back the tile, gather it, and place it
         into the correct slice of the CPU-side result array.
         """
-        from rknpu.compute import _gather_from_feature
+        if not _HAS_NEON:
+            from rknpu.compute import _gather_from_feature
 
         if not plan.outputs:
             return {}
@@ -604,9 +625,13 @@ class Executor:
                 self.device.sync_from_device(output_buf)
 
                 tile_out = output_buf.as_np(np.float16, count=mp * n_tile_aligned)
-                tile_gathered = _gather_from_feature(
-                    tile_out, m_tile, n_tile, n_tile_aligned, mp, C2_out
-                )
+                if _HAS_NEON:
+                    G = n_tile_aligned // 8
+                    tile_gathered = gather_conv_output_neon(tile_out, G, m_tile, n_tile, mp)
+                else:
+                    tile_gathered = _gather_from_feature(
+                        tile_out, m_tile, n_tile, n_tile_aligned, mp, C2_out
+                    )
 
                 self._trace('DMA ←', f"'{output_name}'  gather tile {task_idx}  {m_tile}×{n_tile} → result[:, {n_offset}:{n_offset+n_tile}]")
 

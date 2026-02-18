@@ -23,7 +23,8 @@ C2 = 8  # FP16 channel group size (used by all scatter/gather functions)
 # Try to load NEON C extension
 try:
     from .npu_transpose import (
-        gather_spatial_neon, scatter_spatial_neon, gather_conv_output_neon)
+        gather_spatial_neon, scatter_spatial_neon, gather_conv_output_neon,
+        scatter_feature_neon)
     _HAS_NEON = True
 except (ImportError, OSError):
     _HAS_NEON = False
@@ -66,6 +67,12 @@ def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
 
 def scatter_elementwise(buf_np, data_fp16, H, C, C_al, Mp):
     """Scatter [H, C] FP16 data into NPU matmul-style [C_al/8, Mp, 1, 8] layout."""
+    if _HAS_NEON:
+        G = C_al // 8
+        result = scatter_feature_neon(data_fp16, H, C, G, Mp)
+        np.copyto(buf_np[:result.size], result)
+        return
+
     padded = np.zeros((Mp, C_al), dtype=np.float16)
     padded[:H, :C] = data_fp16.reshape(H, C)
     tiled = padded.reshape(Mp, C_al // 8, 8).transpose(1, 0, 2)
@@ -104,6 +111,10 @@ def gather_pool_output(npu_data, C, H_out, W_out, C_al):
 def gather_elementwise(npu_data, H, C, C_al, Mp):
     """Gather NPU matmul-style [C_al/8, Mp, 1, 8] layout into [H, C] float32."""
     G = C_al // 8
+    if _HAS_NEON:
+        flat = gather_conv_output_neon(npu_data, G, H, C, Mp)
+        return flat.astype(np.float32)
+
     tiled = npu_data[:G * Mp * 8].reshape(G, Mp, 8)
     linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(Mp, C_al)
     return linear[:H, :C].astype(np.float32)

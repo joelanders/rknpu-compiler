@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * NEON-accelerated scatter/gather for RK3588 NPU tiled FP16 layouts.
  *
- * Three functions exposed via ctypes:
+ * Four functions exposed via ctypes:
  *   npu_gather_spatial  — [G, H, W, 8] → [H, W, G*8]
  *   npu_scatter_spatial — [H, W, C] → [G, H, W, 8]  (zero-pads partial group)
  *   npu_gather_conv_output — [G, M_pad, 8] → [M, N]  (slice M_pad→M, G*8→N)
+ *   npu_scatter_feature — [M, K] → [G, Mp, 8]  (zero-pads K→G*8 and M→Mp)
  *
  * Compile:  gcc -O2 -march=armv8-a+fp16 -shared -fPIC -o npu_transpose.so npu_transpose.c
  */
@@ -65,6 +66,35 @@ void npu_scatter_spatial(const uint16_t *src, uint16_t *dst,
                     vst1q_u16(out, vdupq_n_u16(0));
                 }
             }
+        }
+    }
+}
+
+/* Scatter feature: CPU [M, K] → NPU [G, Mp, 8]
+ *
+ * Zero-pads both K→G*8 (partial last group) and M→Mp (row padding).
+ * G-outer loop writes each group's slab sequentially.
+ */
+void npu_scatter_feature(const uint16_t *src, uint16_t *dst,
+                          int M, int K, int G, int Mp)
+{
+    const int Mp8 = Mp * 8;
+    memset(dst, 0, (size_t)G * Mp8 * sizeof(uint16_t));
+    for (int m = 0; m < M; m++) {
+        const uint16_t *row = src + m * K;
+        int k = 0;
+        for (int g = 0; g < G; g++) {
+            uint16_t *out = dst + g * Mp8 + m * 8;
+            int remaining = K - k;
+            if (remaining >= 8) {
+                vst1q_u16(out, vld1q_u16(row + k));
+            } else if (remaining > 0) {
+                uint16_t tmp[8] = {0};
+                memcpy(tmp, row + k, remaining * sizeof(uint16_t));
+                vst1q_u16(out, vld1q_u16(tmp));
+            }
+            /* else: padding group, already zeroed by memset */
+            k += 8;
         }
     }
 }

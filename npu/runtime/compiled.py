@@ -20,13 +20,20 @@ from ..lowering.lower import LoweringPass
 from ..npu.allocator import Allocator
 from ..npu.regcmd_gen import RegCmdGenerator
 
-# rknpu-py layout helpers (loaded lazily)
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.compute import _scatter_to_feature, _gather_from_feature
+# NEON-accelerated scatter/gather (preferred) with rknpu-py fallback
 from .weight_pack import pack_weight
 from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
                              scatter_elementwise, gather_conv2d_output,
                              gather_pool_output, gather_elementwise)
+try:
+    from .npu_transpose import scatter_feature_neon, gather_conv_output_neon
+    _HAS_NEON = True
+except (ImportError, OSError):
+    _HAS_NEON = False
+
+# rknpu-py fallback for non-NEON paths
+sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+from rknpu.compute import _scatter_to_feature, _gather_from_feature
 from .cpu_ops import CPU_OPS
 
 from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
@@ -594,7 +601,12 @@ class CompiledModel:
                 scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
             elif meta[0] == 'matmul':
                 _, M, K, K_al, Mp = meta
-                _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+                if _HAS_NEON:
+                    G = K_al // 8
+                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                    np.copyto(buf_view[:result.size], result)
+                else:
+                    _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
 
         # 2. Sync only input regions to device (not the entire buffer).
         # Weights are synced once at compile time and don't change.
@@ -730,7 +742,11 @@ class CompiledModel:
             elif meta[0] == 'matmul':
                 _, M, N, N_al, Mp, C2 = meta
                 out = self._tensor_np(name, np.float16)
-                outputs[name] = _gather_from_feature(out, M, N, N_al, Mp, C2)
+                if _HAS_NEON:
+                    G = N_al // 8
+                    outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
+                else:
+                    outputs[name] = _gather_from_feature(out, M, N, N_al, Mp, C2)
 
     def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
         """Gather inputs for a CPU task from DMA buffer or outputs dict."""
@@ -754,7 +770,11 @@ class CompiledModel:
                     elif meta[0] == 'matmul':
                         _, M, N, N_al, Mp, C2 = meta
                         out_data = self._tensor_np(inp_name, np.float16)
-                        arr = _gather_from_feature(out_data, M, N, N_al, Mp, C2)
+                        if _HAS_NEON:
+                            G = N_al // 8
+                            arr = gather_conv_output_neon(out_data, G, M, N, Mp)
+                        else:
+                            arr = _gather_from_feature(out_data, M, N, N_al, Mp, C2)
                     else:
                         arr = npu_data.astype(np.float32)
                     cpu_inputs.append(arr)
@@ -787,7 +807,12 @@ class CompiledModel:
                     buf = self._tensor_np(out_name, np.float16)
                     if meta[0] == 'matmul':
                         _, M, K, K_al, Mp = meta
-                        _scatter_to_feature(buf, result_fp16, M, K, K_al, Mp, 8)
+                        if _HAS_NEON:
+                            G = K_al // 8
+                            result_neon = scatter_feature_neon(result_fp16, M, K, G, Mp)
+                            np.copyto(buf[:result_neon.size], result_neon)
+                        else:
+                            _scatter_to_feature(buf, result_fp16, M, K, K_al, Mp, 8)
                 else:
                     # Fallback: flat FP16 write (for graph outputs or CPU-to-CPU)
                     buf = self._tensor_np(out_name, np.float16)

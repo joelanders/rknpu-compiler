@@ -4,6 +4,7 @@
 from .exec_plan import ExecPlan, ExecPlanBuilder
 from .executor import Executor, ExecResult
 from .compiled import CompiledModel
+from .llm import LLMIO, LLMRunner, DecodeResult
 
 __all__ = [
     'ExecPlan',
@@ -11,4 +12,7 @@ __all__ = [
     'Executor',
     'ExecResult',
     'CompiledModel',
+    'LLMIO',
+    'LLMRunner',
+    'DecodeResult',
 ]

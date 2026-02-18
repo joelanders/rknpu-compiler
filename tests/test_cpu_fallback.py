@@ -126,6 +126,36 @@ class TestCpuOps:
         )
         assert out.shape == (1, 1, 4)
 
+    def test_group_query_attention_matches_repeat_reference(self):
+        """Grouped-head implementation should match legacy repeat-based reference."""
+        rng = np.random.default_rng(0)
+        B, Sq, Sk = 1, 2, 3
+        num_heads, kv_heads, d = 4, 2, 8
+        q = rng.standard_normal((B, Sq, num_heads * d), dtype=np.float32)
+        k = rng.standard_normal((B, Sk, kv_heads * d), dtype=np.float32)
+        v = rng.standard_normal((B, Sk, kv_heads * d), dtype=np.float32)
+        scale = 1.0 / np.sqrt(d)
+
+        [out] = CPU_OPS['group_query_attention'](
+            [q, k, v],
+            {'num_heads': num_heads, 'kv_num_heads': kv_heads, 'scale': scale, 'output_count': 1},
+        )
+
+        # Reference with explicit repeat across KV groups.
+        qh = q.reshape(B, Sq, num_heads, d).transpose(0, 2, 1, 3)
+        kh = k.reshape(B, Sk, kv_heads, d).transpose(0, 2, 1, 3)
+        vh = v.reshape(B, Sk, kv_heads, d).transpose(0, 2, 1, 3)
+        rep = num_heads // kv_heads
+        kh_rep = np.repeat(kh, rep, axis=1)
+        vh_rep = np.repeat(vh, rep, axis=1)
+        scores = np.matmul(qh, np.swapaxes(kh_rep, -1, -2)) * scale
+        scores = scores - np.max(scores, axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs /= np.sum(probs, axis=-1, keepdims=True)
+        ref = np.matmul(probs, vh_rep).transpose(0, 2, 1, 3).reshape(B, Sq, num_heads * d)
+
+        np.testing.assert_allclose(out, ref, rtol=1e-5, atol=1e-5)
+
     def test_shape(self):
         x = np.zeros((2, 3, 4), dtype=np.float32)
         [out] = CPU_OPS['shape']([x], {})

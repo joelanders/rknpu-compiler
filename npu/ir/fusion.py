@@ -10,7 +10,15 @@ Patterns:
 from __future__ import annotations
 
 from .graph import OpGraph
-from .ops import MatmulOp, Conv2DOp, ElementwiseOp, SigmoidOp, SiLUOp
+from .ops import (
+    MatmulOp,
+    Conv2DOp,
+    ElementwiseOp,
+    SigmoidOp,
+    SiLUOp,
+    RotaryEmbeddingOp,
+    GroupQueryAttentionOp,
+)
 from .tensors import Tensor
 
 
@@ -24,8 +32,89 @@ class FusionPass:
             changed = False
             changed |= self._fuse_relu(graph)
             changed |= self._fuse_bias(graph)
+            changed |= self._fuse_rotary_into_gqa(graph)
             changed |= self._fuse_silu(graph)
         return graph
+
+    def _fuse_rotary_into_gqa(self, graph: OpGraph) -> bool:
+        """Fuse RotaryEmbedding(q) + RotaryEmbedding(k) into GroupQueryAttention.
+
+        Pattern:
+          q_raw -> RotaryEmbedding -> q_rot
+          k_raw -> RotaryEmbedding -> k_rot
+          q_rot,k_rot,v,... -> GroupQueryAttention -> ...
+        Rewritten:
+          q_raw,k_raw,v,pos,cos,sin,... -> GroupQueryAttention(has_rotary=True)
+        """
+        for op in list(graph.ops):
+            if not isinstance(op, GroupQueryAttentionOp):
+                continue
+
+            q_rot = op.query
+            k_rot = op.key
+            q_rot_op = q_rot.producer
+            k_rot_op = k_rot.producer
+            if not isinstance(q_rot_op, RotaryEmbeddingOp):
+                continue
+            if not isinstance(k_rot_op, RotaryEmbeddingOp):
+                continue
+
+            # Keep rewrite conservative.
+            if len(q_rot.users) != 1 or len(k_rot.users) != 1:
+                continue
+            if not (
+                q_rot_op.position_ids.name == k_rot_op.position_ids.name
+                and q_rot_op.cos_cache.name == k_rot_op.cos_cache.name
+                and q_rot_op.sin_cache.name == k_rot_op.sin_cache.name
+            ):
+                continue
+
+            # Remove old op connections from input tensors.
+            for t in op.inputs:
+                if op in t.users:
+                    t.users.remove(op)
+            for rope_op in (q_rot_op, k_rot_op):
+                for t in rope_op.inputs:
+                    if rope_op in t.users:
+                        t.users.remove(rope_op)
+
+            fused = GroupQueryAttentionOp(
+                name=op.name,
+                query=q_rot_op.input,
+                key=k_rot_op.input,
+                value=op.value,
+                output=op.output,
+                rotary_position_ids=q_rot_op.position_ids,
+                rotary_cos_cache=q_rot_op.cos_cache,
+                rotary_sin_cache=q_rot_op.sin_cache,
+                past_key=op.past_key,
+                past_value=op.past_value,
+                attn_mask=op.attn_mask,
+                seqlens_k=op.seqlens_k,
+                present_key=op.present_key,
+                present_value=op.present_value,
+                num_heads=op.num_heads,
+                kv_num_heads=op.kv_num_heads,
+                scale=op.scale,
+            )
+
+            gqa_idx = graph.ops.index(op)
+            graph.ops.remove(op)
+            if q_rot_op in graph.ops:
+                graph.ops.remove(q_rot_op)
+            if k_rot_op in graph.ops:
+                graph.ops.remove(k_rot_op)
+            graph.ops.insert(gqa_idx, fused)
+
+            # Drop intermediate rotary tensors after producer replacement.
+            if q_rot.name in graph.tensors:
+                del graph.tensors[q_rot.name]
+            if k_rot.name in graph.tensors:
+                del graph.tensors[k_rot.name]
+
+            return True
+
+        return False
 
     def _fuse_silu(self, graph: OpGraph) -> bool:
         """Fuse Sigmoid + Mul into SiLU when mul computes x * sigmoid(x).

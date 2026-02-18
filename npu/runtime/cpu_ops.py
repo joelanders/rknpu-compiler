@@ -51,12 +51,12 @@ def _cpu_rope(inputs, params):
     return [x * cos + rot * sin]
 
 
-def _cpu_rotary_embedding(inputs, params):
-    """ONNX Runtime RotaryEmbedding reference for [x, position_ids, cos_cache, sin_cache]."""
-    x = inputs[0].astype(np.float32)
-    position_ids = inputs[1].astype(np.int64)
-    cos_cache = inputs[2].astype(np.float32)
-    sin_cache = inputs[3].astype(np.float32)
+def _apply_rotary_embedding_cache(x, position_ids, cos_cache, sin_cache):
+    """Apply ORT rotary cache to x with shape [..., H*D]."""
+    x = x.astype(np.float32)
+    position_ids = position_ids.astype(np.int64)
+    cos_cache = cos_cache.astype(np.float32)
+    sin_cache = sin_cache.astype(np.float32)
 
     d_half = int(cos_cache.shape[-1])
     rotary_dim = d_half * 2
@@ -74,14 +74,19 @@ def _cpu_rotary_embedding(inputs, params):
     pos = position_ids
     while pos.ndim < x.ndim - 1:
         pos = np.expand_dims(pos, axis=0)
-    cos = cos_cache[pos]  # [..., d_half]
-    sin = sin_cache[pos]  # [..., d_half]
-    cos = np.expand_dims(cos, axis=-2)  # [..., 1, d_half]
+    cos = cos_cache[pos]
+    sin = sin_cache[pos]
+    cos = np.expand_dims(cos, axis=-2)
     sin = np.expand_dims(sin, axis=-2)
 
     out1 = x1 * cos - x2 * sin
     out2 = x2 * cos + x1 * sin
-    out = np.concatenate([out1, out2], axis=-1).reshape(x.shape)
+    return np.concatenate([out1, out2], axis=-1).reshape(x.shape)
+
+
+def _cpu_rotary_embedding(inputs, params):
+    """ONNX Runtime RotaryEmbedding reference for [x, position_ids, cos_cache, sin_cache]."""
+    out = _apply_rotary_embedding_cache(inputs[0], inputs[1], inputs[2], inputs[3])
     return [out]
 
 
@@ -119,6 +124,21 @@ def _cpu_group_query_attention(inputs, params):
     q_flat = inputs[0].astype(np.float32)
     k_flat = inputs[1].astype(np.float32)
     v_flat = inputs[2].astype(np.float32)
+    idx = 3
+
+    has_rotary = bool(params.get('has_rotary', False))
+    has_past_key = bool(params.get('has_past_key', False))
+    has_past_value = bool(params.get('has_past_value', False))
+    has_attn_mask = bool(params.get('has_attn_mask', False))
+    has_seqlens_k = bool(params.get('has_seqlens_k', False))
+
+    if has_rotary:
+        position_ids = inputs[idx]
+        cos_cache = inputs[idx + 1]
+        sin_cache = inputs[idx + 2]
+        q_flat = _apply_rotary_embedding_cache(q_flat, position_ids, cos_cache, sin_cache)
+        k_flat = _apply_rotary_embedding_cache(k_flat, position_ids, cos_cache, sin_cache)
+        idx += 3
 
     if q_flat.ndim != 3 or k_flat.ndim != 3 or v_flat.ndim != 3:
         raise ValueError("group_query_attention expects q/k/v rank-3 [B,S,H*D] tensors")
@@ -136,8 +156,14 @@ def _cpu_group_query_attention(inputs, params):
     k_new = k_flat.reshape(B, S_k_new, kv_num_heads, head_dim).transpose(0, 2, 1, 3)  # [B,Hkv,Sk,D]
     v_new = v_flat.reshape(B, S_k_new, kv_num_heads, head_dim).transpose(0, 2, 1, 3)  # [B,Hkv,Sk,D]
 
-    past_k = inputs[3].astype(np.float32) if len(inputs) > 3 and inputs[3].size > 0 else None
-    past_v = inputs[4].astype(np.float32) if len(inputs) > 4 and inputs[4].size > 0 else None
+    past_k = None
+    past_v = None
+    if has_past_key and idx < len(inputs):
+        past_k = inputs[idx].astype(np.float32) if inputs[idx].size > 0 else None
+        idx += 1
+    if has_past_value and idx < len(inputs):
+        past_v = inputs[idx].astype(np.float32) if inputs[idx].size > 0 else None
+        idx += 1
 
     if past_k is not None and past_v is not None and past_k.ndim == 4 and past_v.ndim == 4:
         k_total = np.concatenate([past_k, k_new], axis=2)
@@ -149,26 +175,38 @@ def _cpu_group_query_attention(inputs, params):
     if num_heads % kv_num_heads != 0:
         raise ValueError("num_heads must be divisible by kv_num_heads")
     rep = num_heads // kv_num_heads
-    k_rep = np.repeat(k_total, rep, axis=1)  # [B,Hq,St,D]
-    v_rep = np.repeat(v_total, rep, axis=1)  # [B,Hq,St,D]
 
+    # Grouped-head formulation avoids explicit np.repeat(k/v, rep, axis=1).
+    # qg: [B,Hkv,rep,Sq,D], k/v_total: [B,Hkv,St,D]
+    qg = q.reshape(B, kv_num_heads, rep, S_q, head_dim)
+    St = k_total.shape[2]
     scale = float(params.get('scale', 1.0))
-    scores = np.matmul(q, np.swapaxes(k_rep, -1, -2)) * scale  # [B,Hq,Sq,St]
+    scores = np.einsum("bgrsd,bgtd->bgrst", qg, k_total) * scale  # [B,Hkv,rep,Sq,St]
 
     # Optional additive attention bias/mask input.
-    if len(inputs) > 5 and inputs[5].size > 0:
-        mask = inputs[5].astype(np.float32)
+    if has_attn_mask and idx < len(inputs) and inputs[idx].size > 0:
+        mask = inputs[idx].astype(np.float32)
+        # Typical mask forms: [B,1,Sq,St], [B,1,1,St], [B,Sq,St]
+        if mask.ndim == 3:
+            mask = mask[:, None, None, :, :]
+        elif mask.ndim == 4:
+            mask = mask[:, None, :, :, :]
         try:
             scores = scores + mask
         except ValueError:
             pass
+        idx += 1
+    if has_seqlens_k and idx < len(inputs):
+        # Present for API compatibility; currently not needed by this reference path.
+        _ = inputs[idx]
 
     scores = scores - np.max(scores, axis=-1, keepdims=True)
     probs = np.exp(scores)
     probs /= np.sum(probs, axis=-1, keepdims=True)
 
-    out = np.matmul(probs, v_rep)  # [B,Hq,Sq,D]
-    out = out.transpose(0, 2, 1, 3).reshape(B, S_q, num_heads * head_dim)
+    ctx = np.einsum("bgrst,bgtd->bgrsd", probs, v_total)  # [B,Hkv,rep,Sq,D]
+    out = ctx.reshape(B, num_heads, S_q, head_dim).transpose(0, 2, 1, 3)
+    out = out.reshape(B, S_q, num_heads * head_dim)
 
     results = [out]
     output_count = int(params.get('output_count', 1))

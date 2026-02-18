@@ -1198,11 +1198,14 @@ class GroupQueryAttentionOp(Op):
     query: Tensor
     key: Tensor
     value: Tensor
-    past_key: Tensor | None
-    past_value: Tensor | None
-    attn_mask: Tensor | None
-    seqlens_k: Tensor | None
     output: Tensor
+    rotary_position_ids: Tensor | None = None
+    rotary_cos_cache: Tensor | None = None
+    rotary_sin_cache: Tensor | None = None
+    past_key: Tensor | None = None
+    past_value: Tensor | None = None
+    attn_mask: Tensor | None = None
+    seqlens_k: Tensor | None = None
     present_key: Tensor | None = None
     present_value: Tensor | None = None
     num_heads: int = 0
@@ -1211,6 +1214,9 @@ class GroupQueryAttentionOp(Op):
 
     def __post_init__(self):
         inputs = [self.query, self.key, self.value]
+        for t in (self.rotary_position_ids, self.rotary_cos_cache, self.rotary_sin_cache):
+            if t is not None:
+                inputs.append(t)
         for t in (self.past_key, self.past_value, self.attn_mask, self.seqlens_k):
             if t is not None:
                 inputs.append(t)
@@ -1231,6 +1237,14 @@ class GroupQueryAttentionOp(Op):
                 'kv_num_heads': self.kv_num_heads,
                 'scale': self.scale,
                 'output_count': len(self.outputs),
+                'has_rotary': all(
+                    t is not None
+                    for t in (self.rotary_position_ids, self.rotary_cos_cache, self.rotary_sin_cache)
+                ),
+                'has_past_key': self.past_key is not None,
+                'has_past_value': self.past_value is not None,
+                'has_attn_mask': self.attn_mask is not None,
+                'has_seqlens_k': self.seqlens_k is not None,
             },
             input_shapes=[t.shape for t in self.inputs],
             output_shapes=[t.shape for t in self.outputs],

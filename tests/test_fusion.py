@@ -15,11 +15,13 @@ from npu.ir import (
     ElementwiseOp,
     SigmoidOp,
     SiLUOp,
+    RotaryEmbeddingOp,
+    GroupQueryAttentionOp,
     OpGraph,
     FusionPass,
 )
 from npu.lowering import LoweringPass
-from npu.npu import AbstractMatmulTask, AbstractElementwiseTask
+from npu.npu import AbstractMatmulTask, AbstractElementwiseTask, AbstractCpuTask
 
 
 # ===================================================================
@@ -414,6 +416,52 @@ class TestFusionPass:
         assert len(graph.ops) == 3
         assert matmul.bias is None
 
+    def test_rotary_gqa_fusion(self):
+        """RotaryEmbedding(q/k)+GQA should fuse into one GQA op with rotary inputs."""
+        graph = OpGraph()
+        q = Tensor(name="q", shape=(1, 1, 64), dtype="float32")
+        k = Tensor(name="k", shape=(1, 1, 64), dtype="float32")
+        v = Tensor(name="v", shape=(1, 1, 64), dtype="float32")
+        pos = Tensor(name="pos", shape=(1, 1), dtype="int64")
+        cos = Tensor(name="cos", shape=(8192, 32), dtype="float32")
+        sin = Tensor(name="sin", shape=(8192, 32), dtype="float32")
+        q_rot = Tensor(name="q_rot", shape=(1, 1, 64), dtype="float32")
+        k_rot = Tensor(name="k_rot", shape=(1, 1, 64), dtype="float32")
+        out = Tensor(name="out", shape=(1, 1, 64), dtype="float32")
+
+        for t in [q, k, v, pos, cos, sin, q_rot, k_rot, out]:
+            graph.add_tensor(t)
+
+        rope_q = RotaryEmbeddingOp("rope_q", q, pos, cos, sin, q_rot)
+        rope_k = RotaryEmbeddingOp("rope_k", k, pos, cos, sin, k_rot)
+        gqa = GroupQueryAttentionOp(
+            name="gqa",
+            query=q_rot,
+            key=k_rot,
+            value=v,
+            output=out,
+            num_heads=2,
+            kv_num_heads=2,
+            scale=1.0,
+        )
+        graph.add_op(rope_q)
+        graph.add_op(rope_k)
+        graph.add_op(gqa)
+        graph.set_inputs(["q", "k", "v", "pos", "cos", "sin"])
+        graph.set_outputs(["out"])
+
+        FusionPass().run(graph)
+        assert len(graph.ops) == 1
+        fused = graph.ops[0]
+        assert isinstance(fused, GroupQueryAttentionOp)
+        assert fused.query.name == "q"
+        assert fused.key.name == "k"
+        assert fused.rotary_position_ids is not None
+        assert fused.rotary_cos_cache is not None
+        assert fused.rotary_sin_cache is not None
+        assert "q_rot" not in graph.tensors
+        assert "k_rot" not in graph.tensors
+
 
 # ===================================================================
 # Lowering integration tests (no hardware — verify task structure)
@@ -514,6 +562,44 @@ class TestFusionLowering:
         assert len(npu_graph.tasks) == 1
         assert isinstance(npu_graph.tasks[0], AbstractMatmulTask)
         assert npu_graph.tasks[0].relu is False
+
+    def test_rotary_gqa_fused_lowers_to_single_cpu_task(self):
+        """After fusion, rotary+gqa lowers to one CPU GQA task (with rotary flag)."""
+        graph = OpGraph()
+        q = Tensor(name="q", shape=(1, 1, 64), dtype="float32")
+        k = Tensor(name="k", shape=(1, 1, 64), dtype="float32")
+        v = Tensor(name="v", shape=(1, 1, 64), dtype="float32")
+        pos = Tensor(name="pos", shape=(1, 1), dtype="int64")
+        cos = Tensor(name="cos", shape=(8192, 32), dtype="float32")
+        sin = Tensor(name="sin", shape=(8192, 32), dtype="float32")
+        q_rot = Tensor(name="q_rot", shape=(1, 1, 64), dtype="float32")
+        k_rot = Tensor(name="k_rot", shape=(1, 1, 64), dtype="float32")
+        out = Tensor(name="out", shape=(1, 1, 64), dtype="float32")
+
+        for t in [q, k, v, pos, cos, sin, q_rot, k_rot, out]:
+            graph.add_tensor(t)
+
+        graph.add_op(RotaryEmbeddingOp("rope_q", q, pos, cos, sin, q_rot))
+        graph.add_op(RotaryEmbeddingOp("rope_k", k, pos, cos, sin, k_rot))
+        graph.add_op(GroupQueryAttentionOp(
+            name="gqa",
+            query=q_rot,
+            key=k_rot,
+            value=v,
+            output=out,
+            num_heads=2,
+            kv_num_heads=2,
+            scale=1.0,
+        ))
+        graph.set_inputs(["q", "k", "v", "pos", "cos", "sin"])
+        graph.set_outputs(["out"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        task = npu_graph.tasks[0]
+        assert isinstance(task, AbstractCpuTask)
+        assert task.cpu_op == "group_query_attention"
+        assert task.op_params.get("has_rotary", False) is True
 
 
 # ===================================================================

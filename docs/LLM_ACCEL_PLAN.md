@@ -43,6 +43,12 @@ Increase end-to-end LLM throughput by maximizing on-NPU execution and minimizing
 - Fixed ONNX Runtime `RotaryEmbedding` parsing to its 4-input signature
   (`x, position_ids, cos_cache, sin_cache`) and added a dedicated CPU op.
   This removes the previous bad RoPE decomposition path for ORT exports.
+- Added fusion: `RotaryEmbedding(q/k) + GroupQueryAttention -> GroupQueryAttention(has_rotary)`.
+  On SmolVLM decoder this removed 60 standalone rotary CPU tasks
+  (lowering: ~496 -> ~436 tasks).
+- Optimized CPU `group_query_attention` kernel to grouped-head computation
+  (avoids explicit KV head repetition), reducing temporary memory traffic
+  and preparing cleaner QK/PV split boundaries for future NPU offload.
 
 5. `WS5` NPU Softmax bring-up
 - Status: `in_progress`

@@ -16,6 +16,7 @@ from npu.lowering import LoweringPass
 from npu.npu import (
     AbstractMatmulTask,
     AbstractElementwiseTask,
+    AbstractCpuTask,
 )
 
 
@@ -74,11 +75,15 @@ class TestLoweringPass:
         assert len(task.inputs) == 2
         assert len(task.outputs) == 1
 
-    @pytest.mark.parametrize("op_type,n_inputs", [
-        ("Add", 2), ("Sub", 2), ("Mul", 2),
-        ("Sigmoid", 1), ("Tanh", 1),
+    @pytest.mark.parametrize("op_type,n_inputs,expected_task,expected_cpu_op", [
+        ("Add", 2, AbstractElementwiseTask, None),
+        ("Mul", 2, AbstractElementwiseTask, None),
+        ("Sub", 2, AbstractCpuTask, "sub"),
+        ("Div", 2, AbstractCpuTask, "div"),
+        ("Sigmoid", 1, AbstractCpuTask, "sigmoid"),
+        ("Tanh", 1, AbstractCpuTask, "tanh"),
     ])
-    def test_elementwise_lowering(self, op_type, n_inputs):
+    def test_elementwise_lowering(self, op_type, n_inputs, expected_task, expected_cpu_op):
         """Test lowering elementwise operation."""
         graph = OpGraph()
 
@@ -108,11 +113,14 @@ class TestLoweringPass:
         # Verify task
         assert len(npu_graph.tasks) == 1
         task = npu_graph.tasks[0]
-        assert isinstance(task, AbstractElementwiseTask)
+        assert isinstance(task, expected_task)
         assert task.op_name == "ew1"
-        assert task.op_type == op_type
-        assert task.n_inputs == n_inputs
-        assert task.shape == (1, 128)
+        if isinstance(task, AbstractElementwiseTask):
+            assert task.op_type == op_type
+            assert task.n_inputs == n_inputs
+            assert task.shape == (1, 128)
+        else:
+            assert task.cpu_op == expected_cpu_op
 
     def test_chain_lowering(self):
         """Test lowering a chain of operations."""

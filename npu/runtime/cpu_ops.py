@@ -51,6 +51,131 @@ def _cpu_rope(inputs, params):
     return [x * cos + rot * sin]
 
 
+def _cpu_rmsnorm(inputs, params):
+    """RMSNorm: x / sqrt(mean(x^2) + eps) * weight."""
+    x, weight = inputs[0], inputs[1]
+    eps = float(params.get('eps', 1e-5))
+    axis = int(params.get('axis', -1))
+    mean_sq = np.mean(x * x, axis=axis, keepdims=True)
+    inv_rms = 1.0 / np.sqrt(mean_sq + eps)
+    return [x * inv_rms * weight]
+
+
+def _cpu_skip_rmsnorm(inputs, params):
+    """SkipRMSNorm: y = rmsnorm(x + residual), optional residual output."""
+    x, residual, weight = inputs[0], inputs[1], inputs[2]
+    eps = float(params.get('eps', 1e-5))
+    axis = int(params.get('axis', -1))
+    return_residual = bool(params.get('return_residual', False))
+
+    summed = x + residual
+    mean_sq = np.mean(summed * summed, axis=axis, keepdims=True)
+    inv_rms = 1.0 / np.sqrt(mean_sq + eps)
+    normed = summed * inv_rms * weight
+    if return_residual:
+        return [normed, summed]
+    return [normed]
+
+
+def _cpu_group_query_attention(inputs, params):
+    """GroupQueryAttention reference implementation (CPU)."""
+    if len(inputs) < 3:
+        raise ValueError(f"group_query_attention expects at least 3 inputs, got {len(inputs)}")
+
+    q_flat = inputs[0].astype(np.float32)
+    k_flat = inputs[1].astype(np.float32)
+    v_flat = inputs[2].astype(np.float32)
+
+    if q_flat.ndim != 3 or k_flat.ndim != 3 or v_flat.ndim != 3:
+        raise ValueError("group_query_attention expects q/k/v rank-3 [B,S,H*D] tensors")
+
+    B, S_q, q_hd = q_flat.shape
+    _, S_k_new, kv_hd = k_flat.shape
+
+    num_heads = int(params.get('num_heads', 0)) or q_hd
+    kv_num_heads = int(params.get('kv_num_heads', 0)) or num_heads
+    if q_hd % num_heads != 0 or kv_hd % kv_num_heads != 0:
+        raise ValueError("Invalid head dimensions for GroupQueryAttention")
+    head_dim = q_hd // num_heads
+
+    q = q_flat.reshape(B, S_q, num_heads, head_dim).transpose(0, 2, 1, 3)       # [B,Hq,Sq,D]
+    k_new = k_flat.reshape(B, S_k_new, kv_num_heads, head_dim).transpose(0, 2, 1, 3)  # [B,Hkv,Sk,D]
+    v_new = v_flat.reshape(B, S_k_new, kv_num_heads, head_dim).transpose(0, 2, 1, 3)  # [B,Hkv,Sk,D]
+
+    past_k = inputs[3].astype(np.float32) if len(inputs) > 3 and inputs[3].size > 0 else None
+    past_v = inputs[4].astype(np.float32) if len(inputs) > 4 and inputs[4].size > 0 else None
+
+    if past_k is not None and past_v is not None and past_k.ndim == 4 and past_v.ndim == 4:
+        k_total = np.concatenate([past_k, k_new], axis=2)
+        v_total = np.concatenate([past_v, v_new], axis=2)
+    else:
+        k_total = k_new
+        v_total = v_new
+
+    if num_heads % kv_num_heads != 0:
+        raise ValueError("num_heads must be divisible by kv_num_heads")
+    rep = num_heads // kv_num_heads
+    k_rep = np.repeat(k_total, rep, axis=1)  # [B,Hq,St,D]
+    v_rep = np.repeat(v_total, rep, axis=1)  # [B,Hq,St,D]
+
+    scale = float(params.get('scale', 1.0))
+    scores = np.matmul(q, np.swapaxes(k_rep, -1, -2)) * scale  # [B,Hq,Sq,St]
+
+    # Optional additive attention bias/mask input.
+    if len(inputs) > 5 and inputs[5].size > 0:
+        mask = inputs[5].astype(np.float32)
+        try:
+            scores = scores + mask
+        except ValueError:
+            pass
+
+    scores = scores - np.max(scores, axis=-1, keepdims=True)
+    probs = np.exp(scores)
+    probs /= np.sum(probs, axis=-1, keepdims=True)
+
+    out = np.matmul(probs, v_rep)  # [B,Hq,Sq,D]
+    out = out.transpose(0, 2, 1, 3).reshape(B, S_q, num_heads * head_dim)
+
+    results = [out]
+    output_count = int(params.get('output_count', 1))
+    if output_count > 1:
+        results.append(k_total)
+    if output_count > 2:
+        results.append(v_total)
+    return results
+
+
+def _cpu_reducesum(inputs, params):
+    """ReduceSum with ONNX-style axes/keepdims semantics."""
+    x = inputs[0]
+    axes = params.get('axes', [])
+    keepdims = bool(params.get('keepdims', True))
+    axis = tuple(int(a) for a in axes) if axes else None
+    return [np.sum(x, axis=axis, keepdims=keepdims)]
+
+
+def _cpu_shape(inputs, params):
+    """Return tensor shape as int64 vector."""
+    x = inputs[0]
+    return [np.asarray(x.shape, dtype=np.int64)]
+
+
+def _cpu_sub(inputs, params):
+    return [inputs[0] - inputs[1]]
+
+
+def _cpu_div(inputs, params):
+    return [inputs[0] / inputs[1]]
+
+
+def _cpu_relu(inputs, params):
+    return [np.maximum(inputs[0], 0.0)]
+
+
+def _cpu_tanh(inputs, params):
+    return [np.tanh(inputs[0])]
+
+
 def _cpu_equal(inputs, params):
     """Element-wise equality comparison."""
     return [np.equal(inputs[0], inputs[1])]
@@ -113,6 +238,15 @@ CPU_OPS = {
     'silu': _cpu_silu,
     'concat': _cpu_concat,
     'rope': _cpu_rope,
+    'rmsnorm': _cpu_rmsnorm,
+    'skip_rmsnorm': _cpu_skip_rmsnorm,
+    'group_query_attention': _cpu_group_query_attention,
+    'reducesum': _cpu_reducesum,
+    'shape': _cpu_shape,
+    'sub': _cpu_sub,
+    'div': _cpu_div,
+    'relu': _cpu_relu,
+    'tanh': _cpu_tanh,
     'equal': _cpu_equal,
     'scatternd': _cpu_scatternd,
     'where': _cpu_where,

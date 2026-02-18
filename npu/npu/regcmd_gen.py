@@ -723,6 +723,21 @@ class RegCmdGenerator:
                       src_a_dma, src_b_dma, dst_dma, surf_stride)
         return _emit_task(REGCMD_COUNT_EW, 'ew', fill)
 
+    def generate_softmax_prototype(
+        self,
+        task,
+        input_handle: 'TensorHandle',
+        output_handle: 'TensorHandle',
+    ) -> Task:
+        """Prototype entrypoint for future hardware softmax generation.
+
+        This method intentionally raises until register templates are validated.
+        """
+        raise NotImplementedError(
+            "Hardware softmax prototype is enabled but regcmd generation is not "
+            f"implemented yet (op={task.op_name}, shape={task.shape}, axis={task.axis})."
+        )
+
     def generate_conv2d(
         self,
         task: AbstractConv2DTask,

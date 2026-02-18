@@ -243,13 +243,33 @@ class ElementwiseOp(Op):
         return self.n_inputs == 2
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        """Lower to AbstractElementwiseTask."""
-        from npu.npu.abstract import AbstractElementwiseTask
-        return AbstractElementwiseTask(
+        """Lower to NPU EW task when supported, else CPU fallback."""
+        from npu.npu.abstract import AbstractElementwiseTask, AbstractCpuTask
+
+        op_type_l = self.op_type.lower()
+        # Current EW regcmd supports only Add/Mul.
+        if op_type_l in ("add", "mul") and self.n_inputs == 2:
+            return AbstractElementwiseTask(
+                op_name=self.name,
+                op_type=self.op_type,
+                n_inputs=self.n_inputs,
+                shape=self.shape,
+            )
+
+        cpu_map = {
+            "sub": "sub",
+            "div": "div",
+            "relu": "relu",
+            "tanh": "tanh",
+            "sigmoid": "sigmoid",
+        }
+        cpu_op = cpu_map.get(op_type_l, op_type_l)
+        return AbstractCpuTask(
             op_name=self.name,
-            op_type=self.op_type,
-            n_inputs=self.n_inputs,
-            shape=self.shape,
+            cpu_op=cpu_op,
+            op_params={},
+            input_shapes=[t.shape for t in self.inputs],
+            output_shapes=[self.output.shape],
         )
 
     def __repr__(self) -> str:
@@ -293,6 +313,50 @@ class ReduceMeanOp(Op):
             shape=self.input.shape,
             axes=self.axes,
             keepdims=self.keepdims,
+        )
+
+
+@dataclass
+class ReduceSumOp(Op):
+    """ReduceSum operation (CPU fallback)."""
+    name: str
+    input: Tensor
+    output: Tensor
+    axes: tuple[int, ...]
+    keepdims: bool = True
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='reducesum',
+            op_params={'axes': list(self.axes), 'keepdims': self.keepdims},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
+        )
+
+
+@dataclass
+class ShapeOp(Op):
+    """Shape operation (CPU fallback)."""
+    name: str
+    input: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='shape',
+            op_params={},
+            input_shapes=[self.input.shape],
+            output_shapes=[self.output.shape],
         )
 
 
@@ -343,6 +407,66 @@ class LayerNormOp(Op):
             shape=self.input.shape,
             normalized_shape=self.normalized_shape,
             eps=self.eps,
+        )
+
+
+@dataclass
+class RMSNormOp(Op):
+    """RMSNorm operation.
+
+    Formula: output = input / sqrt(mean(input^2) + eps) * weight
+    """
+    name: str
+    input: Tensor
+    weight: Tensor
+    output: Tensor
+    eps: float = 1e-5
+    axis: int = -1
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input, self.weight], [self.output])
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='rmsnorm',
+            op_params={'eps': self.eps, 'axis': self.axis},
+            input_shapes=[self.input.shape, self.weight.shape],
+            output_shapes=[self.output.shape],
+        )
+
+
+@dataclass
+class SkipRMSNormOp(Op):
+    """Fused residual add + RMSNorm."""
+    name: str
+    input: Tensor
+    residual: Tensor
+    weight: Tensor
+    output: Tensor
+    residual_out: Tensor | None = None
+    eps: float = 1e-5
+    axis: int = -1
+
+    def __post_init__(self):
+        outputs = [self.output]
+        if self.residual_out is not None and self.residual_out.name != self.output.name:
+            outputs.append(self.residual_out)
+        Op.__init__(self, self.name, [self.input, self.residual, self.weight], outputs)
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='skip_rmsnorm',
+            op_params={
+                'eps': self.eps,
+                'axis': self.axis,
+                'return_residual': self.residual_out is not None and self.residual_out.name != self.output.name,
+            },
+            input_shapes=[self.input.shape, self.residual.shape, self.weight.shape],
+            output_shapes=[t.shape for t in self.outputs],
         )
 
 
@@ -1006,7 +1130,20 @@ class SoftmaxOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.npu.abstract import AbstractCpuTask, AbstractSoftmaxTask
+        enable_softmax_hw = False
+        if isinstance(ctx, dict):
+            cfg = ctx.get('config', {}) if isinstance(ctx.get('config', {}), dict) else {}
+            enable_softmax_hw = bool(cfg.get('enable_softmax_hw', False))
+        elif hasattr(ctx, 'config') and isinstance(ctx.config, dict):
+            enable_softmax_hw = bool(ctx.config.get('enable_softmax_hw', False))
+
+        if enable_softmax_hw:
+            return AbstractSoftmaxTask(
+                op_name=self.name,
+                shape=self.input.shape,
+                axis=self.axis,
+            )
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='softmax',
@@ -1017,6 +1154,63 @@ class SoftmaxOp(Op):
 
     def __repr__(self) -> str:
         return f"SoftmaxOp({self.name}, axis={self.axis})"
+
+
+# =============================================================================
+# Group Query Attention Operation (CPU fallback)
+# =============================================================================
+
+@dataclass
+class GroupQueryAttentionOp(Op):
+    """GroupQueryAttention op (first pass CPU fallback).
+
+    Supports ONNX Runtime GroupQueryAttention signature used by Llama/Qwen
+    exports with optional past/present KV tensors.
+    """
+    name: str
+    query: Tensor
+    key: Tensor
+    value: Tensor
+    past_key: Tensor | None
+    past_value: Tensor | None
+    attn_mask: Tensor | None
+    seqlens_k: Tensor | None
+    output: Tensor
+    present_key: Tensor | None = None
+    present_value: Tensor | None = None
+    num_heads: int = 0
+    kv_num_heads: int = 0
+    scale: float = 1.0
+
+    def __post_init__(self):
+        inputs = [self.query, self.key, self.value]
+        for t in (self.past_key, self.past_value, self.attn_mask, self.seqlens_k):
+            if t is not None:
+                inputs.append(t)
+        outputs = [self.output]
+        if self.present_key is not None:
+            outputs.append(self.present_key)
+        if self.present_value is not None:
+            outputs.append(self.present_value)
+        Op.__init__(self, self.name, inputs, outputs)
+
+    def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
+        from npu.npu.abstract import AbstractCpuTask
+        return AbstractCpuTask(
+            op_name=self.name,
+            cpu_op='group_query_attention',
+            op_params={
+                'num_heads': self.num_heads,
+                'kv_num_heads': self.kv_num_heads,
+                'scale': self.scale,
+                'output_count': len(self.outputs),
+            },
+            input_shapes=[t.shape for t in self.inputs],
+            output_shapes=[t.shape for t in self.outputs],
+        )
+
+    def __repr__(self) -> str:
+        return f"GroupQueryAttentionOp({self.name}, heads={self.num_heads}, kv_heads={self.kv_num_heads})"
 
 
 # =============================================================================
@@ -1292,7 +1486,11 @@ __all__ = [
     'MatmulOp',
     'ElementwiseOp',
     'ReduceMeanOp',
+    'ReduceSumOp',
+    'ShapeOp',
     'LayerNormOp',
+    'RMSNormOp',
+    'SkipRMSNormOp',
     'CastOp',
     'Conv2DOp',
     'MaxPoolOp',
@@ -1301,6 +1499,7 @@ __all__ = [
     'SiLUOp',
     'RoPEOp',
     'SoftmaxOp',
+    'GroupQueryAttentionOp',
     'TransposeOp',
     'SliceOp',
     'GatherOp',

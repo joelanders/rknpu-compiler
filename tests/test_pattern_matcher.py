@@ -9,7 +9,7 @@ from onnx import helper, numpy_helper
 from npu.onnx import PatternMatcher
 from npu.ir import (MatmulOp, ElementwiseOp, Conv2DOp, MaxPoolOp, ConcatOp,
                     SigmoidOp, SiLUOp, RoPEOp, SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
-                    WhereOp, EqualOp)
+                    WhereOp, EqualOp, RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ReduceSumOp, ShapeOp)
 
 
 def create_simple_matmul_onnx(M=1, K=128, N=256):
@@ -267,6 +267,119 @@ class TestPatternMatcher:
         matched = matcher.match(model)
         assert len(matched.ops) == 1
         assert isinstance(matched.ops[0], RoPEOp)
+
+    def test_match_simplified_layernorm(self):
+        """Test matching SimplifiedLayerNormalization → RMSNormOp."""
+        x = helper.make_tensor_value_info('x', onnx.TensorProto.FLOAT, [1, 16])
+        y = helper.make_tensor_value_info('y', onnx.TensorProto.FLOAT, [1, 16])
+        w_val = np.ones((16,), dtype=np.float32)
+        w = helper.make_tensor('w', onnx.TensorProto.FLOAT, [16], w_val)
+        node = helper.make_node(
+            'SimplifiedLayerNormalization',
+            ['x', 'w'],
+            ['y'],
+            name='rms1',
+            epsilon=1e-5,
+            axis=-1,
+        )
+        graph = helper.make_graph([node], 'rms_graph', [x], [y], [w])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matched = PatternMatcher().match(model)
+        assert len(matched.ops) == 1
+        op = matched.ops[0]
+        assert isinstance(op, RMSNormOp)
+        assert op.eps == pytest.approx(1e-5)
+        assert op.axis == -1
+
+    def test_match_skip_simplified_layernorm_optional_outputs(self):
+        """Test matching SkipSimplifiedLayerNormalization with empty optional outputs."""
+        x = helper.make_tensor_value_info('x', onnx.TensorProto.FLOAT, [1, 16])
+        skip = helper.make_tensor_value_info('skip', onnx.TensorProto.FLOAT, [1, 16])
+        y = helper.make_tensor_value_info('y', onnx.TensorProto.FLOAT, [1, 16])
+        y_res = helper.make_tensor_value_info('y_res', onnx.TensorProto.FLOAT, [1, 16])
+        w_val = np.ones((16,), dtype=np.float32)
+        w = helper.make_tensor('w', onnx.TensorProto.FLOAT, [16], w_val)
+        node = helper.make_node(
+            'SkipSimplifiedLayerNormalization',
+            ['x', 'skip', 'w'],
+            ['y', '', '', 'y_res'],
+            name='skip_rms1',
+            epsilon=1e-5,
+        )
+        graph = helper.make_graph([node], 'skip_rms_graph', [x, skip], [y, y_res], [w])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matched = PatternMatcher().match(model)
+        assert len(matched.ops) == 1
+        op = matched.ops[0]
+        assert isinstance(op, SkipRMSNormOp)
+        assert op.residual_out is not None
+        assert op.residual_out.name == 'y_res'
+        assert '' not in matched.tensors
+
+    def test_match_group_query_attention(self):
+        """Test matching GroupQueryAttention → GroupQueryAttentionOp."""
+        q = helper.make_tensor_value_info('q', onnx.TensorProto.FLOAT, [1, 1, 16])
+        k = helper.make_tensor_value_info('k', onnx.TensorProto.FLOAT, [1, 1, 8])
+        v = helper.make_tensor_value_info('v', onnx.TensorProto.FLOAT, [1, 1, 8])
+        pk = helper.make_tensor_value_info('pk', onnx.TensorProto.FLOAT, [1, 2, 1, 4])
+        pv = helper.make_tensor_value_info('pv', onnx.TensorProto.FLOAT, [1, 2, 1, 4])
+        mask = helper.make_tensor_value_info('mask', onnx.TensorProto.FLOAT, [1, 1, 1, 2])
+        seqlen = helper.make_tensor_value_info('seqlen', onnx.TensorProto.INT32, [])
+        y = helper.make_tensor_value_info('y', onnx.TensorProto.FLOAT, [1, 1, 16])
+        yk = helper.make_tensor_value_info('yk', onnx.TensorProto.FLOAT, [1, 2, 2, 4])
+        yv = helper.make_tensor_value_info('yv', onnx.TensorProto.FLOAT, [1, 2, 2, 4])
+
+        node = helper.make_node(
+            'GroupQueryAttention',
+            ['q', 'k', 'v', 'pk', 'pv', 'mask', 'seqlen', '', ''],
+            ['y', 'yk', 'yv'],
+            name='gqa1',
+            num_heads=4,
+            kv_num_heads=2,
+            scale=0.5,
+        )
+        graph = helper.make_graph([node], 'gqa_graph', [q, k, v, pk, pv, mask, seqlen], [y, yk, yv])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matched = PatternMatcher().match(model)
+        assert len(matched.ops) == 1
+        op = matched.ops[0]
+        assert isinstance(op, GroupQueryAttentionOp)
+        assert op.num_heads == 4
+        assert op.kv_num_heads == 2
+
+    def test_match_shape(self):
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [1, 3, 8, 8])
+        out = helper.make_tensor_value_info('shape_out', onnx.TensorProto.INT64, [4])
+        node = helper.make_node('Shape', ['input'], ['shape_out'], name='shape1')
+        graph = helper.make_graph([node], 'shape_graph', [inp], [out])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matched = PatternMatcher().match(model)
+        assert len(matched.ops) == 1
+        assert isinstance(matched.ops[0], ShapeOp)
+
+    def test_match_reducesum(self):
+        inp = helper.make_tensor_value_info('input', onnx.TensorProto.FLOAT, [2, 3, 4])
+        out = helper.make_tensor_value_info('sum_out', onnx.TensorProto.FLOAT, [2, 3, 1])
+        axes_val = np.array([2], dtype=np.int64)
+        axes = helper.make_tensor('axes', onnx.TensorProto.INT64, [1], axes_val)
+        node = helper.make_node('ReduceSum', ['input', 'axes'], ['sum_out'], name='rs1', keepdims=1)
+        graph = helper.make_graph([node], 'reducesum_graph', [inp], [out], [axes])
+        model = helper.make_model(graph)
+        model.opset_import[0].version = 13
+
+        matched = PatternMatcher().match(model)
+        assert len(matched.ops) == 1
+        op = matched.ops[0]
+        assert isinstance(op, ReduceSumOp)
+        assert op.axes == (2,)
 
     def test_match_mlp(self):
         """Test matching 2-layer MLP."""

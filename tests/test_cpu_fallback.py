@@ -9,6 +9,7 @@ from npu.npu.abstract import AbstractCpuTask
 from npu.ir import (
     Tensor, OpGraph, SoftmaxOp, TransposeOp, SliceOp,
     GatherOp, ScatterNDOp, WhereOp, EqualOp, ConcatOp, RoPEOp,
+    RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ShapeOp, ReduceSumOp,
 )
 from npu.lowering import LoweringPass
 
@@ -93,6 +94,60 @@ class TestCpuOps:
         sin = np.zeros_like(x, dtype=np.float32)
         [result] = CPU_OPS['rope']([x, cos, sin], {})
         np.testing.assert_array_equal(result, x)
+
+    def test_rmsnorm(self):
+        x = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
+        w = np.ones((4,), dtype=np.float32)
+        [result] = CPU_OPS['rmsnorm']([x, w], {'eps': 0.0, 'axis': -1})
+        rms = np.sqrt(np.mean(x * x, axis=-1, keepdims=True))
+        expected = x / rms
+        np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-5)
+
+    def test_skip_rmsnorm_with_residual_out(self):
+        x = np.array([[1.0, 2.0]], dtype=np.float32)
+        skip = np.array([[0.5, -0.5]], dtype=np.float32)
+        w = np.ones((2,), dtype=np.float32)
+        normed, residual = CPU_OPS['skip_rmsnorm'](
+            [x, skip, w], {'eps': 0.0, 'axis': -1, 'return_residual': True})
+        expected_residual = x + skip
+        np.testing.assert_allclose(residual, expected_residual, rtol=1e-5, atol=1e-5)
+        rms = np.sqrt(np.mean(expected_residual * expected_residual, axis=-1, keepdims=True))
+        expected_normed = expected_residual / rms
+        np.testing.assert_allclose(normed, expected_normed, rtol=1e-5, atol=1e-5)
+
+    def test_group_query_attention(self):
+        # B=1, Sq=1, Hq=2, Hkv=1, D=2
+        q = np.array([[[1.0, 0.0, 0.0, 1.0]]], dtype=np.float32)
+        k = np.array([[[1.0, 0.0]]], dtype=np.float32)
+        v = np.array([[[0.5, 1.5]]], dtype=np.float32)
+        [out] = CPU_OPS['group_query_attention'](
+            [q, k, v],
+            {'num_heads': 2, 'kv_num_heads': 1, 'scale': 1.0, 'output_count': 1},
+        )
+        assert out.shape == (1, 1, 4)
+
+    def test_shape(self):
+        x = np.zeros((2, 3, 4), dtype=np.float32)
+        [out] = CPU_OPS['shape']([x], {})
+        np.testing.assert_array_equal(out, np.array([2, 3, 4], dtype=np.int64))
+
+    def test_reducesum(self):
+        x = np.arange(12, dtype=np.float32).reshape(2, 2, 3)
+        [out] = CPU_OPS['reducesum']([x], {'axes': [2], 'keepdims': True})
+        expected = np.sum(x, axis=2, keepdims=True)
+        np.testing.assert_allclose(out, expected, rtol=1e-5)
+
+    def test_sub_div_relu_tanh(self):
+        a = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        b = np.array([0.5, 1.0, 1.5], dtype=np.float32)
+        [sub] = CPU_OPS['sub']([a, b], {})
+        [div] = CPU_OPS['div']([a, b], {})
+        [relu] = CPU_OPS['relu']([np.array([-1.0, 0.0, 2.0], dtype=np.float32)], {})
+        [tanh] = CPU_OPS['tanh']([a], {})
+        np.testing.assert_allclose(sub, np.array([0.5, 1.0, 1.5], dtype=np.float32), rtol=1e-5)
+        np.testing.assert_allclose(div, np.array([2.0, 2.0, 2.0], dtype=np.float32), rtol=1e-5)
+        np.testing.assert_array_equal(relu, np.array([0.0, 0.0, 2.0], dtype=np.float32))
+        np.testing.assert_allclose(tanh, np.tanh(a), rtol=1e-5)
 
 
 # =============================================================================
@@ -298,6 +353,111 @@ class TestCpuOpsLowering:
         assert len(tasks) == 1
         assert isinstance(tasks[0], AbstractCpuTask)
         assert tasks[0].cpu_op == 'rope'
+
+    def test_rmsnorm_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(1, 16), dtype="float32")
+        w = Tensor(name="w", shape=(16,), dtype="float32")
+        y = Tensor(name="y", shape=(1, 16), dtype="float32")
+        graph.add_tensor(x)
+        graph.add_tensor(w)
+        graph.add_tensor(y)
+        graph.add_op(RMSNormOp(name="rms1", input=x, weight=w, output=y, eps=1e-5, axis=-1))
+        graph.set_inputs(["x"])
+        graph.set_outputs(["y"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        task = npu_graph.tasks[0]
+        assert isinstance(task, AbstractCpuTask)
+        assert task.cpu_op == 'rmsnorm'
+
+    def test_skip_rmsnorm_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(1, 16), dtype="float32")
+        skip = Tensor(name="skip", shape=(1, 16), dtype="float32")
+        w = Tensor(name="w", shape=(16,), dtype="float32")
+        y = Tensor(name="y", shape=(1, 16), dtype="float32")
+        y_res = Tensor(name="y_res", shape=(1, 16), dtype="float32")
+        graph.add_tensor(x)
+        graph.add_tensor(skip)
+        graph.add_tensor(w)
+        graph.add_tensor(y)
+        graph.add_tensor(y_res)
+        graph.add_op(SkipRMSNormOp(
+            name="skip_rms1", input=x, residual=skip, weight=w,
+            output=y, residual_out=y_res, eps=1e-5, axis=-1))
+        graph.set_inputs(["x", "skip"])
+        graph.set_outputs(["y", "y_res"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        task = npu_graph.tasks[0]
+        assert isinstance(task, AbstractCpuTask)
+        assert task.cpu_op == 'skip_rmsnorm'
+
+    def test_group_query_attention_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        q = Tensor(name="q", shape=(1, 1, 16), dtype="float32")
+        k = Tensor(name="k", shape=(1, 1, 8), dtype="float32")
+        v = Tensor(name="v", shape=(1, 1, 8), dtype="float32")
+        out = Tensor(name="out", shape=(1, 1, 16), dtype="float32")
+        graph.add_tensor(q)
+        graph.add_tensor(k)
+        graph.add_tensor(v)
+        graph.add_tensor(out)
+        graph.add_op(GroupQueryAttentionOp(
+            name="gqa1",
+            query=q,
+            key=k,
+            value=v,
+            past_key=None,
+            past_value=None,
+            attn_mask=None,
+            seqlens_k=None,
+            output=out,
+            num_heads=4,
+            kv_num_heads=2,
+            scale=0.5,
+        ))
+        graph.set_inputs(["q", "k", "v"])
+        graph.set_outputs(["out"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        task = npu_graph.tasks[0]
+        assert isinstance(task, AbstractCpuTask)
+        assert task.cpu_op == 'group_query_attention'
+
+    def test_shape_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(2, 3, 4), dtype="float32")
+        y = Tensor(name="y", shape=(3,), dtype="int64")
+        graph.add_tensor(x)
+        graph.add_tensor(y)
+        graph.add_op(ShapeOp(name="shape1", input=x, output=y))
+        graph.set_inputs(["x"])
+        graph.set_outputs(["y"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'shape'
+
+    def test_reducesum_lowers_to_cpu_task(self):
+        graph = OpGraph()
+        x = Tensor(name="x", shape=(2, 3, 4), dtype="float32")
+        y = Tensor(name="y", shape=(2, 3, 1), dtype="float32")
+        graph.add_tensor(x)
+        graph.add_tensor(y)
+        graph.add_op(ReduceSumOp(name="rs1", input=x, output=y, axes=(2,), keepdims=True))
+        graph.set_inputs(["x"])
+        graph.set_outputs(["y"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 1
+        assert isinstance(npu_graph.tasks[0], AbstractCpuTask)
+        assert npu_graph.tasks[0].cpu_op == 'reducesum'
 
 
 if __name__ == '__main__':

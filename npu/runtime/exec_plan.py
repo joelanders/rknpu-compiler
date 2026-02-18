@@ -228,7 +228,8 @@ class ExecPlanBuilder:
         """
         from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
-                                     AbstractSigmoidTask, AbstractCpuTask)
+                                     AbstractSigmoidTask, AbstractCpuTask,
+                                     AbstractSoftmaxTask)
 
         plan = ExecPlan(base_addr=self.base_addr)
 
@@ -420,7 +421,8 @@ class ExecPlanBuilder:
         """
         from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
-                                     AbstractLutUploadTask, AbstractSigmoidTask)
+                                     AbstractLutUploadTask, AbstractSigmoidTask,
+                                     AbstractSoftmaxTask)
 
         if isinstance(abstract_task, AbstractMatmulTask):
             result = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
@@ -434,6 +436,8 @@ class ExecPlanBuilder:
             result = self._build_lut_upload_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractSigmoidTask):
             result = self._build_sigmoid_task(abstract_task, npu_graph, regcmd_generator)
+        elif isinstance(abstract_task, AbstractSoftmaxTask):
+            result = self._build_softmax_task(abstract_task, npu_graph, regcmd_generator)
         else:
             raise ValueError(f"Unsupported task type: {type(abstract_task)}")
 
@@ -606,4 +610,11 @@ class ExecPlanBuilder:
         input_handle = abstract_task.inputs[0]
         output_handle = abstract_task.outputs[0]
         return regcmd_generator.generate_sigmoid(
+            abstract_task, input_handle, output_handle)
+
+    def _build_softmax_task(self, abstract_task, npu_graph, regcmd_generator):
+        """Build hardware Task for softmax (prototype path)."""
+        input_handle = abstract_task.inputs[0]
+        output_handle = abstract_task.outputs[0]
+        return regcmd_generator.generate_softmax_prototype(
             abstract_task, input_handle, output_handle)

@@ -23,17 +23,30 @@ Increase end-to-end LLM throughput by maximizing on-NPU execution and minimizing
 - Avoid per-token allocation churn and host round-trips.
 
 4. `WS4` ONNX canonicalization for LLM-friendly subset
-- Status: `planned`
+- Status: `in_progress`
 - Normalize model-specific patterns into compiler-supported primitives:
   - RMSNorm decomposition
   - SwiGLU decomposition
   - RoPE decomposition
 - Keep this pass architecture-agnostic (Llama/Qwen first).
+- Landed initial importer canonicalization for ONNX Runtime LLM ops:
+  `SimplifiedLayerNormalization` and `SkipSimplifiedLayerNormalization`
+  mapped to IR `RMSNormOp` / `SkipRMSNormOp` (CPU fallback path).
+- Added first-pass `GroupQueryAttention` import to IR with CPU fallback
+  to keep attention nodes in graph while NPU lowering is developed.
+- Added `Shape`/`ReduceSum` importer + CPU fallback, and fixed tensor-info
+  extraction to always include graph inputs/outputs (prevents missing-symbol
+  drops on ORT decoder exports).
+- Added safe elementwise lowering split:
+  NPU EW only for `Add`/`Mul`; unsupported variants (`Sub`/`Div`/`Tanh`/`Relu`)
+  now lower to CPU fallback instead of failing regcmd generation.
 
 5. `WS5` NPU Softmax bring-up
-- Status: `planned`
+- Status: `in_progress`
 - Add `AbstractSoftmaxTask` + regcmd generation + runtime integration.
 - Gate rollout behind per-shape validation vs CPU reference.
+- Prototype gate/plumbing landed (`enable_softmax_hw`) with explicit
+  `NotImplementedError` in regcmd generation until templates are validated.
 
 ## Parallelization Notes
 - `WS1` and `WS4` can proceed immediately in parallel with runtime CPU/NPU ordering fixes.

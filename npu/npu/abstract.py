@@ -879,6 +879,39 @@ class AbstractCpuTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract Softmax Task (prototype)
+# =============================================================================
+
+@dataclass
+class AbstractSoftmaxTask(AbstractTask):
+    """Abstract softmax task (hardware prototype path).
+
+    This task exists to plumb a future NPU softmax backend end-to-end.
+    RegCmd generation is intentionally prototype-only for now.
+    """
+    op_name: str
+    shape: tuple[int, ...]
+    axis: int = -1
+
+    core_mask: int | None = None
+    allow_fuse: bool = False
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=False,
+        )
+
+    def __repr__(self) -> str:
+        return f"AbstractSoftmaxTask({self.op_name}, shape={self.shape}, axis={self.axis})"
+
+
+# =============================================================================
 # Module Exports
 # =============================================================================
 
@@ -895,4 +928,5 @@ __all__ = [
     'AbstractLutUploadTask',
     'AbstractSigmoidTask',
     'AbstractCpuTask',
+    'AbstractSoftmaxTask',
 ]

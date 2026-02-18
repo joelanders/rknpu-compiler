@@ -47,9 +47,11 @@ class LoweringPass:
         npu_graph = NpuGraph()
 
         # Create lowering context
+        lowering_cfg = dict(config)
+        lowering_cfg.setdefault("precision", self.default_precision)
         ctx = LoweringContext(
             npu_graph=npu_graph,
-            config={"precision": config.get("precision", self.default_precision)},
+            config=lowering_cfg,
         )
 
         # Lower ops in topological order

@@ -9,9 +9,9 @@ from typing import Any
 import numpy as np
 
 from .onnx_loader import ONNXTensorInfo, dtype_from_onnx, get_tensor_value
-from ..ir import (Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp,
-                  LayerNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp, SiLUOp, RoPEOp,
-                  SoftmaxOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
+from ..ir import (Tensor, OpGraph, MatmulOp, ElementwiseOp, ReduceMeanOp, ReduceSumOp, ShapeOp,
+                  LayerNormOp, RMSNormOp, SkipRMSNormOp, CastOp, Conv2DOp, MaxPoolOp, ConcatOp, SigmoidOp, SiLUOp, RoPEOp,
+                  SoftmaxOp, GroupQueryAttentionOp, TransposeOp, SliceOp, GatherOp, ScatterNDOp,
                   WhereOp, EqualOp, Precision)
 
 
@@ -144,15 +144,13 @@ class PatternMatcher:
                 value=value,
             )
 
-        # If value_info was empty, extract from inputs and outputs
-        # Also extract intermediate tensors from node connections
-        if not value_info:
-            # Add inputs
-            for inp in onnx_model.graph.input:
+        # Ensure graph inputs/outputs are always present in tensor_info
+        # even when value_info exists but does not enumerate all symbols.
+        for inp in onnx_model.graph.input:
+            if inp.name not in self.tensor_info:
                 dtype = dtype_from_onnx(inp.type.tensor_type.elem_type)
                 shape = tuple(inp.type.tensor_type.shape.dim)
                 shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
-
                 self.tensor_info[inp.name] = ONNXTensorInfo(
                     name=inp.name,
                     dtype=dtype,
@@ -160,12 +158,11 @@ class PatternMatcher:
                     is_constant=False,
                 )
 
-            # Add outputs
-            for outp in onnx_model.graph.output:
+        for outp in onnx_model.graph.output:
+            if outp.name not in self.tensor_info:
                 dtype = dtype_from_onnx(outp.type.tensor_type.elem_type)
                 shape = tuple(outp.type.tensor_type.shape.dim)
                 shape = tuple(int(d.dim_value) if d.dim_value > 0 else 1 for d in shape)
-
                 self.tensor_info[outp.name] = ONNXTensorInfo(
                     name=outp.name,
                     dtype=dtype,
@@ -181,7 +178,7 @@ class PatternMatcher:
             output_shapes = self._infer_output_shapes(node, all_tensor_names)
 
             for i, input_name in enumerate(node.input):
-                if input_name not in all_tensor_names:
+                if input_name and input_name not in all_tensor_names:
                     # Input might be from initializer
                     for init in onnx_model.graph.initializer:
                         if init.name == input_name:
@@ -198,7 +195,7 @@ class PatternMatcher:
                             break
 
             for i, output_name in enumerate(node.output):
-                if output_name not in all_tensor_names:
+                if output_name and output_name not in all_tensor_names:
                     shape = output_shapes[i] if i < len(output_shapes) else ()
                     self.tensor_info[output_name] = ONNXTensorInfo(
                         name=output_name,
@@ -265,6 +262,37 @@ class PatternMatcher:
                 else:
                     output_shape = [s for i, s in enumerate(a_info.shape) if i not in axes]
                     return [tuple(output_shape) if output_shape else (1,)]
+            return [()]
+
+        elif node.op_type == 'ReduceSum':
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape:
+                attrs = _get_node_attrs(node, {'keepdims': True})
+                keepdims = attrs['keepdims']
+
+                axes = None
+                if len(node.input) > 1:
+                    axes_info = self.tensor_info.get(node.input[1])
+                    if axes_info and axes_info.value is not None:
+                        axes = tuple(int(x) for x in axes_info.value.flatten().tolist())
+                if axes is None:
+                    axes = tuple(range(len(a_info.shape)))
+
+                if keepdims:
+                    out_shape = list(a_info.shape)
+                    for axis in axes:
+                        ax = axis if axis >= 0 else len(out_shape) + axis
+                        out_shape[ax] = 1
+                    return [tuple(out_shape)]
+
+                out_shape = [s for i, s in enumerate(a_info.shape) if i not in {a if a >= 0 else len(a_info.shape) + a for a in axes}]
+                return [tuple(out_shape) if out_shape else ()]
+            return [()]
+
+        elif node.op_type == 'Shape':
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info and a_info.shape:
+                return [(len(a_info.shape),)]
             return [()]
 
         elif node.op_type == 'LayerNormalization':
@@ -376,6 +404,52 @@ class PatternMatcher:
                 return [a_info.shape]
             return [()]
 
+        elif node.op_type == 'SimplifiedLayerNormalization':
+            # RMSNorm form: output shape = input shape
+            a_info = self.tensor_info.get(node.input[0])
+            if a_info:
+                return [a_info.shape]
+            return [()]
+
+        elif node.op_type == 'SkipSimplifiedLayerNormalization':
+            # First output is normalized output, optional 4th output is residual sum.
+            a_info = self.tensor_info.get(node.input[0])
+            out_shapes = [()] * len(node.output)
+            if a_info:
+                if len(out_shapes) > 0:
+                    out_shapes[0] = a_info.shape
+                if len(out_shapes) > 3:
+                    out_shapes[3] = a_info.shape
+            return out_shapes
+
+        elif node.op_type == 'GroupQueryAttention':
+            out_shapes = [()] * len(node.output)
+            q_info = self.tensor_info.get(node.input[0]) if len(node.input) > 0 else None
+            k_info = self.tensor_info.get(node.input[1]) if len(node.input) > 1 else None
+            past_k_info = self.tensor_info.get(node.input[3]) if len(node.input) > 3 and node.input[3] else None
+            past_v_info = self.tensor_info.get(node.input[4]) if len(node.input) > 4 and node.input[4] else None
+
+            if q_info and len(out_shapes) > 0:
+                out_shapes[0] = q_info.shape
+
+            if k_info and len(k_info.shape) == 3:
+                attrs = _get_node_attrs(node, {'kv_num_heads': 0})
+                kv_heads = int(attrs['kv_num_heads']) if attrs['kv_num_heads'] else 1
+                head_dim = k_info.shape[-1] // max(kv_heads, 1)
+                B = k_info.shape[0]
+                S_new = k_info.shape[1]
+                S_past = 0
+                if past_k_info and len(past_k_info.shape) == 4:
+                    S_past = past_k_info.shape[2]
+                S_total = S_past + S_new
+                pk_shape = (B, max(kv_heads, 1), S_total, head_dim)
+                if len(out_shapes) > 1:
+                    out_shapes[1] = pk_shape
+                if len(out_shapes) > 2:
+                    out_shapes[2] = pk_shape if not (past_v_info and len(past_v_info.shape) == 4) else (
+                        past_v_info.shape[0], past_v_info.shape[1], S_total, past_v_info.shape[3])
+            return out_shapes
+
         elif node.op_type == 'Transpose':
             # Transpose: permute input dims
             a_info = self.tensor_info.get(node.input[0])
@@ -471,6 +545,15 @@ class PatternMatcher:
         """
         op_type = node.op_type
 
+        # Be defensive around partially-resolved ONNX graphs:
+        # optional outputs can be empty ("") and unsupported upstream nodes
+        # may leave dangling tensor references. Skip such nodes gracefully.
+        tensor_refs = [n for n in list(node.input) + list(node.output) if n]
+        missing = [n for n in tensor_refs if graph.get_tensor(n) is None]
+        if missing:
+            print(f"[PatternMatcher] Warning: skipping node '{node.name}' ({op_type}) due to missing tensors: {missing}")
+            return None
+
         # Matrix multiplication
         if op_type == "MatMul":
             return self._match_matmul(node, graph)
@@ -494,10 +577,16 @@ class PatternMatcher:
         # Reduction operations
         elif op_type == "ReduceMean":
             return self._match_reducemean(node, graph)
+        elif op_type == "ReduceSum":
+            return self._match_reducesum(node, graph)
 
         # Normalization operations
         elif op_type == "LayerNormalization":
             return self._match_layernorm(node, graph)
+        elif op_type == "SimplifiedLayerNormalization":
+            return self._match_simplified_layernorm(node, graph)
+        elif op_type == "SkipSimplifiedLayerNormalization":
+            return self._match_skip_simplified_layernorm(node, graph)
 
         # Type conversion
         elif op_type == "Cast":
@@ -518,10 +607,14 @@ class PatternMatcher:
         # Reshape (passthrough)
         elif op_type == "Reshape":
             return self._match_reshape(node, graph)
+        elif op_type == "Shape":
+            return self._match_shape(node, graph)
 
         # Softmax
         elif op_type == "Softmax":
             return self._match_softmax(node, graph)
+        elif op_type == "GroupQueryAttention":
+            return self._match_group_query_attention(node, graph)
 
         # Transpose
         elif op_type == "Transpose":
@@ -724,6 +817,30 @@ class PatternMatcher:
             keepdims=keepdims,
         )
 
+    def _match_reducesum(self, node: Any, graph: OpGraph) -> ReduceSumOp:
+        """Match ReduceSum node → ReduceSumOp."""
+        input_name = node.input[0]
+        output_name = node.output[0]
+        attrs = _get_node_attrs(node, {'keepdims': True})
+        keepdims = attrs['keepdims']
+
+        axes = ()
+        if len(node.input) > 1:
+            axes_info = self.tensor_info.get(node.input[1])
+            if axes_info is not None and axes_info.value is not None:
+                axes = tuple(int(v) for v in axes_info.value.flatten().tolist())
+        if not axes:
+            in_rank = len(graph.get_tensor(input_name).shape)
+            axes = tuple(range(in_rank))
+
+        return ReduceSumOp(
+            name=node.name,
+            input=graph.get_tensor(input_name),
+            output=graph.get_tensor(output_name),
+            axes=axes,
+            keepdims=keepdims,
+        )
+
     def _match_sigmoid(self, node: Any, graph: OpGraph) -> SigmoidOp:
         """Match Sigmoid node to SigmoidOp.
 
@@ -813,6 +930,53 @@ class PatternMatcher:
             weight=weight_tensor,
             bias=bias_tensor,
             eps=eps,
+        )
+
+    def _match_simplified_layernorm(self, node: Any, graph: OpGraph) -> RMSNormOp:
+        """Match SimplifiedLayerNormalization node to RMSNormOp."""
+        input_name = node.input[0]
+        weight_name = node.input[1]
+        output_name = node.output[0]
+
+        attrs = _get_node_attrs(node, {'epsilon': 1e-5, 'axis': -1})
+        eps = attrs['epsilon']
+        axis = attrs['axis']
+
+        return RMSNormOp(
+            name=node.name,
+            input=graph.get_tensor(input_name),
+            weight=graph.get_tensor(weight_name),
+            output=graph.get_tensor(output_name),
+            eps=eps,
+            axis=axis,
+        )
+
+    def _match_skip_simplified_layernorm(self, node: Any, graph: OpGraph) -> SkipRMSNormOp:
+        """Match SkipSimplifiedLayerNormalization node to SkipRMSNormOp."""
+        if len(node.input) < 3:
+            raise ValueError(f"SkipSimplifiedLayerNormalization '{node.name}' expects 3 inputs")
+
+        input_name = node.input[0]
+        residual_name = node.input[1]
+        weight_name = node.input[2]
+
+        output_name = node.output[0]
+        residual_out_name = node.output[3] if len(node.output) > 3 and node.output[3] else None
+        residual_out_tensor = graph.get_tensor(residual_out_name) if residual_out_name else None
+
+        attrs = _get_node_attrs(node, {'epsilon': 1e-5, 'axis': -1})
+        eps = attrs['epsilon']
+        axis = attrs['axis']
+
+        return SkipRMSNormOp(
+            name=node.name,
+            input=graph.get_tensor(input_name),
+            residual=graph.get_tensor(residual_name),
+            weight=graph.get_tensor(weight_name),
+            output=graph.get_tensor(output_name),
+            residual_out=residual_out_tensor,
+            eps=eps,
+            axis=axis,
         )
 
     def _match_cast(self, node: Any, graph: OpGraph) -> CastOp:
@@ -1056,6 +1220,16 @@ class PatternMatcher:
 
         return None
 
+    def _match_shape(self, node: Any, graph: OpGraph) -> ShapeOp:
+        """Match Shape node → ShapeOp."""
+        input_tensor = graph.get_tensor(node.input[0])
+        output_tensor = graph.get_tensor(node.output[0])
+        return ShapeOp(
+            name=node.name,
+            input=input_tensor,
+            output=output_tensor,
+        )
+
     def _match_softmax(self, node: Any, graph: OpGraph) -> SoftmaxOp:
         """Match Softmax node → SoftmaxOp."""
         attrs = _get_node_attrs(node, {'axis': -1})
@@ -1069,6 +1243,43 @@ class PatternMatcher:
             input=input_tensor,
             output=output_tensor,
             axis=axis,
+        )
+
+    def _match_group_query_attention(self, node: Any, graph: OpGraph) -> GroupQueryAttentionOp:
+        """Match GroupQueryAttention node → GroupQueryAttentionOp."""
+        attrs = _get_node_attrs(node, {
+            'num_heads': 0,
+            'kv_num_heads': 0,
+            'scale': 1.0,
+        })
+        query = graph.get_tensor(node.input[0])
+        key = graph.get_tensor(node.input[1])
+        value = graph.get_tensor(node.input[2])
+
+        past_key = graph.get_tensor(node.input[3]) if len(node.input) > 3 and node.input[3] else None
+        past_value = graph.get_tensor(node.input[4]) if len(node.input) > 4 and node.input[4] else None
+        attn_mask = graph.get_tensor(node.input[5]) if len(node.input) > 5 and node.input[5] else None
+        seqlens_k = graph.get_tensor(node.input[6]) if len(node.input) > 6 and node.input[6] else None
+
+        output = graph.get_tensor(node.output[0])
+        present_key = graph.get_tensor(node.output[1]) if len(node.output) > 1 and node.output[1] else None
+        present_value = graph.get_tensor(node.output[2]) if len(node.output) > 2 and node.output[2] else None
+
+        return GroupQueryAttentionOp(
+            name=node.name,
+            query=query,
+            key=key,
+            value=value,
+            past_key=past_key,
+            past_value=past_value,
+            attn_mask=attn_mask,
+            seqlens_k=seqlens_k,
+            output=output,
+            present_key=present_key,
+            present_value=present_value,
+            num_heads=attrs['num_heads'],
+            kv_num_heads=attrs['kv_num_heads'],
+            scale=attrs['scale'],
         )
 
     def _match_transpose(self, node: Any, graph: OpGraph) -> TransposeOp:

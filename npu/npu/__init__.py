@@ -7,6 +7,7 @@ from .abstract import (
     AbstractMatmulTask,
     AbstractElementwiseTask,
     AbstractCpuTask,
+    AbstractSoftmaxTask,
 )
 from .handles import TensorHandle
 from .graph import NpuGraph
@@ -22,6 +23,7 @@ __all__ = [
     'AbstractMatmulTask',
     'AbstractElementwiseTask',
     'AbstractCpuTask',
+    'AbstractSoftmaxTask',
     'TensorHandle',
     'NpuGraph',
     'RegCmdGenerator',

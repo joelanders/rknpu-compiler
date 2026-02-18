@@ -100,7 +100,7 @@ class AbstractMatmulTask(AbstractTask):
     m_offset: int = 0
     n_offset: int = 0
     core_mask: int | None = None  # None = use executor default (0x1)
-    output_fp16: bool = False  # Enable DPU fp32→fp16 conversion for intermediate outputs
+    output_fp16: bool = True  # DPU fp32→fp16 conversion — always on for unified FP16 layout
 
     # Allow fusion by default (can be disabled)
     allow_fuse: bool = True
@@ -126,7 +126,7 @@ class AbstractMatmulTask(AbstractTask):
         Matmul uses special layouts:
         - Input A (M×K): feature layout [K_aligned/8, Mp, 1, 8]
         - Input B (K×N): weight layout [K_aligned/16, N_aligned/16, 16, 16]
-        - Output C (M×N): feature layout [N_aligned/4, Mp, 1, 4] (FP32 output)
+        - Output C (M×N): feature layout [N_aligned/8, Mp, 1, 8] (FP16 output)
 
         Where:
             Mp = pad_m(M) (M if M<=1, else next multiple of 4)
@@ -251,26 +251,21 @@ class AbstractElementwiseTask(AbstractTask):
         )
 
     def fix_tensor_sizes(self):
-        """Fix tensor sizes for H alignment.
+        """Fix tensor sizes for matmul-style layout.
 
         This must be called after TensorHandles are connected to the task.
-        Elementwise uses transposed feature layout where H becomes channels
-        and must be aligned to 8 (C2 = 8 for FP16).
+        Elementwise uses the same [C_al/8, Mp, 1, 8] FP16 layout as matmul,
+        where C_aligned = align_up(C, 16) and Mp = pad_m(H).
         """
         if len(self.shape) == 2:  # [H, C] format
             H, C = self.shape
-            H_aligned = align_up(H, 8)
-
-            dtype = "float16"
-            if self.inputs:
-                dtype = self.inputs[0].dtype
-            elif self.outputs:
-                dtype = self.outputs[0].dtype
-            dtype_size = _DTYPE_SIZES.get(dtype, 2)
+            C_aligned = align_up(C, 16)  # match matmul N alignment
+            M_padded = pad_m(H)
+            size = C_aligned * M_padded * 2  # FP16
 
             for tensor in self.inputs + self.outputs:
                 if tensor.shape == self.shape:
-                    tensor.size_bytes = H_aligned * C * dtype_size
+                    _ensure_min_size(tensor, size)
 
     @property
     def is_unary(self) -> bool:

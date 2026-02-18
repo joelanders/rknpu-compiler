@@ -688,8 +688,8 @@ class RegCmdGenerator:
         dst_dma = output.dma_addr
 
         # Compute cube dimensions from shape
-        # Elementwise uses [H_aligned/8, 1, C, 8] transposed layout
-        # where H becomes channels and C becomes width
+        # Elementwise uses matmul-style [C_al/8, Mp, 1, 8] layout
+        # matching rknpu-py reference for all 2D ops
         shape = task.shape
         if len(shape) == 2:
             H, C = shape
@@ -698,19 +698,21 @@ class RegCmdGenerator:
         else:
             raise ValueError(f"Elementwise expects 1D or 2D tensor, got shape {shape}")
 
-        # H must be aligned to 8
-        H_aligned = align_up(H, 8)
-        if H_aligned > NPU_MAX_DPU_DIM:
-            raise ValueError(f"H_aligned={H_aligned}: max {NPU_MAX_DPU_DIM}")
+        C_aligned = align_up(C, 16)
+        M_pad = pad_m(H)
+
+        if C_aligned > NPU_MAX_DPU_DIM:
+            raise ValueError(f"C_aligned={C_aligned}: max {NPU_MAX_DPU_DIM}")
 
         # Cube dimensions are 0-based (value - 1)
-        cube_w = C - 1      # width = C
-        cube_h = 0          # height = 1
-        cube_c = H_aligned - 1  # channels = H_aligned
+        # Matmul-style: width=1, height=Mp, channels=C_aligned
+        cube_w = 0           # width = 1
+        cube_h = M_pad - 1   # height = M_pad
+        cube_c = C_aligned - 1  # channels = C_aligned
 
-        # Surface stride: C * 8 (C2) * 2 (FP16 bytes) = C * 16
+        # Surface stride: M_pad * C2 * 2 (FP16 bytes) = M_pad * 16
         C2 = 8  # FP16 channel group
-        surf_stride = C * C2 * 2
+        surf_stride = M_pad * C2 * 2
 
         # Map op_type to EW operation
         op_type = task.op_type.lower()

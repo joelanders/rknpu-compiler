@@ -45,7 +45,7 @@ def pytest_collection_modifyitems(config, items):
 # ---------------------------------------------------------------------------
 # Tolerances
 # ---------------------------------------------------------------------------
-ATOL = 1e-2  # FP16 accumulation: ~3-4 decimal digits
+ATOL = 1.5e-2  # FP16 accumulation: ~3-4 decimal digits (accounts for FP16 intermediates)
 
 
 def conv2d_atol(C, kH, kW):

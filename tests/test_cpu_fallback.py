@@ -6,11 +6,12 @@ import numpy as np
 
 from npu.runtime.cpu_ops import CPU_OPS
 from npu.npu.abstract import AbstractCpuTask
+from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask
 from npu.ir import (
     Tensor, OpGraph, SoftmaxOp, TransposeOp, SliceOp,
     GatherOp, ScatterNDOp, WhereOp, EqualOp, ConcatOp, RoPEOp,
     RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ShapeOp, ReduceSumOp, RotaryEmbeddingOp,
-    PowOp, SqrtOp, SplitOp, LayerNormOp, SigmoidCpuOp,
+    PowOp, SqrtOp, SplitOp, LayerNormOp, SigmoidCpuOp, SigmoidOp,
 )
 from npu.lowering import LoweringPass
 
@@ -516,6 +517,22 @@ class TestCpuOpsLowering:
         task = npu_graph.tasks[0]
         assert isinstance(task, AbstractCpuTask)
         assert task.cpu_op == 'sigmoid'
+
+    def test_sigmoid_2d_lowers_to_npu_lut(self):
+        """SigmoidOp on 2D input should lower to LUT upload + sigmoid tasks."""
+        graph = OpGraph()
+        inp = Tensor(name="input", shape=(4, 8), dtype="float32")
+        out = Tensor(name="output", shape=(4, 8), dtype="float32")
+        graph.add_tensor(inp)
+        graph.add_tensor(out)
+        graph.add_op(SigmoidOp(name="sig1", input=inp, output=out))
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+
+        npu_graph = LoweringPass().run(graph)
+        assert len(npu_graph.tasks) == 2
+        assert isinstance(npu_graph.tasks[0], AbstractLutUploadTask)
+        assert isinstance(npu_graph.tasks[1], AbstractSigmoidTask)
 
     def test_split_lowers_to_cpu_task(self):
         graph = OpGraph()

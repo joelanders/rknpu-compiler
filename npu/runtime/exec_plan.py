@@ -233,22 +233,15 @@ class ExecPlanBuilder:
 
         plan = ExecPlan(base_addr=self.base_addr)
 
-        # Mark intermediate matmul outputs for fp32→fp16 conversion
-        # and collect weight tensor names
+        # All matmul outputs are FP16 (output_fp16=True is the default).
+        # Collect weight tensor names.
         weight_tensors = set()
         conv2d_tasks = set()  # track which task indices are conv2d
-        intermediate_fp32_outputs = {}  # task_index → output_tensor_name
         for task_idx, abstract_task in enumerate(npu_graph.tasks):
             if isinstance(abstract_task, AbstractMatmulTask):
                 # Second input is always the weight tensor
                 if len(abstract_task.inputs) >= 2:
                     weight_tensors.add(abstract_task.inputs[1].name)
-                # If output is not a graph output, it's intermediate
-                if abstract_task.outputs:
-                    out_name = abstract_task.outputs[0].name
-                    if out_name not in npu_graph.outputs:
-                        abstract_task.output_fp16 = True
-                        intermediate_fp32_outputs[task_idx] = out_name
             elif isinstance(abstract_task, AbstractConv2DTask):
                 # Conv2d weight tensor is the second input
                 if len(abstract_task.inputs) >= 2:
@@ -258,7 +251,6 @@ class ExecPlanBuilder:
                     weight_tensors.add(abstract_task.inputs[2].name)
                 conv2d_tasks.add(task_idx)
         plan.metadata['weight_tensors'] = weight_tensors
-        plan.metadata['intermediate_fp32_outputs'] = intermediate_fp32_outputs
 
         # Store conv2d metadata for scatter/gather
         conv2d_meta = {}

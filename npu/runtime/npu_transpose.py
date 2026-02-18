@@ -26,6 +26,9 @@ _lib.npu_gather_spatial.restype = None
 _lib.npu_scatter_spatial.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.npu_scatter_spatial.restype = None
 
+_lib.npu_scatter_feature.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.npu_scatter_feature.restype = None
+
 _lib.npu_gather_conv_output.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.npu_gather_conv_output.restype = None
 
@@ -40,6 +43,14 @@ def gather_spatial_neon(npu_data, G, H, W):
     dst = np.empty(H * W * G * 8, dtype=np.uint16)
     _lib.npu_gather_spatial(_as_u16p(src), _as_u16p(dst), G, H, W)
     return dst.view(np.float16).reshape(H, W, G * 8)
+
+
+def scatter_feature_neon(data_fp16, M, K, G, Mp):
+    """[M, K] fp16 → [G, Mp, 8] fp16 flat."""
+    src = np.ascontiguousarray(data_fp16.ravel().view(np.uint16))
+    dst = np.empty(G * Mp * 8, dtype=np.uint16)
+    _lib.npu_scatter_feature(_as_u16p(src), _as_u16p(dst), M, K, G, Mp)
+    return dst.view(np.float16)
 
 
 def scatter_spatial_neon(data_fp16, C, H, W, G):

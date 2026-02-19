@@ -247,6 +247,21 @@ class CompiledModel:
         self._rsqrt_output_meta = plan.metadata.get('rsqrt_output_meta', {})
         self._kv_cache = None
 
+        # INT8 matmul metadata
+        self._matmul_weight_precision = plan.metadata.get('matmul_weight_precision', {})
+
+        # Build sets of INT8 matmul input/output tensor names for scatter/gather
+        self._int8_matmul_inputs = set()   # inputs that need INT8 scatter (C2=16, K_al=64)
+        self._int8_matmul_outputs = set()  # outputs that are INT32 (output_fp16=False only)
+        from npu.npu.abstract import AbstractMatmulTask as _AMT
+        for abstract_task in npu_graph.tasks:
+            if isinstance(abstract_task, _AMT) and abstract_task.precision == "int8":
+                if len(abstract_task.inputs) >= 1:
+                    self._int8_matmul_inputs.add(abstract_task.inputs[0].name)
+                # Only flag as INT32 output when DPU doesn't convert to FP16
+                if abstract_task.outputs and not abstract_task.output_fp16:
+                    self._int8_matmul_outputs.add(abstract_task.outputs[0].name)
+
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
         # ------------------------------------------------------------------
@@ -474,9 +489,10 @@ class CompiledModel:
 
             buf_view = self._tensor_buf_view(wname)
             info = self.tensor_infos[wname]
+            prec = self._matmul_weight_precision.get(wname, "float16")
             desc = pack_weight(buf_view, wdata, wname,
                                self._conv2d_weight_meta, self._conv2d_bias_meta,
-                               info.shape)
+                               info.shape, precision=prec)
             if desc:
                 self._trace_log('PACK', f"'{wname}'  {desc}")
 
@@ -503,8 +519,8 @@ class CompiledModel:
                 C_in, H_in, W_in, C_al = self._conv2d_input_meta[name]
                 self._scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
             elif len(info.shape) == 2:
-                # Both matmul and EW now use the same [C_al/8, Mp, 1, 8] FP16 layout.
-                # Matmul inputs use K-aligned (32), EW inputs use C-aligned (16).
+                # Both matmul and EW now use the same [C_al/C2, Mp, 1, C2] layout.
+                # Matmul inputs use K-aligned (32 FP16 / 64 INT8), EW inputs use C-aligned (16).
                 if info.dtype == 'elementwise':
                     H, C = info.shape
                     C_al = _align_up(C, 16)
@@ -512,7 +528,10 @@ class CompiledModel:
                     self._scatter_meta[name] = ('matmul', H, C, C_al, Mp)
                 else:
                     M, K = info.shape
-                    K_al = _align_up(K, 32)
+                    if name in self._int8_matmul_inputs:
+                        K_al = _align_up(K, 64)  # INT8
+                    else:
+                        K_al = _align_up(K, 32)  # FP16
                     Mp = _pad_m(M)
                     self._scatter_meta[name] = ('matmul', M, K, K_al, Mp)
 
@@ -538,12 +557,16 @@ class CompiledModel:
                 mode = meta[5] if len(meta) > 5 else 6
                 self._gather_meta[name] = ('conv2d', N_conv, H_out, W_out, N_al, M_pad)
             elif len(info.shape) == 2:
-                # Both matmul and EW now use [C_al/8, Mp, 1, 8] FP16 layout.
+                # Both matmul and EW now use [C_al/C2, Mp, 1, C2] layout.
                 if name in self._matmul_outputs:
                     M, N = info.shape
                     Mp = _pad_m(M)
-                    N_al = _align_up(N, 16)
-                    self._gather_meta[name] = ('matmul', M, N, N_al, Mp, 8)
+                    if name in self._int8_matmul_outputs:
+                        N_al = _align_up(N, 32)  # INT8 → INT32 output
+                        self._gather_meta[name] = ('matmul', M, N, N_al, Mp, 4)
+                    else:
+                        N_al = _align_up(N, 16)
+                        self._gather_meta[name] = ('matmul', M, N, N_al, Mp, 8)
                 else:
                     H, C = info.shape
                     C_al = _align_up(C, 16)
@@ -587,7 +610,10 @@ class CompiledModel:
                 shape = inp_handle.shape
                 if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
                     M, K = shape
-                    K_al = _align_up(K, 32)
+                    if name in self._int8_matmul_inputs:
+                        K_al = _align_up(K, 64)
+                    else:
+                        K_al = _align_up(K, 32)
                     Mp = _pad_m(M)
                     self._cpu_scatter_meta[name] = ('matmul', M, K, K_al, Mp)
                 elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
@@ -610,9 +636,14 @@ class CompiledModel:
                 shape = out_handle.shape
                 if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
                     M_g, N_g = shape
-                    N_al = _align_up(N_g, 16)
-                    Mp_g = _pad_m(M_g)
-                    self._cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
+                    if name in self._int8_matmul_outputs:
+                        N_al = _align_up(N_g, 32)
+                        Mp_g = _pad_m(M_g)
+                        self._cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 4)
+                    else:
+                        N_al = _align_up(N_g, 16)
+                        Mp_g = _pad_m(M_g)
+                        self._cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
                 elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
                     H_g, C_g = shape
                     C_al_g = _align_up(C_g, 16)
@@ -719,26 +750,35 @@ class CompiledModel:
                 np.copyto(buf_view[:data.size], data.ravel())
                 continue
 
-            data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
             meta = self._scatter_meta.get(name)
             if meta is None:
                 continue
 
-            buf_view = self._tensor_np(name, np.float16)
-            if meta[0] == 'conv2d_residual':
-                _, N_r, H_out, W_out, N_al, M_pad = meta
-                scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
-            elif meta[0] == 'conv2d':
-                _, C_in, H_in, W_in, C_al = meta
-                scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
-            elif meta[0] == 'matmul':
+            if name in self._int8_matmul_inputs:
+                # INT8 matmul input: scatter as INT8 with C2=16
+                data_int8 = data.astype(np.int8) if data.dtype != np.int8 else data
                 _, M, K, K_al, Mp = meta
-                if _HAS_NEON:
-                    G = K_al // 8
-                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
-                    np.copyto(buf_view[:result.size], result)
-                else:
-                    _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+                buf_view = self._tensor_np(name, np.int8)
+                _scatter_to_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
+            else:
+                data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
+                if meta[0] == 'conv2d_residual':
+                    _, N_r, H_out, W_out, N_al, M_pad = meta
+                    buf_view = self._tensor_np(name, np.float16)
+                    scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
+                elif meta[0] == 'conv2d':
+                    _, C_in, H_in, W_in, C_al = meta
+                    buf_view = self._tensor_np(name, np.float16)
+                    scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
+                elif meta[0] == 'matmul':
+                    _, M, K, K_al, Mp = meta
+                    buf_view = self._tensor_np(name, np.float16)
+                    if _HAS_NEON:
+                        G = K_al // 8
+                        result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                        np.copyto(buf_view[:result.size], result)
+                    else:
+                        _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
 
         # 2. Sync only input regions to device (not the entire buffer).
         # Weights are synced once at compile time and don't change.
@@ -839,26 +879,33 @@ class CompiledModel:
         if name not in self.tensor_offsets:
             raise ValueError(f"Unknown input tensor '{name}'")
 
-        data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
         meta = self._scatter_meta.get(name)
         if meta is None:
             return
 
-        buf_view = self._tensor_np(name, np.float16)
-        if meta[0] == 'conv2d_residual':
-            _, N_r, H_out, W_out, N_al, M_pad = meta
-            scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
-        elif meta[0] == 'conv2d':
-            _, C_in, H_in, W_in, C_al = meta
-            scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
-        elif meta[0] == 'matmul':
+        if name in self._int8_matmul_inputs:
+            # INT8 matmul input: scatter as INT8 with C2=16
+            data_int8 = data.astype(np.int8) if data.dtype != np.int8 else data
             _, M, K, K_al, Mp = meta
-            if _HAS_NEON:
-                G = K_al // 8
-                result = scatter_feature_neon(data_fp16, M, K, G, Mp)
-                np.copyto(buf_view[:result.size], result)
-            else:
-                _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+            buf_view = self._tensor_np(name, np.int8)
+            _scatter_to_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
+        else:
+            data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
+            buf_view = self._tensor_np(name, np.float16)
+            if meta[0] == 'conv2d_residual':
+                _, N_r, H_out, W_out, N_al, M_pad = meta
+                scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
+            elif meta[0] == 'conv2d':
+                _, C_in, H_in, W_in, C_al = meta
+                scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
+            elif meta[0] == 'matmul':
+                _, M, K, K_al, Mp = meta
+                if _HAS_NEON:
+                    G = K_al // 8
+                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                    np.copyto(buf_view[:result.size], result)
+                else:
+                    _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
 
         # Sync this input region to device
         for off, sz in self._input_sync_regions:
@@ -938,12 +985,17 @@ class CompiledModel:
             return gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
         elif meta[0] == 'matmul':
             _, M, N, N_al, Mp, C2 = meta
-            out = self._tensor_np(name, np.float16)
-            if _HAS_NEON:
-                G = N_al // 8
-                return gather_conv_output_neon(out, G, M, N, Mp)
+            if C2 == 4:  # INT32 output from INT8 matmul
+                out = self._tensor_np(name, np.int32)
+                gathered = _gather_from_feature(out, M, N, N_al, Mp, 4)
+                return gathered.astype(np.float32)
             else:
-                return _gather_from_feature(out, M, N, N_al, Mp, C2)
+                out = self._tensor_np(name, np.float16)
+                if _HAS_NEON:
+                    G = N_al // 8
+                    return gather_conv_output_neon(out, G, M, N, Mp)
+                else:
+                    return _gather_from_feature(out, M, N, N_al, Mp, C2)
 
     # ------------------------------------------------------------------
     # Gather / scatter helpers
@@ -984,12 +1036,17 @@ class CompiledModel:
                 outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
             elif meta[0] == 'matmul':
                 _, M, N, N_al, Mp, C2 = meta
-                out = self._tensor_np(name, np.float16)
-                if _HAS_NEON:
-                    G = N_al // 8
-                    outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
+                if C2 == 4:  # INT32 output from INT8 matmul
+                    out = self._tensor_np(name, np.int32)
+                    gathered = _gather_from_feature(out, M, N, N_al, Mp, 4)
+                    outputs[name] = gathered.astype(np.float32)
                 else:
-                    outputs[name] = _gather_from_feature(out, M, N, N_al, Mp, C2)
+                    out = self._tensor_np(name, np.float16)
+                    if _HAS_NEON:
+                        G = N_al // 8
+                        outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
+                    else:
+                        outputs[name] = _gather_from_feature(out, M, N, N_al, Mp, C2)
 
     def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
         """Gather inputs for a CPU task from DMA buffer or outputs dict."""

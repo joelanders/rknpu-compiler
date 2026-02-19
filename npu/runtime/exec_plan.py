@@ -252,6 +252,13 @@ class ExecPlanBuilder:
                 conv2d_tasks.add(task_idx)
         plan.metadata['weight_tensors'] = weight_tensors
 
+        # Build matmul weight precision map: weight_name → precision string
+        matmul_weight_precision = {}
+        for task in npu_graph.tasks:
+            if isinstance(task, AbstractMatmulTask) and len(task.inputs) >= 2:
+                matmul_weight_precision[task.inputs[1].name] = task.precision
+        plan.metadata['matmul_weight_precision'] = matmul_weight_precision
+
         # Store conv2d metadata for scatter/gather
         conv2d_meta = {}
         conv2d_weight_meta = {}  # weight_name → (C, kH, kW, N, mode, is_depthwise)

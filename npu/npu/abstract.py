@@ -124,24 +124,30 @@ class AbstractMatmulTask(AbstractTask):
 
         This must be called after TensorHandles are connected to the task.
         Matmul uses special layouts:
-        - Input A (M×K): feature layout [K_aligned/8, Mp, 1, 8]
-        - Input B (K×N): weight layout [K_aligned/16, N_aligned/16, 16, 16]
+        - Input A (M×K): feature layout [K_aligned/C2, Mp, 1, C2]
+        - Input B (K×N): weight layout (precision-dependent tiling)
         - Output C (M×N): feature layout [N_aligned/8, Mp, 1, 8] (FP16 output)
+                          or [N_aligned/4, Mp, 1, 4] (INT32 output from INT8 matmul)
 
-        Where:
-            Mp = pad_m(M) (M if M<=1, else next multiple of 4)
-            K_aligned = align_up(K, 32)
-            N_aligned = align_up(N, 16)
+        Alignment depends on precision:
+            FP16: K_aligned = align_up(K, 32), N_aligned = align_up(N, 16)
+            INT8: K_aligned = align_up(K, 64), N_aligned = align_up(N, 32)
 
         For M-tiled tasks, all tiles share the same input A / output C buffer,
         each reading/writing at a different m_offset.  So DMA buffers must be
         sized for the full M (pad_m(self.M)), not the tile M.
         """
-        K_aligned = align_up(self.K, 32)
+        k_align = 64 if self.precision == "int8" else 32
+        n_weight_align = 32 if self.precision == "int8" else 16
+        K_aligned = align_up(self.K, k_align)
 
         # DMA buffer sizing: always use full M / full N (tiles share buffers)
         Mp_buf = pad_m(self.M)
-        N_buf_aligned = align_up(self.N, 16)
+
+        # Output N alignment: FP16 when output_fp16=True (DPU converts),
+        # otherwise use precision-dependent alignment (INT32 for INT8 matmul)
+        n_out_align = 16 if self.output_fp16 else n_weight_align
+        N_buf_aligned = align_up(self.N, n_out_align)
 
         # Fix input A size (M×K -> Mp_buf×K_aligned)
         if len(self.inputs) >= 1 and self.inputs[0].shape == (self.M, self.K):
@@ -152,7 +158,7 @@ class AbstractMatmulTask(AbstractTask):
         # Weight buffer holds ALL N-tiles' weights, so always use full N
         if len(self.inputs) >= 2 and self.inputs[1].shape == (self.K, self.N):
             dtype_size = _DTYPE_SIZES.get(self.inputs[1].dtype, 2)
-            N_full_aligned = align_up(self.N, 16)
+            N_full_aligned = align_up(self.N, n_weight_align)
             self.inputs[1].size_bytes = K_aligned * N_full_aligned * dtype_size
 
         # Fix output C size (M×N -> Mp_buf×N_buf_aligned)
@@ -173,10 +179,12 @@ class AbstractMatmulTask(AbstractTask):
         """
         from .regcmd_gen import compute_m_tile
 
-        K_aligned = align_up(self.K, 32)
+        k_align = 64 if self.precision == "int8" else 32
+        elem_size = 1 if self.precision == "int8" else 2
+        K_aligned = align_up(self.K, k_align)
         Mp = pad_m(self.M)
 
-        return compute_m_tile(K_aligned, Mp)
+        return compute_m_tile(K_aligned, Mp, elem_size=elem_size)
 
     @property
     def needs_m_tiling(self) -> bool:

@@ -11,7 +11,7 @@ import numpy as np
 import sys
 
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.compute import pack_weights_fp16, pack_conv2d_weights_mode6_fp16
+from rknpu.compute import pack_weights_fp16, pack_weights_int8, pack_conv2d_weights_mode6_fp16
 
 from ..npu.alignment import align_up
 
@@ -62,10 +62,23 @@ def pack_matmul_weights(buf, wdata_fp16: np.ndarray, K: int, N: int) -> str:
     return f"weights {K}x{N} FP16"
 
 
+def pack_matmul_weights_int8(buf, wdata_int8: np.ndarray, K: int, N: int) -> str:
+    """Pack INT8 matmul weight tensor [K, N] into *buf*.
+
+    Returns
+    -------
+    str
+        Short description of what was packed.
+    """
+    pack_weights_int8(buf, wdata_int8, K, N)
+    return f"weights {K}x{N} INT8"
+
+
 def pack_weight(buf, wdata: np.ndarray, name: str,
                 conv2d_weight_meta: dict,
                 conv2d_bias_meta: dict | None = None,
-                shape: tuple | None = None) -> str | None:
+                shape: tuple | None = None,
+                precision: str = "float16") -> str | None:
     """Dispatch weight packing based on metadata.
 
     Tries conv2d weight → conv2d bias → matmul (2D shape) in order.
@@ -84,8 +97,12 @@ def pack_weight(buf, wdata: np.ndarray, name: str,
         return pack_bias(buf, wdata, N_conv, N_al)
     if shape is not None and len(shape) == 2:
         K, N = shape
-        wdata_fp16 = wdata.astype(np.float16)
-        return pack_matmul_weights(buf, wdata_fp16, K, N)
+        if precision == "int8":
+            wdata_int8 = wdata.astype(np.int8)
+            return pack_matmul_weights_int8(buf, wdata_int8, K, N)
+        else:
+            wdata_fp16 = wdata.astype(np.float16)
+            return pack_matmul_weights(buf, wdata_fp16, K, N)
     return None
 
 

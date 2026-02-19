@@ -570,6 +570,13 @@ class Device:
             # Multi-core: distribute tasks across active cores.
             active = [i for i in range(3) if core_mask & (1 << i)]
             count = len(active)
+            # Reduce core_mask so no core is idle (idle cores cause driver timeout).
+            cores_needed = min(count, num_tasks)
+            if cores_needed < count:
+                active = active[:cores_needed]
+                core_mask = sum(1 << c for c in active)
+                sub.core_mask = core_mask
+                count = cores_needed
             per_core = num_tasks // count
             remainder = num_tasks % count
             # Kernel quirk: for 3-core mode the driver reads

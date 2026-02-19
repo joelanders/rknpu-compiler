@@ -150,6 +150,10 @@ class MatmulOp(Op):
         # Always use the minimum of register limit and CBUF limit
         MAX_M = min(MAX_M, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M
 
+        # INT8 matmul output is always INT32 — hardware does not support
+        # INT32→FP16 DPU conversion (causes NPU timeout).
+        use_output_fp16 = self.precision != "int8"
+
         if needs_m_tiling:
             # M-tiling: split along M dimension
             tasks = []
@@ -168,7 +172,7 @@ class MatmulOp(Op):
                     M_tile=M_tile,
                     is_mtile=True,
                     m_offset=m_offset,
-                    output_fp16=True,
+                    output_fp16=use_output_fp16,
                 )
                 tasks.append(task)
                 m_offset += M_tile
@@ -184,7 +188,7 @@ class MatmulOp(Op):
                 N_tile=None,
                 is_ntile=False,
                 n_offset=0,
-                output_fp16=True,
+                output_fp16=use_output_fp16,
             )
             tasks = [compute_task]
         else:
@@ -208,7 +212,7 @@ class MatmulOp(Op):
                     N_tile=N_tile,
                     is_ntile=True,
                     n_offset=n_offset,
-                    output_fp16=True,
+                    output_fp16=use_output_fp16,
                 )
                 tasks.append(task)
 

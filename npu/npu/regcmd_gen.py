@@ -372,8 +372,8 @@ def patch_pc_chain_ew(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = RE
     ops[71] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
 
 
-def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:
-    """Compute maximum M_tile that fits in CBUF for given K_aligned (FP16).
+def compute_m_tile(K_aligned: int, Mp: int | None = None, elem_size: int = 2) -> int:
+    """Compute maximum M_tile that fits in CBUF for given K_aligned.
 
     This uses the hardware-specific formula from the reverse-engineered driver.
     M-tiling is needed when the batch/sequence dimension (M) is too large to
@@ -382,10 +382,12 @@ def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:
     Parameters
     ----------
     K_aligned : int
-        K dimension aligned to 32.
+        K dimension aligned to precision-specific alignment (32 for FP16, 64 for INT8).
     Mp : int, optional
         Padded M dimension (M if M<=1, else next multiple of 4).
         If None, returned tile_size is not capped.
+    elem_size : int
+        Bytes per element (2 for FP16, 1 for INT8).
 
     Returns
     -------
@@ -395,12 +397,12 @@ def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:
     Formula
     -------
     The CBUF has 12 banks of 32KB each. Feature data (input) needs:
-        fd_bytes = Mp * K_aligned * 2 (FP16)
+        fd_bytes = Mp * K_aligned * elem_size
         fd_banks = ceil(fd_bytes / 32768)
 
     We reserve at least 1 bank for weights (min_wb), so:
         max_fd_banks = NPU_CBUF_BANKS - min_wb
-        max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * 2)
+        max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * elem_size)
         m_tile = floor(max_pad_m / 4) * 4  # Must be multiple of 4
     """
     # Minimum weight banks (32 * K_aligned is the weight read stride)
@@ -417,7 +419,7 @@ def compute_m_tile(K_aligned: int, Mp: int | None = None) -> int:
         max_fd_banks = 1
 
     # Max padded M that fits in available banks
-    max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * 2)
+    max_pad_m = (max_fd_banks * NPU_CBUF_BANK_SIZE) // (K_aligned * elem_size)
 
     # Round down to multiple of 4
     m_tile = (max_pad_m // 4) * 4
@@ -616,30 +618,23 @@ class RegCmdGenerator:
         M_actual = task.M_tile if task.is_mtile else task.M
         N_actual = task.N_tile if task.is_ntile else task.N
 
-        # Align K and N for hardware (M is padded via pad_m in fill_matmul_descriptors)
-        K_aligned = align_up(task.K, 32)
-        N_aligned = align_up(N_actual, 16)
+        # Align K and N for hardware using precision config
+        K_aligned = align_up(task.K, pc.k_align)
+        N_aligned = align_up(N_actual, pc.n_align)
 
         # For N-tiling, add weight offset to read correct slice of weight matrix
-        # Weight matrix [K, N] is packed as [K/16, N/32, 16, 32] by pack_weights_fp16
-        # weight_index_fp16(C, k, c) returns packed index where C=K_aligned, k=n+1, c=k_idx+1
         if task.is_ntile and task.n_offset > 0:
             import sys
             sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-            from rknpu.layout import weight_index_fp16
 
-            # Get packed index of weight [k=0, n=n_offset] (first row, first column of this tile)
-            # This gives us the byte offset into the packed weight buffer
-            weight_offset_idx = weight_index_fp16(K_aligned, task.n_offset + 1, 1)
-
-            print(f"[DEBUG N-TILING] task={task.op_name}, n_offset={task.n_offset}")
-            print(f"[DEBUG N-TILING] K_aligned={K_aligned}, weight_offset_idx={weight_offset_idx}")
-            print(f"[DEBUG N-TILING] weights_dma before: 0x{weights_dma:x}")
-            print(f"[DEBUG N-TILING] adding offset: {weight_offset_idx * 2} bytes")
-
-            weights_dma = weights_dma + weight_offset_idx * 2  # Convert index to bytes
-
-            print(f"[DEBUG N-TILING] weights_dma after: 0x{weights_dma:x}")
+            if task.precision == "int8":
+                from rknpu.layout import weight_index_int8
+                weight_offset_idx = weight_index_int8(K_aligned, task.n_offset + 1, 1)
+                weights_dma = weights_dma + weight_offset_idx * 1  # 1 byte per INT8
+            else:
+                from rknpu.layout import weight_index_fp16
+                weight_offset_idx = weight_index_fp16(K_aligned, task.n_offset + 1, 1)
+                weights_dma = weights_dma + weight_offset_idx * 2  # 2 bytes per FP16
 
         # M-tiling: pass m_offset and M_full so fill_matmul_descriptors can
         # offset DMA addresses and use the full tensor's surf_stride.
@@ -655,16 +650,6 @@ class RegCmdGenerator:
             m_offset=m_offset,
             M_full=M_full,
         )
-
-        # Debug: Print key descriptor fields for N-tiled tasks
-        if task.is_ntile:
-            print(f"[DEBUG] Tile {task.op_name}:")
-            print(f"  M_actual={M_actual}, K_aligned={K_aligned}, N_aligned={N_aligned}")
-            print(f"  CNA: weight_kernels={cna.weight_kernels}, weight_bytes={cna.weight_bytes}")
-            print(f"       weight_bytes_per_kernel={cna.weight_bytes_per_kernel}")
-            print(f"       decompress_addr=0x{cna.decompress_addr0:x}")
-            print(f"  CORE: dataout_channel={core.dataout_channel}")
-            print(f"  DPU: channel={dpu.channel}, dst_base_addr=0x{dpu.dst_base_addr:x}")
 
         # Generate register commands
         def fill(ops):

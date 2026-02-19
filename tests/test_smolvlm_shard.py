@@ -287,9 +287,9 @@ class TestSmolVLMMlpShard:
         cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
         cpu_ops = {t.cpu_op for t in cpu_tasks}
         # LayerNorm with 32-aligned K decomposes to NPU matmul/EW tasks
-        # plus CPU helpers for channel broadcast tiling and rsqrt+tile
-        assert cpu_ops == {'rsqrt_tile', 'tile_channel_broadcast'}, \
-            f"MLP shard should have LayerNorm CPU helpers, got {cpu_ops}"
+        # plus a CPU rsqrt that computes 1/sqrt(var+eps) on [M,16]
+        assert cpu_ops == {'rsqrt'}, \
+            f"MLP shard should have only rsqrt CPU helper, got {cpu_ops}"
 
 
 class TestSmolVLMAttnShard:
@@ -334,9 +334,8 @@ class TestSmolVLMAttnShard:
 
         cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
         cpu_ops = {t.cpu_op for t in cpu_tasks}
-        # LayerNorm decomposes to NPU tasks + CPU helpers (rsqrt_tile, tile_channel_broadcast)
-        assert 'rsqrt_tile' in cpu_ops, f"Expected rsqrt_tile CPU task, got {cpu_ops}"
-        assert 'tile_channel_broadcast' in cpu_ops, f"Expected tile_channel_broadcast CPU task, got {cpu_ops}"
+        # LayerNorm decomposes to NPU tasks + CPU rsqrt helper
+        assert 'rsqrt' in cpu_ops, f"Expected rsqrt CPU task, got {cpu_ops}"
         assert 'softmax' in cpu_ops, f"Expected softmax CPU task, got {cpu_ops}"
         assert 'split' in cpu_ops, f"Expected split CPU task, got {cpu_ops}"
         assert 'transpose' in cpu_ops, f"Expected transpose CPU task, got {cpu_ops}"
@@ -369,8 +368,8 @@ class TestSmolVLMAttnShard:
         # Verify CPU ops include expected types
         cpu_ops = {t.cpu_op for t in cpu_tasks}
         assert 'softmax' in cpu_ops, f"Expected softmax CPU task, got {cpu_ops}"
-        # LayerNorm decomposes to NPU tasks + CPU helpers
-        assert 'rsqrt_tile' in cpu_ops, f"Expected rsqrt_tile CPU task, got {cpu_ops}"
+        # LayerNorm decomposes to NPU tasks + CPU rsqrt
+        assert 'rsqrt' in cpu_ops, f"Expected rsqrt CPU task, got {cpu_ops}"
 
         # The task ordering should interleave HW and CPU (needed for segmented execution)
         task_types = []

@@ -146,6 +146,10 @@ if __name__ == "__main__":
     ok4, nt4, ng4 = test_layernorm(512, 128, label="Large M, small K")
     results.append(("Large [512,128]", ok4, nt4, ng4))
 
+    # Test 5: M=1024 K=768 — requires M-tiling for K=768 matmuls
+    ok5, nt5, ng5 = test_layernorm(1024, 768, label="M-tiled (SmolVLM full)")
+    results.append(("M-tiled [1024,768]", ok5, nt5, ng5))
+
     print("\n" + "=" * 60)
     print("SUMMARY")
     print("=" * 60)

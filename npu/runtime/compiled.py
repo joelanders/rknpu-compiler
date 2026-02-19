@@ -356,7 +356,8 @@ class CompiledModel:
 
         # Build submit groups: consecutive tasks that can be PC-chained.
         # Each LUT task (upload or execute) is a standalone single-task group.
-        # The DPU state after LUT ops is not compatible with conv/EW PC chaining.
+        # Hardware confirmed: LUT tasks CANNOT be PC-chained with CNA/EW tasks
+        # (NPU hangs with ETIMEDOUT if attempted).
         # CPU task positions also act as group breaks (segmented execution).
         lut_indices = lut_upload_indices | lut_execute_indices
         cpu_break_positions = set(
@@ -559,17 +560,6 @@ class CompiledModel:
                 sz = self.tensor_sizes[name]
                 self._output_sync_regions.append((off, sz))
 
-        # Pre-compute sigmoid output zero regions.  The reference code
-        # (rknpu-py graph.py, compute.py) always zeros the WDMA destination
-        # buffer and syncs to device before submitting the LUT execute task.
-        # Without this, the DPU's WDMA can hang after conv tasks.
-        self._sigmoid_zero_regions = []  # (offset, size)
-        for name in self._sigmoid_output_meta:
-            if name in self.tensor_offsets:
-                off = self.tensor_offsets[name]
-                sz = self.tensor_sizes[name]
-                self._sigmoid_zero_regions.append((off, sz))
-
         # ------------------------------------------------------------------
         # 10. Build CPU scatter/gather metadata and detect CPU tasks
         # ------------------------------------------------------------------
@@ -750,14 +740,6 @@ class CompiledModel:
         for off, sz in self._input_sync_regions:
             self.device.sync_to_device(self.mem, offset=off, size=sz)
 
-        # 2.5. Zero sigmoid output regions before LUT execute.
-        # The reference (rknpu-py graph.py, compute.py) always zeros the
-        # WDMA destination buffer and syncs it before the LUT execute submit.
-        # Without this, the DPU WDMA can hang after conv tasks.
-        for off, sz in self._sigmoid_zero_regions:
-            self.mem._mmap[off:off + sz] = bytes(sz)
-            self.device.sync_to_device(self.mem, offset=off, size=sz)
-
         # 3. Execute — fast path (no CPU tasks) or segmented path
         outputs = {}
 
@@ -837,6 +819,125 @@ class CompiledModel:
         self._trace_log('DONE', f"inference done  {total_ms:.1f}ms")
 
         return outputs
+
+    # ------------------------------------------------------------------
+    # Split API: write_input / execute / read_output
+    # ------------------------------------------------------------------
+
+    def write_input(self, name, data):
+        """Scatter a single activation input into the DMA buffer.
+
+        Call this once (or whenever input data changes), then call
+        execute() repeatedly without paying the scatter cost each time.
+        """
+        if name not in self.tensor_offsets:
+            raise ValueError(f"Unknown input tensor '{name}'")
+
+        data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
+        meta = self._scatter_meta.get(name)
+        if meta is None:
+            return
+
+        buf_view = self._tensor_np(name, np.float16)
+        if meta[0] == 'conv2d_residual':
+            _, N_r, H_out, W_out, N_al, M_pad = meta
+            scatter_conv2d_residual(buf_view, data_fp16, N_r, H_out, W_out, N_al, M_pad)
+        elif meta[0] == 'conv2d':
+            _, C_in, H_in, W_in, C_al = meta
+            scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
+        elif meta[0] == 'matmul':
+            _, M, K, K_al, Mp = meta
+            if _HAS_NEON:
+                G = K_al // 8
+                result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                np.copyto(buf_view[:result.size], result)
+            else:
+                _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+
+        # Sync this input region to device
+        for off, sz in self._input_sync_regions:
+            # Check if this region covers our tensor
+            t_off = self.tensor_offsets[name]
+            t_sz = self.tensor_sizes[name]
+            if off <= t_off < off + sz:
+                self.device.sync_to_device(self.mem, offset=off, size=sz)
+                break
+
+    def execute(self):
+        """Run NPU inference without scatter/gather.
+
+        Assumes inputs are already in the DMA buffer (via write_input or
+        a previous execution whose output feeds this model's input).
+        Returns hw_elapsed_ns.
+        """
+        if self._closed:
+            raise RuntimeError("CompiledModel is closed")
+
+        # Sync input regions to device
+        for off, sz in self._input_sync_regions:
+            self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+        # Submit tasks
+        total_hw_ns = 0
+        if not self._has_cpu_tasks:
+            for g_start, g_count in self._submit_groups:
+                self.device.sync_to_device(self.task_buf)
+                hw_ns = self.device.submit(
+                    self.task_buf, core_mask=self.core_mask,
+                    num_tasks=g_count, task_start=g_start)
+                total_hw_ns += hw_ns or 0
+        else:
+            outputs = {}
+            for seg in self._exec_segments:
+                if seg[0] == 'npu':
+                    _, groups, sync_from = seg
+                    for g_start, g_count in groups:
+                        self.device.sync_to_device(self.task_buf)
+                        hw_ns = self.device.submit(
+                            self.task_buf, core_mask=self.core_mask,
+                            num_tasks=g_count, task_start=g_start)
+                        total_hw_ns += hw_ns or 0
+                    for off, sz in sync_from:
+                        self.device.sync_from_device(self.mem, offset=off, size=sz)
+                elif seg[0] == 'cpu':
+                    _, cpu_task, inp_names, out_names, sync_to = seg
+                    cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
+                    cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
+                    self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
+                    for off, sz in sync_to:
+                        self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+        # Sync output regions from device
+        for off, sz in self._output_sync_regions:
+            self.device.sync_from_device(self.mem, offset=off, size=sz)
+
+        self._last_hw_ns = total_hw_ns
+        return total_hw_ns
+
+    def read_output(self, name):
+        """Gather a single output from the DMA buffer.
+
+        Call after execute() to get the result in flat numpy format.
+        """
+        meta = self._gather_meta.get(name)
+        if meta is None:
+            return None
+        if meta[0] == 'pool':
+            _, C_pool, H_out, W_out, C_al = meta
+            npu_data = self._tensor_np(name, np.float16)
+            return gather_pool_output(npu_data, C_pool, H_out, W_out, C_al)
+        elif meta[0] == 'conv2d':
+            _, N_conv, H_out, W_out, N_al, M_pad = meta
+            npu_data = self._tensor_np(name, np.float16)
+            return gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
+        elif meta[0] == 'matmul':
+            _, M, N, N_al, Mp, C2 = meta
+            out = self._tensor_np(name, np.float16)
+            if _HAS_NEON:
+                G = N_al // 8
+                return gather_conv_output_neon(out, G, M, N, Mp)
+            else:
+                return _gather_from_feature(out, M, N, N_al, Mp, C2)
 
     # ------------------------------------------------------------------
     # Gather / scatter helpers

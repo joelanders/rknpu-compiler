@@ -446,17 +446,18 @@ class LayerNormOp(Op):
 
         For 2D input [M, K] with weight and bias, decomposes into:
           1. MatMul: neg_mean = x @ W_neg_mean      (W_neg_mean = -1/K)
-          2. CPU:    neg_mean_tiled = tile(neg_mean)  ([M,16] → [M,K])
+          2. MatMul: neg_mean_tiled = neg_mean @ W_tile  (broadcast [M,16]→[M,K])
           3. EW Add: centered = x + neg_mean_tiled
           4. EW Mul: sq = centered * centered
           5. MatMul: var = sq @ W_pos_mean            (W_pos_mean = 1/K)
-          6. CPU:    inv_std_tiled = rsqrt_tile(var)   ([M,16] → [M,K])
-          7. EW Mul: normed = centered * inv_std_tiled
-          8. EW Mul: scaled = normed * weight_tiled    (pre-tiled constant)
-          9. EW Add: output = scaled + bias_tiled      (pre-tiled constant)
+          6. CPU:    inv_std = rsqrt(var)              ([M,16] → [M,16])
+          7. MatMul: inv_std_tiled = inv_std @ W_tile  (broadcast [M,16]→[M,K])
+          8. EW Mul: normed = centered * inv_std_tiled
+          9. EW Mul: scaled = normed * weight_tiled    (pre-tiled constant)
+         10. EW Add: output = scaled + bias_tiled      (pre-tiled constant)
 
-        CPU tiling steps are fast (~0.1ms each for small M) since they
-        operate on tiny [M, 16] tensors.
+        CPU rsqrt operates on tiny [M, 16] tensors (~0.1ms). The matmul
+        broadcasts keep data in NPU tiled format without CPU scatter overhead.
 
         Falls back to CPU for non-2D inputs or missing weight/bias.
         """
@@ -473,19 +474,6 @@ class LayerNormOp(Op):
             and self.bias is not None
             and self.input.shape[1] % 32 == 0
         )
-        # Fall back to CPU when the matmul reduction tasks would need M-tiling.
-        # M-tiling splits each matmul into multiple tasks with extra overhead
-        # from DMA offset strides and CPU tiling of larger intermediate tensors,
-        # currently exceeding CPU LayerNorm cost.
-        if can_decompose:
-            M_check = self.input.shape[0]
-            K_check = self.input.shape[1]
-            Mp_check = _pad_m(M_check)
-            K_eff_check = _align_up(K_check, 32)
-            from npu.npu.regcmd_gen import compute_m_tile
-            m_tile_check = compute_m_tile(K_eff_check, Mp_check)
-            if Mp_check + 1 > 1023 or M_check > m_tile_check:
-                can_decompose = False
         if not can_decompose:
             inputs_shapes = [self.input.shape]
             if self.weight is not None:
@@ -510,6 +498,7 @@ class LayerNormOp(Op):
         centered_t = Tensor(f"{pfx}_centered", (M, K), "float16")
         sq_t = Tensor(f"{pfx}_sq", (M, K), "float16")
         var_t = Tensor(f"{pfx}_var", (M, N_reduce), "float16")
+        inv_std_t = Tensor(f"{pfx}_inv_std", (M, N_reduce), "float16")
         inv_std_tiled_t = Tensor(f"{pfx}_inv_std_tiled", (M, K), "float16")
         normed_t = Tensor(f"{pfx}_normed", (M, K), "float16")
         scaled_t = Tensor(f"{pfx}_scaled", (M, K), "float16")
@@ -517,6 +506,10 @@ class LayerNormOp(Op):
         # --- Create constant weight tensors ---
         w_neg_mean_t = Tensor(f"{pfx}_w_neg_mean", (K, N_reduce), "float16")
         w_pos_mean_t = Tensor(f"{pfx}_w_pos_mean", (K, N_reduce), "float16")
+        # W_tile broadcasts [M, 16] → [M, K] via matmul: out = in @ W_tile
+        # Since all 16 input values per row are identical, column sum = 1 gives
+        # the correct broadcast. Use 1/N_reduce so sum_j(W[j,k]) = 1.
+        w_tile_t = Tensor(f"{pfx}_w_tile", (N_reduce, K), "float16")
         weight_tiled_t = Tensor(f"{pfx}_weight_tiled", (M, K), "float16")
         bias_tiled_t = Tensor(f"{pfx}_bias_tiled", (M, K), "float16")
 
@@ -528,6 +521,10 @@ class LayerNormOp(Op):
                 (K, N_reduce), -1.0 / K, dtype=np.float16)
             npu_graph.derived_weights[w_pos_mean_t.name] = np.full(
                 (K, N_reduce), 1.0 / K, dtype=np.float16)
+            # Tile matrix: [N_reduce, K] with all entries = 1/N_reduce
+            # (1/16 is exact in FP16, so column sum = 16 * 1/16 = 1.0 exactly)
+            npu_graph.derived_weights[w_tile_t.name] = np.full(
+                (N_reduce, K), 1.0 / N_reduce, dtype=np.float16)
             # Row-broadcast specs: tile gamma/beta [K] → [M, K]
             npu_graph.derived_weights[weight_tiled_t.name] = {
                 'source': self.weight.name, 'op': 'row_broadcast', 'M': M, 'K': K,
@@ -579,17 +576,10 @@ class LayerNormOp(Op):
             f"{pfx}_matmul_neg_mean", M, K, N_reduce,
             [self.input, w_neg_mean_t], [neg_mean_t]))
 
-        # Task 2 (CPU): tile neg_mean [M, 16] → [M, K]
-        t2 = AbstractCpuTask(
-            op_name=f"{pfx}_tile_neg_mean",
-            cpu_op='tile_channel_broadcast',
-            op_params={'K': K},
-            input_shapes=[(M, N_reduce)],
-            output_shapes=[(M, K)],
-        )
-        t2._ir_inputs = [neg_mean_t]
-        t2._ir_outputs = [neg_mean_tiled_t]
-        tasks.append(t2)
+        # Task 2: neg_mean_tiled = neg_mean @ W_tile (broadcast [M,16]→[M,K])
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_tile_neg_mean", M, N_reduce, K,
+            [neg_mean_t, w_tile_t], [neg_mean_tiled_t]))
 
         # Task 3: centered = x + neg_mean_tiled
         t3 = AbstractElementwiseTask(
@@ -610,38 +600,43 @@ class LayerNormOp(Op):
             f"{pfx}_matmul_var", M, K, N_reduce,
             [sq_t, w_pos_mean_t], [var_t]))
 
-        # Task 6 (CPU): rsqrt_tile: rsqrt(var + eps) and tile [M, 16] → [M, K]
+        # Task 6 (CPU): inv_std = rsqrt(var + eps)  [M, 16] → [M, 16]
         t6 = AbstractCpuTask(
-            op_name=f"{pfx}_rsqrt_tile",
-            cpu_op='rsqrt_tile',
-            op_params={'eps': self.eps, 'K': K},
+            op_name=f"{pfx}_rsqrt",
+            cpu_op='rsqrt',
+            op_params={'eps': self.eps},
             input_shapes=[(M, N_reduce)],
-            output_shapes=[(M, K)],
+            output_shapes=[(M, N_reduce)],
         )
         t6._ir_inputs = [var_t]
-        t6._ir_outputs = [inv_std_tiled_t]
+        t6._ir_outputs = [inv_std_t]
         tasks.append(t6)
 
-        # Task 7: normed = centered * inv_std_tiled
-        t7 = AbstractElementwiseTask(
-            op_name=f"{pfx}_norm_mul", op_type="Mul", n_inputs=2, shape=(M, K))
-        t7._ir_inputs = [centered_t, inv_std_tiled_t]
-        t7._ir_outputs = [normed_t]
-        tasks.append(t7)
+        # Task 7: inv_std_tiled = inv_std @ W_tile (broadcast [M,16]→[M,K])
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_tile_inv_std", M, N_reduce, K,
+            [inv_std_t, w_tile_t], [inv_std_tiled_t]))
 
-        # Task 8: scaled = normed * weight_tiled
+        # Task 8: normed = centered * inv_std_tiled
         t8 = AbstractElementwiseTask(
-            op_name=f"{pfx}_scale_mul", op_type="Mul", n_inputs=2, shape=(M, K))
-        t8._ir_inputs = [normed_t, weight_tiled_t]
-        t8._ir_outputs = [scaled_t]
+            op_name=f"{pfx}_norm_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t8._ir_inputs = [centered_t, inv_std_tiled_t]
+        t8._ir_outputs = [normed_t]
         tasks.append(t8)
 
-        # Task 9: output = scaled + bias_tiled
+        # Task 9: scaled = normed * weight_tiled
         t9 = AbstractElementwiseTask(
-            op_name=f"{pfx}_bias_add", op_type="Add", n_inputs=2, shape=(M, K))
-        t9._ir_inputs = [scaled_t, bias_tiled_t]
-        t9._ir_outputs = [self.output]
+            op_name=f"{pfx}_scale_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t9._ir_inputs = [normed_t, weight_tiled_t]
+        t9._ir_outputs = [scaled_t]
         tasks.append(t9)
+
+        # Task 10: output = scaled + bias_tiled
+        t10 = AbstractElementwiseTask(
+            op_name=f"{pfx}_bias_add", op_type="Add", n_inputs=2, shape=(M, K))
+        t10._ir_inputs = [scaled_t, bias_tiled_t]
+        t10._ir_outputs = [self.output]
+        tasks.append(t10)
 
         return tasks
 

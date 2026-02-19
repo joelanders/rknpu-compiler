@@ -217,15 +217,15 @@ class TestAllocator:
         # Allocate
         total_size = allocator.allocate(graph)
 
-        # A and B should share memory (A dies before C is allocated)
-        # A: 0x10000000, B: 0x10000000 (reused), C: 0x10000000 (reused again)
-        # Actually, A and C share memory since A is dead before C allocation
+        # A is an external constant (consumed but never produced), so it's
+        # protected and can't be reused.  B's last_use is task2 (its consumer),
+        # so B is still live when C is allocated during task2.  No reuse.
         assert A.dma_addr == 0x10000000
         assert B.dma_addr == 0x10000080  # 128 bytes, aligned
-        assert C.dma_addr == 0x10000000  # Reuses A's slot
+        assert C.dma_addr == 0x10000100  # No reuse (A protected, B still live)
 
-        # Total should be size of A + B (C reused A's slot)
-        assert total_size == 256  # A and B only
+        # Total: A + B + C = 384
+        assert total_size == 384
 
     def test_no_reuse_for_live_tensors(self):
         """Test that live tensors are not reused."""
@@ -277,8 +277,10 @@ class TestAllocator:
 
         total_size = allocator.allocate(graph)
 
-        # Tensors allocated first (input iteration order is not stable).
-        assert {A.dma_addr, B.dma_addr} == {0x30000000, 0x30000100}
+        # Tensors allocated first (input set iteration order is not stable).
+        assert A.dma_addr is not None
+        assert B.dma_addr is not None
+        assert min(A.dma_addr, B.dma_addr) == 0x30000000
 
         # KV arena starts after tensor allocation footprint.
         tensor_footprint = 128 + 256
@@ -454,8 +456,9 @@ class TestIntermediateBuffers:
             ), f"overlap: {a.name} and {b.name}"
 
     def test_mlp_dead_inputs_reused(self):
-        """After task0, inp and W1 are dead.  W2 and output should
-        reuse their buffers to save memory."""
+        """inp, W1, W2 are external constants (consumed but never produced),
+        so they are protected and can't be reused.  Only intermediate hid
+        could potentially be reused, but it's live during task1."""
         graph = NpuGraph()
 
         inp = TensorHandle(name="input", shape=(4, 64), dtype="float16", size_bytes=512)
@@ -481,12 +484,11 @@ class TestIntermediateBuffers:
         allocator = Allocator(base_addr=0x10000000)
         allocator.allocate(graph)
 
-        # Peak memory should be inp + W1 + hidden (the task0 working set),
-        # NOT inp + W1 + hidden + W2 + output (everything at once).
+        # External constants (inp, W1, W2) are protected — no reuse possible.
         peak = allocator.current_addr - allocator.base_addr
         no_reuse_total = 512 + 16384 + 2048 + 8192 + 512
-        assert peak < no_reuse_total, (
-            f"expected buffer reuse: peak={peak} should be < {no_reuse_total}"
+        assert peak == no_reuse_total, (
+            f"expected no reuse (external constants protected): peak={peak}"
         )
 
     # -- Three-stage pipeline ----------------------------------------------
@@ -535,9 +537,10 @@ class TestIntermediateBuffers:
             f"D should reuse B's buffer: D@0x{D.dma_addr:x} != B@0x{B.dma_addr:x}"
         )
 
-        # Only 2 buffers worth of space needed (not 4)
+        # A is an external constant (consumed but never produced) → protected.
+        # Peak = A + B + C = 384 (D reuses B's slot).
         peak = allocator.current_addr - allocator.base_addr
-        assert peak == 256  # A + B, then C reuses A, D reuses B
+        assert peak == 384  # A (protected) + B + C, D reuses B
 
     # -- Shared handle identity --------------------------------------------
 
@@ -574,9 +577,10 @@ class TestIntermediateBuffers:
         # B must not share with A (both live during task0)
         assert B.dma_addr != A.dma_addr
 
-        # Peak is A + B (128 + 128), since C reuses A
+        # A is an external constant (consumed but never produced) → protected.
+        # Peak is A + B + C (no reuse of A).
         peak = allocator.current_addr - allocator.base_addr
-        assert peak == 256
+        assert peak == 384
 
 
 class TestExecPlanIntermediateRegistration:

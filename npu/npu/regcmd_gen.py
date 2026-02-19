@@ -711,15 +711,24 @@ class RegCmdGenerator:
         if C_aligned > NPU_MAX_DPU_DIM:
             raise ValueError(f"C_aligned={C_aligned}: max {NPU_MAX_DPU_DIM}")
 
-        # Cube dimensions are 0-based (value - 1)
-        # Matmul-style: width=1, height=Mp, channels=C_aligned
-        cube_w = 0           # width = 1
-        cube_h = M_pad - 1   # height = M_pad
-        cube_c = C_aligned - 1  # channels = C_aligned
-
-        # Surface stride: M_pad * C2 * 2 (FP16 bytes) = M_pad * 16
-        C2 = 8  # FP16 channel group
-        surf_stride = M_pad * C2 * 2
+        # Cube dimensions are 0-based (value - 1).
+        # Transposed layout (width=C, height=1, channels=M) gives ~2x
+        # DPU throughput via fewer, larger DMA bursts.  Requires M_pad%8==0
+        # so channel count matches physical group count exactly.
+        C2 = 8
+        # Width is the buffer's channel extent (C_aligned), not C: with
+        # C % 8 != 0 a width of C would cover only M_pad*C*2 bytes and miss
+        # the tail of the last channel group.
+        if M_pad % 8 == 0:
+            cube_w = C_aligned - 1
+            cube_h = 0
+            cube_c = M_pad - 1
+            surf_stride = C_aligned * C2 * 2
+        else:
+            cube_w = 0
+            cube_h = M_pad - 1
+            cube_c = C_aligned - 1
+            surf_stride = M_pad * C2 * 2
 
         # Map op_type to EW operation
         op_type = task.op_type.lower()
@@ -750,15 +759,21 @@ class RegCmdGenerator:
             return emit(cube_w, cube_h, cube_c, 0, 0, 0)
         if ew_surf == 0:
             raise ValueError(f"broadcast EW with M_pad={M_pad} > {MAX_M} is not supported")
-        # A contiguous run of 16-byte atoms, each chunk a single 8-channel
-        # surface, so no surface stride is involved (a partial-height cube
-        # does not honour the full-height surface stride).
         tasks = []
-        n_atoms = (C_aligned // C2) * M_pad
-        for a0 in range(0, n_atoms, MAX_M):
-            na = min(MAX_M, n_atoms - a0)
-            off = a0 * C2 * 2
-            tasks.append(emit(0, na - 1, C2 - 1, off, off, off))
+        if M_pad % 8 == 0:          # transposed: chunk = (mc/8) surfaces of C atoms
+            for m0 in range(0, M_pad, MAX_M):
+                mc = min(MAX_M, M_pad - m0)
+                off = (m0 // 8) * C_aligned * C2 * 2
+                tasks.append(emit(cube_w, cube_h, mc - 1, off, off, off))
+        else:
+            # A contiguous run of 16-byte atoms, each chunk a single 8-channel
+            # surface, so no surface stride is involved (a partial-height cube
+            # does not honour the full-height surface stride).
+            n_atoms = (C_aligned // C2) * M_pad
+            for a0 in range(0, n_atoms, MAX_M):
+                na = min(MAX_M, n_atoms - a0)
+                off = a0 * C2 * 2
+                tasks.append(emit(0, na - 1, C2 - 1, off, off, off))
         return tasks
 
     def generate_softmax_prototype(
@@ -1090,12 +1105,19 @@ class RegCmdGenerator:
 
         src_dma = input_handle.dma_addr
         dst_dma = output_handle.dma_addr
-        surf_stride = M_pad * 8 * 2  # M_pad * C2 * sizeof(fp16)
 
-        # 1D cube layout matching reference (graph.py)
-        cube_w = 0
-        cube_h = M_pad - 1
-        cube_c = C_al - 1
+        # Transposed layout when M_pad%8==0 for better DMA throughput.
+        C2 = 8
+        if M_pad % 8 == 0:
+            cube_w = C_al - 1      # buffer channel extent, not C (see EW)
+            cube_h = 0
+            cube_c = M_pad - 1
+            surf_stride = C_al * C2 * 2
+        else:
+            cube_w = 0
+            cube_h = M_pad - 1
+            cube_c = C_al - 1
+            surf_stride = M_pad * C2 * 2
 
         # Use reference gen_lut_execute directly (73 regcmds)
         ops = np.zeros(REF_REGCMD_COUNT_EW, dtype=np.uint64)

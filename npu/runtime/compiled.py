@@ -408,6 +408,17 @@ class CompiledModel:
                         plan, regcmd_array, self.regcmd_buf.dma_addr,
                         g_start, g_count)
 
+        # Build repeat-run submit groups: skip LUT upload tasks (DPU SRAM
+        # persists between submits, so the LUT only needs uploading once).
+        # Tasks that were in the same original group stay together;
+        # we just drop LUT-upload-only groups.
+        self._submit_groups_repeat = [
+            (g_start, g_count)
+            for g_start, g_count in self._submit_groups
+            if not (g_count == 1 and g_start in lut_upload_indices)
+        ]
+        self._lut_loaded = False
+
         # Upload regcmds
         self.device.sync_to_device(self.regcmd_buf)
 
@@ -588,6 +599,18 @@ class CompiledModel:
                 off = self.tensor_offsets[name]
                 sz = self.tensor_sizes[name]
                 self._output_sync_regions.append((off, sz))
+
+        # Batch DMA sync for output regions: compute single contiguous range.
+        # Output regions are typically close together so one sync call is
+        # far cheaper than N per-tensor calls.
+        # Input regions can be scattered (weights at offset 0, activations at end),
+        # so we keep per-region sync for inputs.
+        if self._output_sync_regions:
+            lo = min(o for o, _ in self._output_sync_regions)
+            hi = max(o + s for o, s in self._output_sync_regions)
+            self._output_sync_range = (lo, hi - lo)
+        else:
+            self._output_sync_range = None
 
         # ------------------------------------------------------------------
         # 10. Build CPU scatter/gather metadata and detect CPU tasks
@@ -780,11 +803,17 @@ class CompiledModel:
                     else:
                         _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
 
-        # 2. Sync only input regions to device (not the entire buffer).
+        # 2. Sync input regions to device (per-region, inputs are scattered).
         # Weights are synced once at compile time and don't change.
-        # Intermediate tensors are written by the NPU before being read.
         for off, sz in self._input_sync_regions:
             self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+        # Pick submit groups: first run uploads LUTs, repeats skip them
+        if self._lut_loaded:
+            active_groups = self._submit_groups_repeat
+        else:
+            active_groups = self._submit_groups
+            self._lut_loaded = True
 
         # 3. Execute — fast path (no CPU tasks) or segmented path
         outputs = {}
@@ -792,9 +821,8 @@ class CompiledModel:
         if not self._has_cpu_tasks:
             # ---- Fast path: submit all HW tasks, then gather outputs ----
             total_hw_ns = 0
-            for g_idx, (g_start, g_count) in enumerate(self._submit_groups):
+            for g_idx, (g_start, g_count) in enumerate(active_groups):
                 self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count}")
-                self.device.sync_to_device(self.task_buf)
                 hw_ns = self.device.submit(
                     self.task_buf,
                     core_mask=self.core_mask,
@@ -803,11 +831,12 @@ class CompiledModel:
                 )
                 total_hw_ns += hw_ns or 0
             self._last_hw_ns = total_hw_ns
-            self._trace_log('SUBMIT', f"{self._num_tasks} tasks ({len(self._submit_groups)} groups)  "
+            self._trace_log('SUBMIT', f"{self._num_tasks} tasks ({len(active_groups)} groups)  "
                             f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
-            # Sync output regions from device
-            for off, sz in self._output_sync_regions:
+            # Sync output regions from device (single range-based sync)
+            if self._output_sync_range:
+                off, sz = self._output_sync_range
                 self.device.sync_from_device(self.mem, offset=off, size=sz)
 
             # Gather outputs
@@ -818,10 +847,9 @@ class CompiledModel:
             total_hw_ns = 0
             for seg in self._exec_segments:
                 if seg[0] == 'npu':
-                    _, groups, sync_from = seg
-                    for g_start, g_count in groups:
+                    _, seg_groups, sync_from = seg
+                    for g_start, g_count in seg_groups:
                         self._trace_log('SEG_NPU', f"submit task_start={g_start} count={g_count}")
-                        self.device.sync_to_device(self.task_buf)
                         hw_ns = self.device.submit(
                             self.task_buf,
                             core_mask=self.core_mask,
@@ -926,15 +954,21 @@ class CompiledModel:
         if self._closed:
             raise RuntimeError("CompiledModel is closed")
 
-        # Sync input regions to device
+        # Sync input regions to device (per-region, inputs are scattered)
         for off, sz in self._input_sync_regions:
             self.device.sync_to_device(self.mem, offset=off, size=sz)
 
-        # Submit tasks
+        # Pick submit groups: first run uploads LUTs, repeats skip them
+        if self._lut_loaded:
+            groups = self._submit_groups_repeat
+        else:
+            groups = self._submit_groups
+            self._lut_loaded = True
+
+        # Submit tasks (task_buf is pre-synced at init, never changes)
         total_hw_ns = 0
         if not self._has_cpu_tasks:
-            for g_start, g_count in self._submit_groups:
-                self.device.sync_to_device(self.task_buf)
+            for g_start, g_count in groups:
                 hw_ns = self.device.submit(
                     self.task_buf, core_mask=self.core_mask,
                     num_tasks=g_count, task_start=g_start)
@@ -943,9 +977,8 @@ class CompiledModel:
             outputs = {}
             for seg in self._exec_segments:
                 if seg[0] == 'npu':
-                    _, groups, sync_from = seg
-                    for g_start, g_count in groups:
-                        self.device.sync_to_device(self.task_buf)
+                    _, seg_groups, sync_from = seg
+                    for g_start, g_count in seg_groups:
                         hw_ns = self.device.submit(
                             self.task_buf, core_mask=self.core_mask,
                             num_tasks=g_count, task_start=g_start)
@@ -960,8 +993,9 @@ class CompiledModel:
                     for off, sz in sync_to:
                         self.device.sync_to_device(self.mem, offset=off, size=sz)
 
-        # Sync output regions from device
-        for off, sz in self._output_sync_regions:
+        # Sync output regions from device (single range-based sync)
+        if self._output_sync_range:
+            off, sz = self._output_sync_range
             self.device.sync_from_device(self.mem, offset=off, size=sz)
 
         self._last_hw_ns = total_hw_ns

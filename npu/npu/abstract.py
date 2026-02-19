@@ -832,6 +832,66 @@ class AbstractSigmoidTask(AbstractTask):
 
 
 # =============================================================================
+# Abstract Rsqrt (LUT Execute) Task
+# =============================================================================
+
+@dataclass
+class AbstractRsqrtTask(AbstractTask):
+    """Abstract rsqrt task via DPU LUT execute.
+
+    Applies the previously uploaded rsqrt LUT to the input tensor.
+    Generates 73 register commands (same structure as sigmoid LUT execute).
+
+    Input/output use spatial [C/8, H, W, 8] FP16 layout.
+
+    Attributes:
+        op_name: Operation name
+        C: Number of channels
+        H: Input/output height
+        W: Input/output width
+    """
+    op_name: str
+    C: int
+    H: int
+    W: int
+
+    core_mask: int | None = None
+    allow_fuse: bool = False  # Cannot fuse — needs LUT upload first
+    inputs: list['TensorHandle'] = None
+    outputs: list['TensorHandle'] = None
+
+    def __post_init__(self):
+        AbstractTask.__init__(
+            self,
+            op_name=self.op_name,
+            inputs=[],
+            outputs=[],
+            allow_fuse=False,
+        )
+
+    @property
+    def C_aligned(self) -> int:
+        return align_up(self.C, 8)
+
+    @property
+    def M_padded(self) -> int:
+        return pad_m(self.H * self.W)
+
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for flattened layout [C_al/8, M_pad, 8]."""
+        C_al = self.C_aligned
+        M_pad = self.M_padded
+        size = C_al * M_pad * 2  # FP16
+        for tensor in self.inputs:
+            _ensure_min_size(tensor, size)
+        for tensor in self.outputs:
+            _ensure_min_size(tensor, size)
+
+    def __repr__(self) -> str:
+        return f"AbstractRsqrtTask({self.op_name}, C={self.C}, {self.H}x{self.W})"
+
+
+# =============================================================================
 # Abstract CPU Task (CPU fallback)
 # =============================================================================
 
@@ -930,6 +990,7 @@ __all__ = [
     'AbstractCastTask',
     'AbstractLutUploadTask',
     'AbstractSigmoidTask',
+    'AbstractRsqrtTask',
     'AbstractCpuTask',
     'AbstractSoftmaxTask',
 ]

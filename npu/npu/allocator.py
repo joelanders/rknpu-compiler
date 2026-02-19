@@ -145,8 +145,15 @@ class Allocator:
                     self.allocated[handle_id] = (h, addr, h.size_bytes)
                     graph_input_ids.add(handle_id)
 
-        # Protected: graph inputs + residual sources
-        protected_ids = graph_input_ids | residual_source_ids
+        # Step 3a: Identify graph output handles — must persist for readback
+        graph_output_ids: set[int] = set()
+        for name in npu_graph.outputs:
+            handle = npu_graph.get_tensor(name)
+            if handle is not None:
+                graph_output_ids.add(id(handle))
+
+        # Protected: graph inputs + graph outputs + residual sources
+        protected_ids = graph_input_ids | graph_output_ids | residual_source_ids
 
         # Step 3b: Identify concat alias parents — must not be reused
         alias_parent_ids: set[int] = set()

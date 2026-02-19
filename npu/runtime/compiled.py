@@ -243,6 +243,8 @@ class CompiledModel:
 
         # Sigmoid output metadata
         self._sigmoid_output_meta = plan.metadata.get('sigmoid_output_meta', {})
+        # Rsqrt output metadata (same spatial layout as sigmoid)
+        self._rsqrt_output_meta = plan.metadata.get('rsqrt_output_meta', {})
         self._kv_cache = None
 
         # ------------------------------------------------------------------
@@ -521,6 +523,10 @@ class CompiledModel:
                 # Sigmoid output: [C_al/8, M_pad, 8] → [H, W, C] (same as conv2d)
                 C_sig, H_out, W_out, C_al, M_pad = self._sigmoid_output_meta[name]
                 self._gather_meta[name] = ('conv2d', C_sig, H_out, W_out, C_al, M_pad)
+            elif name in self._rsqrt_output_meta:
+                # Rsqrt output: same spatial layout as sigmoid
+                C_rs, H_out, W_out, C_al, M_pad = self._rsqrt_output_meta[name]
+                self._gather_meta[name] = ('conv2d', C_rs, H_out, W_out, C_al, M_pad)
             elif name in self._pool_output_meta:
                 # Pool output: spatial [C_al/8, H_out, W_out, 8] → [H_out, W_out, C]
                 C_pool, H_out, W_out, C_al = self._pool_output_meta[name]

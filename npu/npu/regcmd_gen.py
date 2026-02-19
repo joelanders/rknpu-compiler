@@ -945,7 +945,7 @@ class RegCmdGenerator:
     def generate_lut_upload(self, abstract_task, dummy_handle):
         """Generate LUT upload task (1101 regcmds).
 
-        Writes sigmoid lookup tables (LE + LO, 513 entries each) to DPU SRAM.
+        Writes activation lookup tables (LE + LO, 513 entries each) to DPU SRAM.
         Must be submitted before the corresponding LUT execute task.
 
         Parameters
@@ -954,12 +954,17 @@ class RegCmdGenerator:
         dummy_handle : TensorHandle
             Any valid DMA buffer for the dummy cube src/dst.
         """
-        import sys
-        sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-        from rknpu.lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
-
-        le_table = SIGMOID_LE_TABLE
-        lo_table = SIGMOID_LO_TABLE
+        activation = getattr(abstract_task, 'activation', 'sigmoid')
+        if activation == 'sigmoid':
+            import sys
+            sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+            from rknpu.lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
+            le_table, lo_table = SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
+        elif activation == 'rsqrt':
+            from .lut_tables import RSQRT_LE_TABLE, RSQRT_LO_TABLE
+            le_table, lo_table = RSQRT_LE_TABLE, RSQRT_LO_TABLE
+        else:
+            raise ValueError(f"Unknown LUT activation: {activation}")
 
         dummy_dma = dummy_handle.dma_addr if dummy_handle else 0
 
@@ -1130,6 +1135,72 @@ class RegCmdGenerator:
             ew_cfg=0x300,               # sigmoid (not 0x302 which is tanh)
             lut_le_slope_scale=0x5A43,  # sigmoid LE slope
             lut_le_slope_shift=0x16,    # sigmoid LE slope shift
+        )
+        regcmds = _numpy_to_regcmds(ops, REF_REGCMD_COUNT_EW)
+        return Task(
+            regcmds=regcmds,
+            enable_mask=TASK_EW_ENABLE_MASK,
+            int_mask=TASK_EW_INT_MASK,
+            int_clear=TASK_EW_INT_CLEAR,
+        )
+
+    # =================================================================
+    # LUT Execute (Rsqrt)
+    # =================================================================
+
+    def generate_rsqrt(self, abstract_task, input_handle, output_handle):
+        """Generate rsqrt LUT execute task using reference gen_lut_execute.
+
+        Applies the previously uploaded rsqrt LUT to the input tensor.
+        Must be submitted AFTER the rsqrt LUT upload task.
+
+        Parameters
+        ----------
+        abstract_task : AbstractRsqrtTask
+        input_handle, output_handle : TensorHandle
+        """
+        import sys
+        sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+        from rknpu.regcmd import gen_lut_execute, REGCMD_COUNT_EW as REF_REGCMD_COUNT_EW
+
+        C = abstract_task.C
+        H = abstract_task.H
+        W = abstract_task.W
+        C_al = abstract_task.C_aligned
+        M_pad = pad_m(H * W)
+
+        src_dma = input_handle.dma_addr
+        dst_dma = output_handle.dma_addr
+
+        # Transposed layout when M_pad%8==0 for better DMA throughput.
+        C2 = 8
+        if M_pad % 8 == 0:
+            cube_w = C_al - 1      # buffer channel extent, not C (see EW)
+            cube_h = 0
+            cube_c = M_pad - 1
+            surf_stride = C_al * C2 * 2
+        else:
+            cube_w = 0
+            cube_h = M_pad - 1
+            cube_c = C_al - 1
+            surf_stride = M_pad * C2 * 2
+
+        # Use reference gen_lut_execute with rsqrt-specific parameters:
+        # bn_mul_cfg = 0x5C000000 (prescale=256.0, FP16 0x5C00 in upper 16 bits)
+        # ew_cfg = 0x300 (LUT mode, same as sigmoid)
+        # All slope params = 0 (saturate at LUT edges)
+        ops = np.zeros(REF_REGCMD_COUNT_EW, dtype=np.uint64)
+        gen_lut_execute(
+            ops,
+            cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
+            src_dma=src_dma, dst_dma=dst_dma,
+            surf_stride=surf_stride,
+            bn_mul_cfg=0x5C000000,      # rsqrt pre-scale (prescale=256)
+            ew_cfg=0x300,               # LUT mode
+            lut_le_slope_scale=0,       # saturate at LE edge
+            lut_le_slope_shift=0,
+            lut_lo_slope_scale=0,       # saturate at LO edge
+            lut_lo_slope_shift=0,
         )
         regcmds = _numpy_to_regcmds(ops, REF_REGCMD_COUNT_EW)
         return Task(

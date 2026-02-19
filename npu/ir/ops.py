@@ -403,6 +403,64 @@ class ShapeOp(Op):
 
 
 # =============================================================================
+# Normalization Helpers
+# =============================================================================
+
+def _make_matmul_tiles(name, M_full, K_mm, N_mm, ir_inputs, ir_outputs):
+    """Create M-tiled matmul tasks for normalization decompositions.
+
+    Large M dimensions that exceed CBUF capacity are split into tiles.
+    Each tile operates on a contiguous M-row slice and writes to the
+    same output buffer at the appropriate offset.
+
+    Args:
+        name: Base name for the task(s)
+        M_full: Total number of rows
+        K_mm: Matmul K dimension
+        N_mm: Matmul N dimension
+        ir_inputs: [input_tensor, weight_tensor] for _ir_inputs wiring
+        ir_outputs: [output_tensor] for _ir_outputs wiring
+
+    Returns:
+        List of AbstractMatmulTask (1 if no tiling needed, >1 otherwise)
+    """
+    from npu.npu.abstract import AbstractMatmulTask
+    from npu.npu.alignment import pad_m as _pad_m, align_up as _align_up
+    from npu.npu.regcmd_gen import compute_m_tile
+
+    MAX_M_REG = 1020  # largest multiple of 4 where pad_m(M)+1 <= 1023
+    K_eff = _align_up(K_mm, 32)
+    Mp = _pad_m(M_full)
+    m_tile_cbuf = compute_m_tile(K_eff, Mp)
+    MAX_M_EFF = min(MAX_M_REG, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M_REG
+    needs_tiling = Mp + 1 > 1023 or M_full > m_tile_cbuf
+
+    if not needs_tiling:
+        t = AbstractMatmulTask(op_name=name, M=M_full, K=K_mm, N=N_mm)
+        t._ir_inputs = list(ir_inputs)
+        t._ir_outputs = list(ir_outputs)
+        return [t]
+
+    tiles = []
+    m_off = 0
+    idx = 0
+    while m_off < M_full:
+        tile_m = min(MAX_M_EFF, M_full - m_off)
+        t = AbstractMatmulTask(
+            op_name=f"{name}_mtile{idx}",
+            M=M_full, K=K_mm, N=N_mm,
+            M_tile=tile_m, is_mtile=True, m_offset=m_off,
+            output_fp16=True,
+        )
+        t._ir_inputs = list(ir_inputs)
+        t._ir_outputs = list(ir_outputs)
+        tiles.append(t)
+        m_off += tile_m
+        idx += 1
+    return tiles
+
+
+# =============================================================================
 # Normalization Operations
 # ==============================================================================
 
@@ -462,9 +520,9 @@ class LayerNormOp(Op):
         Falls back to CPU for non-2D inputs or missing weight/bias.
         """
         import numpy as np
-        from npu.npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+        from npu.npu.abstract import (AbstractElementwiseTask,
                                        AbstractCpuTask)
-        from npu.npu.alignment import pad_m as _pad_m, align_up as _align_up
+
 
         # Fall back to CPU for non-2D, missing weight/bias, or K not 32-aligned
         # (K must be 32-aligned so matmul and EW ops use the same buffer layout)
@@ -532,41 +590,6 @@ class LayerNormOp(Op):
             npu_graph.derived_weights[bias_tiled_t.name] = {
                 'source': self.bias.name, 'op': 'row_broadcast', 'M': M, 'K': K,
             }
-
-        # --- M-tiling helper for matmul tasks ---
-        def _make_matmul_tiles(name, M_full, K_mm, N_mm, ir_inputs, ir_outputs):
-            """Create M-tiled matmul tasks if needed."""
-            MAX_M_REG = 1020  # largest multiple of 4 where pad_m(M)+1 <= 1023
-            from npu.npu.regcmd_gen import compute_m_tile
-            K_eff = _align_up(K_mm, 32)
-            Mp = _pad_m(M_full)
-            m_tile_cbuf = compute_m_tile(K_eff, Mp)
-            MAX_M_EFF = min(MAX_M_REG, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M_REG
-            needs_tiling = Mp + 1 > 1023 or M_full > m_tile_cbuf
-
-            if not needs_tiling:
-                t = AbstractMatmulTask(op_name=name, M=M_full, K=K_mm, N=N_mm)
-                t._ir_inputs = list(ir_inputs)
-                t._ir_outputs = list(ir_outputs)
-                return [t]
-
-            tiles = []
-            m_off = 0
-            idx = 0
-            while m_off < M_full:
-                tile_m = min(MAX_M_EFF, M_full - m_off)
-                t = AbstractMatmulTask(
-                    op_name=f"{name}_mtile{idx}",
-                    M=M_full, K=K_mm, N=N_mm,
-                    M_tile=tile_m, is_mtile=True, m_offset=m_off,
-                    output_fp16=True,
-                )
-                t._ir_inputs = list(ir_inputs)
-                t._ir_outputs = list(ir_outputs)
-                tiles.append(t)
-                m_off += tile_m
-                idx += 1
-            return tiles
 
         # --- Build task list ---
         tasks = []
@@ -658,14 +681,111 @@ class RMSNormOp(Op):
         Op.__init__(self, self.name, [self.input, self.weight], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
-        return AbstractCpuTask(
-            op_name=self.name,
-            cpu_op='rmsnorm',
-            op_params={'eps': self.eps, 'axis': self.axis},
-            input_shapes=[self.input.shape, self.weight.shape],
-            output_shapes=[self.output.shape],
+        """Lower RMSNorm to NPU task decomposition.
+
+        For 2D input [M, K] with K % 32 == 0, decomposes into:
+          1. EW Mul: sq = x * x
+          2. MatMul: var = sq @ W_pos_mean           (W_pos_mean = 1/K)
+          3. CPU:    inv_rms = rsqrt(var + eps)       ([M,16] → [M,16])
+          4. MatMul: inv_rms_tiled = inv_rms @ W_tile (broadcast [M,16]→[M,K])
+          5. EW Mul: normed = x * inv_rms_tiled
+          6. EW Mul: output = normed * weight_tiled   (pre-tiled constant)
+
+        Falls back to CPU for non-2D inputs or K not 32-aligned.
+        """
+        import numpy as np
+        from npu.npu.abstract import (AbstractElementwiseTask,
+                                       AbstractCpuTask)
+
+        can_decompose = (
+            len(self.input.shape) == 2
+            and self.input.shape[1] % 32 == 0
         )
+        if not can_decompose:
+            return AbstractCpuTask(
+                op_name=self.name,
+                cpu_op='rmsnorm',
+                op_params={'eps': self.eps, 'axis': self.axis},
+                input_shapes=[self.input.shape, self.weight.shape],
+                output_shapes=[self.output.shape],
+            )
+
+        M, K = self.input.shape
+        N_reduce = 16
+        pfx = self.name
+
+        # --- Intermediate IR tensors ---
+        sq_t = Tensor(f"{pfx}_sq", (M, K), "float16")
+        var_t = Tensor(f"{pfx}_var", (M, N_reduce), "float16")
+        inv_rms_t = Tensor(f"{pfx}_inv_rms", (M, N_reduce), "float16")
+        inv_rms_tiled_t = Tensor(f"{pfx}_inv_rms_tiled", (M, K), "float16")
+        normed_t = Tensor(f"{pfx}_normed", (M, K), "float16")
+
+        # --- Constant weight tensors ---
+        w_pos_mean_t = Tensor(f"{pfx}_w_pos_mean", (K, N_reduce), "float16")
+        w_tile_t = Tensor(f"{pfx}_w_tile", (N_reduce, K), "float16")
+        weight_tiled_t = Tensor(f"{pfx}_weight_tiled", (M, K), "float16")
+
+        # --- Store derived weights ---
+        if hasattr(ctx, 'npu_graph'):
+            npu_graph = ctx.npu_graph
+            npu_graph.derived_weights[w_pos_mean_t.name] = np.full(
+                (K, N_reduce), 1.0 / K, dtype=np.float16)
+            # W_tile = OUT_SCALE/N_reduce = 4.0/16 = 0.25 to absorb rsqrt LUT output scale
+            npu_graph.derived_weights[w_tile_t.name] = np.full(
+                (N_reduce, K), 0.25, dtype=np.float16)
+            npu_graph.derived_weights[weight_tiled_t.name] = {
+                'source': self.weight.name, 'op': 'row_broadcast', 'M': M, 'K': K,
+            }
+
+        # --- Build task list ---
+        tasks = []
+
+        # Task 1: sq = x * x
+        t1 = AbstractElementwiseTask(
+            op_name=f"{pfx}_square", op_type="Mul", n_inputs=2, shape=(M, K))
+        t1._ir_inputs = [self.input, self.input]
+        t1._ir_outputs = [sq_t]
+        tasks.append(t1)
+
+        # Task 2: var = sq @ W_pos_mean (M-tiled if needed)
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_matmul_var", M, K, N_reduce,
+            [sq_t, w_pos_mean_t], [var_t]))
+
+        # Task 3a: Upload rsqrt LUT tables
+        from npu.npu.abstract import AbstractLutUploadTask, AbstractRsqrtTask
+        t3a = AbstractLutUploadTask(
+            op_name=f"{pfx}_rsqrt_lut_upload", activation='rsqrt')
+        tasks.append(t3a)
+
+        # Task 3b: Execute rsqrt LUT on var tensor [M, N_reduce=16]
+        t3b = AbstractRsqrtTask(
+            op_name=f"{pfx}_rsqrt_lut_exec", C=N_reduce, H=M, W=1)
+        t3b._ir_inputs = [var_t]
+        t3b._ir_outputs = [inv_rms_t]
+        tasks.append(t3b)
+
+        # Task 4: inv_rms_tiled = inv_rms @ W_tile (broadcast [M,16]→[M,K])
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_tile_inv_rms", M, N_reduce, K,
+            [inv_rms_t, w_tile_t], [inv_rms_tiled_t]))
+
+        # Task 5: normed = x * inv_rms_tiled
+        t5 = AbstractElementwiseTask(
+            op_name=f"{pfx}_norm_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t5._ir_inputs = [self.input, inv_rms_tiled_t]
+        t5._ir_outputs = [normed_t]
+        tasks.append(t5)
+
+        # Task 6: output = normed * weight_tiled
+        t6 = AbstractElementwiseTask(
+            op_name=f"{pfx}_scale_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t6._ir_inputs = [normed_t, weight_tiled_t]
+        t6._ir_outputs = [self.output]
+        tasks.append(t6)
+
+        return tasks
 
 
 @dataclass
@@ -687,18 +807,132 @@ class SkipRMSNormOp(Op):
         Op.__init__(self, self.name, [self.input, self.residual, self.weight], outputs)
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
-        return AbstractCpuTask(
-            op_name=self.name,
-            cpu_op='skip_rmsnorm',
-            op_params={
-                'eps': self.eps,
-                'axis': self.axis,
-                'return_residual': self.residual_out is not None and self.residual_out.name != self.output.name,
-            },
-            input_shapes=[self.input.shape, self.residual.shape, self.weight.shape],
-            output_shapes=[t.shape for t in self.outputs],
+        """Lower SkipRMSNorm to NPU task decomposition.
+
+        For 2D input [M, K] with K % 32 == 0, decomposes into:
+          0. EW Add: summed = input + residual
+          1. EW Mul: sq = summed * summed
+          2. MatMul: var = sq @ W_pos_mean
+          3. CPU:    inv_rms = rsqrt(var + eps)
+          4. MatMul: inv_rms_tiled = inv_rms @ W_tile
+          5. EW Mul: normed = summed * inv_rms_tiled
+          6. EW Mul: output = normed * weight_tiled
+
+        When residual_out is set, the summed tensor also serves as a
+        graph output for the next layer's residual connection.
+
+        Falls back to CPU for non-2D inputs or K not 32-aligned.
+        """
+        import numpy as np
+        from npu.npu.abstract import (AbstractElementwiseTask,
+                                       AbstractCpuTask)
+
+        can_decompose = (
+            len(self.input.shape) == 2
+            and self.input.shape[1] % 32 == 0
         )
+        if not can_decompose:
+            return AbstractCpuTask(
+                op_name=self.name,
+                cpu_op='skip_rmsnorm',
+                op_params={
+                    'eps': self.eps,
+                    'axis': self.axis,
+                    'return_residual': self.residual_out is not None and self.residual_out.name != self.output.name,
+                },
+                input_shapes=[self.input.shape, self.residual.shape, self.weight.shape],
+                output_shapes=[t.shape for t in self.outputs],
+            )
+
+        M, K = self.input.shape
+        N_reduce = 16
+        pfx = self.name
+
+        # --- Intermediate IR tensors ---
+        # When residual_out is set, the add result serves as both an
+        # intermediate for the RMSNorm tasks AND a graph output
+        has_residual_out = (self.residual_out is not None
+                           and self.residual_out.name != self.output.name)
+        summed_t = self.residual_out if has_residual_out else \
+            Tensor(f"{pfx}_summed", (M, K), "float16")
+        sq_t = Tensor(f"{pfx}_sq", (M, K), "float16")
+        var_t = Tensor(f"{pfx}_var", (M, N_reduce), "float16")
+        inv_rms_t = Tensor(f"{pfx}_inv_rms", (M, N_reduce), "float16")
+        inv_rms_tiled_t = Tensor(f"{pfx}_inv_rms_tiled", (M, K), "float16")
+        normed_t = Tensor(f"{pfx}_normed", (M, K), "float16")
+
+        # --- Constant weight tensors ---
+        w_pos_mean_t = Tensor(f"{pfx}_w_pos_mean", (K, N_reduce), "float16")
+        w_tile_t = Tensor(f"{pfx}_w_tile", (N_reduce, K), "float16")
+        weight_tiled_t = Tensor(f"{pfx}_weight_tiled", (M, K), "float16")
+
+        # --- Store derived weights ---
+        if hasattr(ctx, 'npu_graph'):
+            npu_graph = ctx.npu_graph
+            npu_graph.derived_weights[w_pos_mean_t.name] = np.full(
+                (K, N_reduce), 1.0 / K, dtype=np.float16)
+            # W_tile = OUT_SCALE/N_reduce = 4.0/16 = 0.25 to absorb rsqrt LUT output scale
+            npu_graph.derived_weights[w_tile_t.name] = np.full(
+                (N_reduce, K), 0.25, dtype=np.float16)
+            npu_graph.derived_weights[weight_tiled_t.name] = {
+                'source': self.weight.name, 'op': 'row_broadcast', 'M': M, 'K': K,
+            }
+
+        # --- Build task list ---
+        tasks = []
+
+        # Task 0: summed = input + residual
+        t0 = AbstractElementwiseTask(
+            op_name=f"{pfx}_add_residual", op_type="Add", n_inputs=2, shape=(M, K))
+        t0._ir_inputs = [self.input, self.residual]
+        t0._ir_outputs = [summed_t]
+        tasks.append(t0)
+
+        # Task 1: sq = summed * summed
+        t1 = AbstractElementwiseTask(
+            op_name=f"{pfx}_square", op_type="Mul", n_inputs=2, shape=(M, K))
+        t1._ir_inputs = [summed_t, summed_t]
+        t1._ir_outputs = [sq_t]
+        tasks.append(t1)
+
+        # Task 2: var = sq @ W_pos_mean (M-tiled if needed)
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_matmul_var", M, K, N_reduce,
+            [sq_t, w_pos_mean_t], [var_t]))
+
+        # Task 3a: Upload rsqrt LUT tables
+        from npu.npu.abstract import AbstractLutUploadTask, AbstractRsqrtTask
+        t3a = AbstractLutUploadTask(
+            op_name=f"{pfx}_rsqrt_lut_upload", activation='rsqrt')
+        tasks.append(t3a)
+
+        # Task 3b: Execute rsqrt LUT on var tensor [M, N_reduce=16]
+        t3b = AbstractRsqrtTask(
+            op_name=f"{pfx}_rsqrt_lut_exec", C=N_reduce, H=M, W=1)
+        t3b._ir_inputs = [var_t]
+        t3b._ir_outputs = [inv_rms_t]
+        tasks.append(t3b)
+
+        # Task 4: inv_rms_tiled = inv_rms @ W_tile (broadcast [M,16]→[M,K])
+        tasks.extend(_make_matmul_tiles(
+            f"{pfx}_tile_inv_rms", M, N_reduce, K,
+            [inv_rms_t, w_tile_t], [inv_rms_tiled_t]))
+
+        # Task 5: normed = summed * inv_rms_tiled
+        t5 = AbstractElementwiseTask(
+            op_name=f"{pfx}_norm_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t5._ir_inputs = [summed_t, inv_rms_tiled_t]
+        t5._ir_outputs = [normed_t]
+        tasks.append(t5)
+
+        # Task 6: output = normed * weight_tiled
+        t6 = AbstractElementwiseTask(
+            op_name=f"{pfx}_scale_mul", op_type="Mul", n_inputs=2, shape=(M, K))
+        t6._ir_inputs = [normed_t, weight_tiled_t]
+        t6._ir_outputs = [self.output]
+        tasks.append(t6)
+
+        return tasks
 
 
 # =============================================================================
@@ -1330,32 +1564,36 @@ class SiLUOp(Op):
 
         if len(self.input.shape) == 3:
             H, W, C = self.input.shape
-            upload = AbstractLutUploadTask(
-                op_name=f"{self.name}_lut_upload",
-                activation='sigmoid',
-            )
-            execute = AbstractSigmoidTask(
-                op_name=f"{self.name}_lut_exec",
-                C=C, H=H, W=W,
-            )
-            mul_task = AbstractElementwiseTask(
-                op_name=f"{self.name}_mul",
-                op_type="Mul",
-                n_inputs=2,
-                shape=self.output.shape,
-            )
-            # Run mul in-place on output tensor: output = input * output(sigmoid(input))
-            mul_task._ir_inputs = [self.input, self.output]
-            mul_task._ir_outputs = [self.output]
-            return [upload, execute, mul_task]
+        elif len(self.input.shape) == 2:
+            M, N = self.input.shape
+            H, W, C = M, 1, N
+        else:
+            return [AbstractCpuTask(
+                op_name=self.name,
+                cpu_op='silu',
+                op_params={},
+                input_shapes=[self.input.shape],
+                output_shapes=[self.output.shape],
+            )]
 
-        return [AbstractCpuTask(
-            op_name=self.name,
-            cpu_op='silu',
-            op_params={},
-            input_shapes=[self.input.shape],
-            output_shapes=[self.output.shape],
-        )]
+        upload = AbstractLutUploadTask(
+            op_name=f"{self.name}_lut_upload",
+            activation='sigmoid',
+        )
+        execute = AbstractSigmoidTask(
+            op_name=f"{self.name}_lut_exec",
+            C=C, H=H, W=W,
+        )
+        mul_task = AbstractElementwiseTask(
+            op_name=f"{self.name}_mul",
+            op_type="Mul",
+            n_inputs=2,
+            shape=self.output.shape,
+        )
+        # Run mul in-place on output tensor: output = input * output(sigmoid(input))
+        mul_task._ir_inputs = [self.input, self.output]
+        mul_task._ir_outputs = [self.output]
+        return [upload, execute, mul_task]
 
     def __repr__(self) -> str:
         return f"SiLUOp({self.name}, shape={self.input.shape})"

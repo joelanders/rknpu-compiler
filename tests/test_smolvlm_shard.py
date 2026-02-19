@@ -393,5 +393,237 @@ class TestSmolVLMAttnShard:
         )
 
 
+# =============================================================================
+# LLM Decoder Component Tests (RMSNorm, SkipRMSNorm, SiLU 2D)
+# =============================================================================
+
+from npu.ir import RMSNormOp, SkipRMSNormOp, SiLUOp
+from npu.ir.tensors import Tensor
+from npu.ir.graph import OpGraph
+
+
+class TestDecoderRMSNorm:
+    """Tests for RMSNormOp NPU decomposition."""
+
+    def _make_rmsnorm_graph(self, M, K, eps=1e-5):
+        """Build an OpGraph with a single RMSNormOp."""
+        inp = Tensor("input", (M, K), "float16")
+        weight = Tensor("rms_weight", (K,), "float16")
+        out = Tensor("output", (M, K), "float16")
+
+        graph = OpGraph()
+        graph.add_tensor(inp)
+        graph.add_tensor(weight)
+        graph.add_op(RMSNormOp(
+            name="rms", input=inp, weight=weight,
+            output=out, eps=eps,
+        ))
+        graph.set_inputs(["input", "rms_weight"])
+        graph.set_outputs(["output"])
+        return graph
+
+    def test_rmsnorm_decomposes_to_npu(self):
+        """RMSNorm with 32-aligned K should decompose fully to NPU tasks (rsqrt via LUT)."""
+        graph = self._make_rmsnorm_graph(1, 576)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+
+        cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
+        hw_tasks = [t for t in npu_graph.tasks if not isinstance(t, AbstractCpuTask)]
+
+        # rsqrt is now done via NPU LUT — no CPU tasks
+        assert len(cpu_tasks) == 0, \
+            f"Expected 0 CPU tasks (rsqrt via LUT), got {[t.cpu_op for t in cpu_tasks]}"
+
+        # Should have NPU tasks: sq(EW), var(matmul), lut_upload, rsqrt_lut(exec), tile(matmul), norm_mul(EW), scale_mul(EW)
+        assert len(hw_tasks) >= 7
+
+    def test_rmsnorm_cpu_fallback_unaligned_k(self):
+        """RMSNorm with non-32-aligned K should fall back to CPU."""
+        graph = self._make_rmsnorm_graph(1, 100)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+
+        cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
+        assert len(cpu_tasks) == 1
+        assert cpu_tasks[0].cpu_op == 'rmsnorm'
+
+    def test_rmsnorm_task_count(self):
+        """RMSNorm should produce 7 tasks (3 EW + 2 matmul + 1 LUT upload + 1 LUT exec) for small M."""
+        graph = self._make_rmsnorm_graph(1, 128)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+        total = len(npu_graph.tasks)
+        cpu_count = sum(1 for t in npu_graph.tasks if isinstance(t, AbstractCpuTask))
+
+        # 3 EW + 2 matmul + 1 LUT upload + 1 LUT exec = 7 tasks minimum (all HW)
+        assert total >= 7, f"Expected >= 7 tasks, got {total}"
+        assert cpu_count == 0, f"Expected 0 CPU tasks (rsqrt via LUT), got {cpu_count}"
+
+    def test_rmsnorm_derived_weights(self):
+        """RMSNorm should create derived weights (w_pos_mean, w_tile, weight_tiled)."""
+        graph = self._make_rmsnorm_graph(1, 128)
+
+        from npu.lowering import LoweringPass
+        npu_graph = LoweringPass().run(graph)
+
+        dw = npu_graph.derived_weights
+        assert any('w_pos_mean' in k for k in dw), f"Missing w_pos_mean in {list(dw.keys())}"
+        assert any('w_tile' in k for k in dw), f"Missing w_tile in {list(dw.keys())}"
+        assert any('weight_tiled' in k for k in dw), f"Missing weight_tiled in {list(dw.keys())}"
+
+
+class TestDecoderSkipRMSNorm:
+    """Tests for SkipRMSNormOp NPU decomposition."""
+
+    def _make_skip_rmsnorm_graph(self, M, K, eps=1e-5, with_residual_out=True):
+        """Build an OpGraph with a single SkipRMSNormOp."""
+        inp = Tensor("input", (M, K), "float16")
+        residual = Tensor("residual", (M, K), "float16")
+        weight = Tensor("rms_weight", (K,), "float16")
+        out = Tensor("output", (M, K), "float16")
+        res_out = Tensor("residual_out", (M, K), "float16") if with_residual_out else None
+
+        graph = OpGraph()
+        graph.add_tensor(inp)
+        graph.add_tensor(residual)
+        graph.add_tensor(weight)
+        graph.add_op(SkipRMSNormOp(
+            name="skip_rms", input=inp, residual=residual, weight=weight,
+            output=out, residual_out=res_out, eps=eps,
+        ))
+        inputs = ["input", "residual", "rms_weight"]
+        outputs = ["output"]
+        if with_residual_out:
+            outputs.append("residual_out")
+        graph.set_inputs(inputs)
+        graph.set_outputs(outputs)
+        return graph
+
+    def test_skip_rmsnorm_decomposes_to_npu(self):
+        """SkipRMSNorm with 32-aligned K should decompose fully to NPU tasks (rsqrt via LUT)."""
+        graph = self._make_skip_rmsnorm_graph(1, 576)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+
+        cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
+        hw_tasks = [t for t in npu_graph.tasks if not isinstance(t, AbstractCpuTask)]
+
+        # rsqrt is now done via NPU LUT — no CPU tasks
+        assert len(cpu_tasks) == 0, \
+            f"Expected 0 CPU tasks (rsqrt via LUT), got {[t.cpu_op for t in cpu_tasks]}"
+
+        # Should have: add_residual(EW) + sq(EW) + var(matmul) + lut_upload + rsqrt_lut(exec) + tile(matmul) + norm_mul(EW) + scale_mul(EW) = 8 HW
+        assert len(hw_tasks) >= 8
+
+    def test_skip_rmsnorm_has_add_task(self):
+        """SkipRMSNorm should start with an EW Add for the residual connection."""
+        graph = self._make_skip_rmsnorm_graph(1, 128)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractElementwiseTask
+
+        npu_graph = LoweringPass().run(graph)
+
+        # First task should be the add
+        first_task = npu_graph.tasks[0]
+        assert isinstance(first_task, AbstractElementwiseTask)
+        assert first_task.op_type == 'Add'
+
+    def test_skip_rmsnorm_cpu_fallback_unaligned(self):
+        """SkipRMSNorm with non-32-aligned K should fall back to CPU."""
+        graph = self._make_skip_rmsnorm_graph(1, 100)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+        cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
+        assert len(cpu_tasks) == 1
+        assert cpu_tasks[0].cpu_op == 'skip_rmsnorm'
+
+    def test_skip_rmsnorm_task_count(self):
+        """SkipRMSNorm should produce 8 tasks (4 EW + 2 matmul + 1 LUT upload + 1 LUT exec) for small M."""
+        graph = self._make_skip_rmsnorm_graph(1, 128)
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+        total = len(npu_graph.tasks)
+        cpu_count = sum(1 for t in npu_graph.tasks if isinstance(t, AbstractCpuTask))
+
+        # 4 EW + 2 matmul + 1 LUT upload + 1 LUT exec = 8 tasks minimum (all HW)
+        assert total >= 8, f"Expected >= 8 tasks, got {total}"
+        assert cpu_count == 0, f"Expected 0 CPU tasks (rsqrt via LUT), got {cpu_count}"
+
+
+class TestDecoderSiLU2D:
+    """Tests for SiLUOp 2D input support."""
+
+    def _make_silu_graph(self, shape):
+        """Build an OpGraph with a single SiLUOp."""
+        inp = Tensor("input", shape, "float16")
+        out = Tensor("output", shape, "float16")
+
+        graph = OpGraph()
+        graph.add_tensor(inp)
+        graph.add_op(SiLUOp(name="silu", input=inp, output=out))
+        graph.set_inputs(["input"])
+        graph.set_outputs(["output"])
+        return graph
+
+    def test_silu_2d_routes_to_npu(self):
+        """SiLU with 2D [M, N] input should produce NPU tasks (not CPU fallback)."""
+        graph = self._make_silu_graph((1, 1536))
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+
+        cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
+        assert len(cpu_tasks) == 0, f"Expected no CPU tasks for 2D SiLU, got {[t.cpu_op for t in cpu_tasks]}"
+
+    def test_silu_2d_task_structure(self):
+        """SiLU 2D should produce 3 tasks: LUT upload, sigmoid exec, EW mul."""
+        graph = self._make_silu_graph((1, 1536))
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import (AbstractLutUploadTask, AbstractSigmoidTask,
+                                       AbstractElementwiseTask)
+
+        npu_graph = LoweringPass().run(graph)
+
+        assert len(npu_graph.tasks) == 3
+        assert isinstance(npu_graph.tasks[0], AbstractLutUploadTask)
+        assert isinstance(npu_graph.tasks[1], AbstractSigmoidTask)
+        assert isinstance(npu_graph.tasks[2], AbstractElementwiseTask)
+
+    def test_silu_3d_still_works(self):
+        """SiLU with 3D [H, W, C] should still produce NPU tasks."""
+        graph = self._make_silu_graph((64, 64, 384))
+
+        from npu.lowering import LoweringPass
+        from npu.npu.abstract import AbstractCpuTask
+
+        npu_graph = LoweringPass().run(graph)
+
+        cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
+        assert len(cpu_tasks) == 0
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

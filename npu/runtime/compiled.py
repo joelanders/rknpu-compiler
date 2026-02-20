@@ -378,35 +378,53 @@ class CompiledModel:
         # CPU task positions also act as group breaks (segmented execution).
         lut_indices = lut_upload_indices | lut_execute_indices
 
-        # Per-group core masking: LUT upload/exec must run on core 0
-        # (DPU SRAM is per-core), but all other tasks can use full core_mask.
+        # Per-group core masking.  A group can use full core_mask only if:
+        #   1. It's not a LUT task (DPU SRAM is per-core)
+        #   2. All tasks in the group have the SAME enable_mask (type).
+        #      Mixed EW+matmul PC-chains fail on multi-core due to
+        #      inter-core coherency issues with intermediate buffers.
         self._lut_indices = lut_indices
 
         cpu_break_positions = set(
             plan.metadata.get('cpu_task_positions', {}).values()
         )
 
-        self._submit_groups = []  # list of (start, count)
+        raw_groups = []  # list of (start, count) before core mask assignment
         group_start = 0
         for i in range(num_tasks):
             if i in lut_indices:
                 # Close preceding group (if any)
                 if i > group_start:
-                    self._submit_groups.append((group_start, i - group_start))
+                    raw_groups.append((group_start, i - group_start))
                 # LUT task is its own group
-                self._submit_groups.append((i, 1))
+                raw_groups.append((i, 1))
                 group_start = i + 1
             elif i in cpu_break_positions:
                 # CPU task boundary — close preceding group
                 if i > group_start:
-                    self._submit_groups.append((group_start, i - group_start))
+                    raw_groups.append((group_start, i - group_start))
                 group_start = i
+            elif i > group_start:
+                # Break on task type change: mixed EW+CNA PC-chains fail
+                # on multi-core due to inter-core coherency issues.
+                if plan.tasks[i].enable_mask != plan.tasks[i - 1].enable_mask:
+                    raw_groups.append((group_start, i - group_start))
+                    group_start = i
         if group_start < num_tasks:
-            self._submit_groups.append((group_start, num_tasks - group_start))
+            raw_groups.append((group_start, num_tasks - group_start))
+
+        # Assign core mask per group: (start, count, core_mask).
+        # All groups are now homogeneous in task type (same enable_mask).
+        self._submit_groups = []
+        for g_start, g_count in raw_groups:
+            if g_count == 1 and g_start in lut_indices:
+                self._submit_groups.append((g_start, g_count, 0x1))
+            else:
+                self._submit_groups.append((g_start, g_count, self.core_mask))
 
         if num_tasks > 1:
             # Only PC-chain within each submit group
-            for g_start, g_count in self._submit_groups:
+            for g_start, g_count, _ in self._submit_groups:
                 if g_count > 1:
                     # Create a temporary sub-plan view for chaining
                     _apply_pc_chaining_range(
@@ -415,13 +433,32 @@ class CompiledModel:
 
         # Build repeat-run submit groups: skip LUT upload tasks (DPU SRAM
         # persists between submits, so the LUT only needs uploading once).
-        # Tasks that were in the same original group stay together;
-        # we just drop LUT-upload-only groups.
-        self._submit_groups_repeat = [
-            (g_start, g_count)
-            for g_start, g_count in self._submit_groups
-            if not (g_count == 1 and g_start in lut_upload_indices)
-        ]
+        # HOWEVER: DPU SRAM has only one bank — when a graph has multiple
+        # distinct LUT types (e.g. rsqrt + sigmoid), later uploads overwrite
+        # earlier ones.  Skipping uploads on repeat would cause exec tasks
+        # to use stale LUT data.  Only safe to skip when all LUTs are the
+        # same type.
+        lut_types = set()
+        for i in lut_upload_indices:
+            meta_i = plan.metadata.get(f'task_{i}', {})
+            name_i = meta_i.get('name', '') if isinstance(meta_i, dict) else str(meta_i)
+            if 'rsqrt' in name_i:
+                lut_types.add('rsqrt')
+            elif 'sigmoid' in name_i:
+                lut_types.add('sigmoid')
+            else:
+                lut_types.add(name_i)
+
+        if len(lut_types) <= 1:
+            # Single LUT type: safe to skip all uploads on repeat
+            self._submit_groups_repeat = [
+                (g_start, g_count, g_mask)
+                for g_start, g_count, g_mask in self._submit_groups
+                if not (g_count == 1 and g_start in lut_upload_indices)
+            ]
+        else:
+            # Multiple LUT types: must re-upload before each type change
+            self._submit_groups_repeat = list(self._submit_groups)
         self._lut_loaded = False
 
         # Upload regcmds
@@ -699,9 +736,9 @@ class CompiledModel:
                 # Collect submit groups for the NPU segment before this CPU task
                 npu_groups = []
                 while sg_idx < len(self._submit_groups):
-                    g_start, g_count = self._submit_groups[sg_idx]
+                    g_start, g_count, g_mask = self._submit_groups[sg_idx]
                     if g_start + g_count <= hw_pos:
-                        npu_groups.append((g_start, g_count))
+                        npu_groups.append((g_start, g_count, g_mask))
                         sg_idx += 1
                     else:
                         break
@@ -831,12 +868,11 @@ class CompiledModel:
         if not self._has_cpu_tasks:
             # ---- Fast path: submit all HW tasks, then gather outputs ----
             total_hw_ns = 0
-            for g_idx, (g_start, g_count) in enumerate(active_groups):
-                self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count}")
-                group_mask = 0x1 if (g_count == 1 and g_start in self._lut_indices) else self.core_mask
+            for g_idx, (g_start, g_count, g_mask) in enumerate(active_groups):
+                self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count} mask=0x{g_mask:x}")
                 hw_ns = self.device.submit(
                     self.task_buf,
-                    core_mask=group_mask,
+                    core_mask=g_mask,
                     num_tasks=g_count,
                     task_start=g_start,
                 )
@@ -859,12 +895,11 @@ class CompiledModel:
             for seg in self._exec_segments:
                 if seg[0] == 'npu':
                     _, seg_groups, sync_from = seg
-                    for g_start, g_count in seg_groups:
-                        self._trace_log('SEG_NPU', f"submit task_start={g_start} count={g_count}")
-                        group_mask = 0x1 if (g_count == 1 and g_start in self._lut_indices) else self.core_mask
+                    for g_start, g_count, g_mask in seg_groups:
+                        self._trace_log('SEG_NPU', f"submit task_start={g_start} count={g_count} mask=0x{g_mask:x}")
                         hw_ns = self.device.submit(
                             self.task_buf,
-                            core_mask=group_mask,
+                            core_mask=g_mask,
                             num_tasks=g_count,
                             task_start=g_start,
                         )
@@ -980,10 +1015,9 @@ class CompiledModel:
         # Submit tasks (task_buf is pre-synced at init, never changes)
         total_hw_ns = 0
         if not self._has_cpu_tasks:
-            for g_start, g_count in groups:
-                group_mask = 0x1 if (g_count == 1 and g_start in self._lut_indices) else self.core_mask
+            for g_start, g_count, g_mask in groups:
                 hw_ns = self.device.submit(
-                    self.task_buf, core_mask=group_mask,
+                    self.task_buf, core_mask=g_mask,
                     num_tasks=g_count, task_start=g_start)
                 total_hw_ns += hw_ns or 0
         else:
@@ -991,10 +1025,9 @@ class CompiledModel:
             for seg in self._exec_segments:
                 if seg[0] == 'npu':
                     _, seg_groups, sync_from = seg
-                    for g_start, g_count in seg_groups:
-                        group_mask = 0x1 if (g_count == 1 and g_start in self._lut_indices) else self.core_mask
+                    for g_start, g_count, g_mask in seg_groups:
                         hw_ns = self.device.submit(
-                            self.task_buf, core_mask=group_mask,
+                            self.task_buf, core_mask=g_mask,
                             num_tasks=g_count, task_start=g_start)
                         total_hw_ns += hw_ns or 0
                     for off, sz in sync_from:

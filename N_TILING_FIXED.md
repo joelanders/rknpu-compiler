@@ -37,7 +37,7 @@ def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
     Returns a single task for N <= 8192, or multiple tasks for N > 8192
     (N-tiling required).
     """
-    from npu.npu.abstract import AbstractMatmulTask
+    from npu.backend.abstract import AbstractMatmulTask
 
     # NPU_MAX_N_PER_SUBMIT = 8192 (from rknpu-py hardware limits)
     MAX_N_PER_TILE = 8192

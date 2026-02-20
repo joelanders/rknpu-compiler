@@ -11,7 +11,7 @@ from npu.ir import (
     RoPEDecompositionPass,
 )
 from npu.lowering import LoweringPass
-from npu.npu.abstract import AbstractCpuTask
+from npu.backend.abstract import AbstractCpuTask
 
 
 def _make_rope_graph(d=8):

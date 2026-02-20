@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from ..hardware import Task
-    from ..npu.handles import TensorHandle
+    from ..backend.handles import TensorHandle
 
 
 @dataclass
@@ -170,7 +170,7 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
     regcmd_buf_dma : int
         DMA base address of the regcmd buffer.
     """
-    from ..npu.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
+    from ..backend.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
                                    patch_pc_chain_task1, patch_pc_chain_ppu,
                                    patch_pc_chain_ew, _REGCMD_COUNT_TASK1)
     from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
@@ -226,7 +226,7 @@ class ExecPlanBuilder:
         Returns:
             ExecPlan ready for execution
         """
-        from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+        from ..backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
                                      AbstractSigmoidTask, AbstractRsqrtTask,
                                      AbstractCpuTask, AbstractSoftmaxTask)
@@ -436,7 +436,7 @@ class ExecPlanBuilder:
         Returns:
             Hardware Task
         """
-        from ..npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+        from ..backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
                                      AbstractLutUploadTask, AbstractSigmoidTask,
                                      AbstractRsqrtTask, AbstractSoftmaxTask)
@@ -544,7 +544,7 @@ class ExecPlanBuilder:
             # Residual ops: append a PPU no-op after the single task to
             # drain the DPU EW pipeline state before the next task.
             if has_res:
-                from ..npu.regcmd_gen import generate_ppu_task
+                from ..backend.regcmd_gen import generate_ppu_task
                 scratch_dma = weight_handle.dma_addr
                 ppu_task = generate_ppu_task(scratch_dma)
                 return [task0, ppu_task]

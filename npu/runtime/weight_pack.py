@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 from rknpu.compute import pack_weights_fp16, pack_weights_int8, pack_conv2d_weights_mode6_fp16
 
-from ..npu.alignment import align_up
+from ..backend.alignment import align_up
 
 
 def pack_conv2d_weights(buf, wdata_fp16: np.ndarray, meta: tuple) -> str:

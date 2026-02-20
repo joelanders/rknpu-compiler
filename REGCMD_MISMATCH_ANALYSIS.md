@@ -20,7 +20,7 @@ For M=4, K=32, N=16:
 
 ## Root Cause
 
-### rknpu-compiler's `npu/npu/regcmd_gen.py`
+### rknpu-compiler's `npu/backend/regcmd_gen.py`
 
 This file contains **placeholder code**, not the actual register generation logic:
 
@@ -165,8 +165,8 @@ cna.surf_stride = surf
 
 ### rknpu-compiler (needs fixing)
 - `npu/hardware.py` - Register offsets (already correct)
-- `npu/npu/regcmd_gen.py` - **NEEDS COMPLETE REWRITE**
-- `npu/npu/abstract.py` - Abstract task definitions
+- `npu/backend/regcmd_gen.py` - **NEEDS COMPLETE REWRITE**
+- `npu/backend/abstract.py` - Abstract task definitions
 
 ## Estimated Work
 
@@ -180,7 +180,7 @@ Total: ~450 lines of code to port/adapt
 
 ## Next Steps
 
-1. Create new file `npu/npu/regcmd_gen_real.py` with ported logic
+1. Create new file `npu/backend/regcmd_gen_real.py` with ported logic
 2. Add tests that compare byte-for-byte with rknpu-py
 3. Once matching, replace placeholder `regcmd_gen.py`
 4. Run exhaustive comparison again

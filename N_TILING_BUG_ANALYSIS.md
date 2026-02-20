@@ -26,7 +26,7 @@ The `MatmulOp.to_task()` method has placeholder code for N-tiling:
 ```python
 def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
     """Lower to AbstractMatmulTask."""
-    from npu.npu.abstract import AbstractMatmulTask
+    from npu.backend.abstract import AbstractMatmulTask
 
     # Apply N-tiling if N > 16384 (RKLLM behavior)
     N_tile = None
@@ -72,7 +72,7 @@ Each tile generates:
 ```python
 def to_task(self, ctx: dict[str, Any]) -> list['AbstractTask']:
     """Lower to AbstractMatmulTask(s)."""
-    from npu.npu.abstract import AbstractMatmulTask
+    from npu.backend.abstract import AbstractMatmulTask
 
     MAX_N_PER_TILE = 8192
     tasks = []

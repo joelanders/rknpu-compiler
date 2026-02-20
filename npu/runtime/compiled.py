@@ -17,8 +17,8 @@ import numpy as np
 from .device import Device, MEM_TASK, MEM_DEFAULT, RknpuTask
 from .exec_plan import ExecPlan, ExecPlanBuilder, TensorInfo, apply_pc_chaining
 from ..lowering.lower import LoweringPass
-from ..npu.allocator import Allocator
-from ..npu.regcmd_gen import RegCmdGenerator
+from ..backend.allocator import Allocator
+from ..backend.regcmd_gen import RegCmdGenerator
 
 # NEON-accelerated scatter/gather (preferred) with rknpu-py fallback
 from .weight_pack import pack_weight
@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
 from rknpu.compute import _scatter_to_feature, _gather_from_feature
 from .cpu_ops import CPU_OPS
 
-from ..npu.alignment import align_up as _align_up, pad_m as _pad_m
+from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
 
 BASE = 0xDEAD0000  # Allocator base address (must not collide with HW config values like 0x108202C0)
 
@@ -78,7 +78,7 @@ def _compute_kv_arena_layout(kv_cache_bytes: int, kv_cache_slots: int, alignment
 
 def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
     """PC-chain tasks within a range [start, start+count), leaving other tasks untouched."""
-    from ..npu.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
+    from ..backend.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
                                    patch_pc_chain_task1, patch_pc_chain_ppu,
                                    patch_pc_chain_ew, _REGCMD_COUNT_TASK1)
     from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
@@ -253,7 +253,7 @@ class CompiledModel:
         # Build sets of INT8 matmul input/output tensor names for scatter/gather
         self._int8_matmul_inputs = set()   # inputs that need INT8 scatter (C2=16, K_al=64)
         self._int8_matmul_outputs = set()  # outputs that are INT32 (output_fp16=False only)
-        from npu.npu.abstract import AbstractMatmulTask as _AMT
+        from npu.backend.abstract import AbstractMatmulTask as _AMT
         for abstract_task in npu_graph.tasks:
             if isinstance(abstract_task, _AMT) and abstract_task.precision == "int8":
                 if len(abstract_task.inputs) >= 1:
@@ -668,7 +668,7 @@ class CompiledModel:
         self._cpu_scatter_meta = {}  # name → (type, ...)
         # Inspect abstract tasks: if a CPU task output feeds a matmul input,
         # scatter as matmul feature; if it feeds an EW input, scatter as EW.
-        from npu.npu.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+        from npu.backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                        AbstractConv2DTask, AbstractCpuTask)
         for abstract_task in npu_graph.tasks:
             if isinstance(abstract_task, AbstractCpuTask):

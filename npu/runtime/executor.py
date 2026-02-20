@@ -13,7 +13,7 @@ import os
 # Import Device from our local copy (copied from rknpu-py)
 from .device import Device, MEM_TASK, RknpuTask
 
-from ..npu.alignment import align_up, pad_m
+from ..backend.alignment import align_up, pad_m
 from .scatter_gather import (scatter_conv2d_feature, scatter_elementwise,
                              gather_conv2d_output, gather_elementwise)
 try:

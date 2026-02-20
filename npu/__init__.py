@@ -26,7 +26,7 @@ from npu.ir import (
 )
 
 # NPU layer
-from npu.npu import (
+from npu.backend import (
     AbstractTask,
     AbstractMatmulTask,
     AbstractElementwiseTask,

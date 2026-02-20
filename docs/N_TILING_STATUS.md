@@ -103,7 +103,7 @@ This gives offset = 1048576 bytes for n_offset=8192, K_aligned=64.
 ### Main Files
 - `npu/runtime/executor.py`: N-tiling execution logic
 - `npu/runtime/exec_plan.py`: Metadata tracking
-- `npu/npu/regcmd_gen.py`: Weight offset calculation (line 1030-1040)
+- `npu/backend/regcmd_gen.py`: Weight offset calculation (line 1030-1040)
 
 ### Test Files
 - `tests/test_unified_sweep.py`: N-tiling tests (line 270-283)

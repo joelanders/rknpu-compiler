@@ -104,7 +104,7 @@ dev.submit(task_buf, core_mask=0x1)
 
 - Test: `tests/hardware/test_matmul_rknpu_py_style.py`
 - Device: `npu/runtime/device.py` (copied from rknpu-py)
-- RegCmds: `npu/npu/regcmd_gen.py` (our own generator)
+- RegCmds: `npu/backend/regcmd_gen.py` (our own generator)
 
 ## Next Steps
 

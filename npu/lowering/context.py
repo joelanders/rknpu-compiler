@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from npu.ir.graph import OpGraph
     from npu.ir.tensors import Tensor
-    from npu.npu.abstract import AbstractTask
-    from npu.npu.graph import NpuGraph
-    from npu.npu.handles import TensorHandle
+    from npu.backend.abstract import AbstractTask
+    from npu.backend.graph import NpuGraph
+    from npu.backend.handles import TensorHandle
 
 
 @dataclass
@@ -37,7 +37,7 @@ class LoweringContext:
         Returns:
             TensorHandle for this tensor
         """
-        from npu.npu.handles import TensorHandle
+        from npu.backend.handles import TensorHandle
 
         # Use tensor name as key (Tensor objects are unhashable)
         name = tensor.name

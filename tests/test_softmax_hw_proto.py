@@ -5,7 +5,7 @@ import pytest
 
 from npu.ir import Tensor, OpGraph, SoftmaxOp
 from npu.lowering import LoweringPass
-from npu.npu import Allocator, RegCmdGenerator, AbstractCpuTask, AbstractSoftmaxTask
+from npu.backend import Allocator, RegCmdGenerator, AbstractCpuTask, AbstractSoftmaxTask
 from npu.runtime.exec_plan import ExecPlanBuilder
 
 

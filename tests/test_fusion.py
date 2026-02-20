@@ -21,7 +21,7 @@ from npu.ir import (
     FusionPass,
 )
 from npu.lowering import LoweringPass
-from npu.npu import AbstractMatmulTask, AbstractElementwiseTask, AbstractCpuTask
+from npu.backend import AbstractMatmulTask, AbstractElementwiseTask, AbstractCpuTask
 
 
 # ===================================================================

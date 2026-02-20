@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from .context import LoweringContext
 from npu.ir.graph import OpGraph
-from npu.npu.graph import NpuGraph
+from npu.backend.graph import NpuGraph
 
 
 @dataclass
@@ -103,7 +103,7 @@ class LoweringPass:
         so that input tensors are aliases into the output buffer.
         """
         from npu.ir.ops import ConcatOp, TransposeOp, SliceOp
-        from npu.npu.alignment import align_up
+        from npu.backend.alignment import align_up
 
         # Create handles for all tensors
         for tensor in op.inputs:

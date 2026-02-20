@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""NPU package exports."""
+"""NPU backend: abstract tasks, register command generation, allocation."""
 
 from .abstract import (
     Precision,

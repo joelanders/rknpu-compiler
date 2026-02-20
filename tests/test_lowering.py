@@ -13,7 +13,7 @@ from npu.ir import (
     Precision,
 )
 from npu.lowering import LoweringPass
-from npu.npu import (
+from npu.backend import (
     AbstractMatmulTask,
     AbstractElementwiseTask,
     AbstractCpuTask,

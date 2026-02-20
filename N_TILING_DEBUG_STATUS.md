@@ -81,9 +81,9 @@ Both tiles complete, but columns 8192-16383 have wrong values.
 
 ## Files Modified
 
-- `npu/npu/abstract.py`: Added N-tiling support (is_ntile, n_offset, N_tile fields)
-- `npu/npu/tiling_pass.py`: New file - splits large matmuls into tiles
-- `npu/npu/regcmd_gen.py`: Added weight offset calculation for N-tiled tasks
+- `npu/backend/abstract.py`: Added N-tiling support (is_ntile, n_offset, N_tile fields)
+- `npu/backend/tiling_pass.py`: New file - splits large matmuls into tiles
+- `npu/backend/regcmd_gen.py`: Added weight offset calculation for N-tiled tasks
 - `npu/runtime/executor.py`: Added separate submission path for N-tiling with output offset
 - `npu/runtime/exec_plan.py`: Track tile metadata in ExecPlan
 

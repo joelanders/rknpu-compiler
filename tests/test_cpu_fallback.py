@@ -5,8 +5,8 @@ import pytest
 import numpy as np
 
 from npu.runtime.cpu_ops import CPU_OPS
-from npu.npu.abstract import AbstractCpuTask
-from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask
+from npu.backend.abstract import AbstractCpuTask
+from npu.backend.abstract import AbstractLutUploadTask, AbstractSigmoidTask
 from npu.ir import (
     Tensor, OpGraph, SoftmaxOp, TransposeOp, SliceOp,
     GatherOp, ScatterNDOp, WhereOp, EqualOp, ConcatOp, RoPEOp,
@@ -579,9 +579,9 @@ class TestSegmentedExecution:
         task = npu_graph.tasks[0]
         assert isinstance(task, AbstractCpuTask)
 
-        from npu.npu.allocator import Allocator
+        from npu.backend.allocator import Allocator
         from npu.runtime.exec_plan import ExecPlanBuilder
-        from npu.npu.regcmd_gen import RegCmdGenerator
+        from npu.backend.regcmd_gen import RegCmdGenerator
 
         BASE = 0xDEAD0000
         Allocator(base_addr=BASE).allocate(npu_graph)
@@ -618,9 +618,9 @@ class TestSegmentedExecution:
         assert len(npu_graph.tasks) == 3
         assert isinstance(npu_graph.tasks[1], AbstractCpuTask)
 
-        from npu.npu.allocator import Allocator
+        from npu.backend.allocator import Allocator
         from npu.runtime.exec_plan import ExecPlanBuilder
-        from npu.npu.regcmd_gen import RegCmdGenerator
+        from npu.backend.regcmd_gen import RegCmdGenerator
 
         BASE = 0xDEAD0000
         Allocator(base_addr=BASE).allocate(npu_graph)
@@ -648,9 +648,9 @@ class TestSegmentedExecution:
 
         npu_graph = LoweringPass().run(graph)
 
-        from npu.npu.allocator import Allocator
+        from npu.backend.allocator import Allocator
         from npu.runtime.exec_plan import ExecPlanBuilder
-        from npu.npu.regcmd_gen import RegCmdGenerator
+        from npu.backend.regcmd_gen import RegCmdGenerator
 
         BASE = 0xDEAD0000
         Allocator(base_addr=BASE).allocate(npu_graph)

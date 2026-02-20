@@ -3,7 +3,7 @@
 
 import pytest
 
-from npu.npu import (
+from npu.backend import (
     Precision,
     AbstractTask,
     AbstractMatmulTask,

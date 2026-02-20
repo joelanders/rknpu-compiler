@@ -3,7 +3,7 @@
 
 import pytest
 
-from npu.npu import (
+from npu.backend import (
     AbstractMatmulTask,
     AbstractElementwiseTask,
     TensorHandle,
@@ -589,7 +589,7 @@ class TestExecPlanIntermediateRegistration:
     def test_intermediate_marked_correctly(self):
         """In a two-task pipeline, the shared tensor should be registered
         in the ExecPlan as neither input nor output."""
-        from npu.npu import Allocator, RegCmdGenerator
+        from npu.backend import Allocator, RegCmdGenerator
         from npu.runtime import ExecPlanBuilder
 
         graph = NpuGraph()
@@ -632,7 +632,7 @@ class TestExecPlanIntermediateRegistration:
 
     def test_mlp_intermediate_in_plan(self):
         """MLP pipeline: hidden must appear in the exec plan as intermediate."""
-        from npu.npu import Allocator, RegCmdGenerator
+        from npu.backend import Allocator, RegCmdGenerator
         from npu.runtime import ExecPlanBuilder
 
         graph = NpuGraph()
@@ -683,7 +683,7 @@ class TestExecPlanIntermediateRegistration:
         so the executor can include it in the DMA address map for regcmd
         patching.  Without this, regcmds referencing the intermediate
         would contain stale allocator addresses."""
-        from npu.npu import Allocator, RegCmdGenerator
+        from npu.backend import Allocator, RegCmdGenerator
         from npu.runtime import ExecPlanBuilder
 
         graph = NpuGraph()

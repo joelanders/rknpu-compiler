@@ -23,13 +23,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 
-from npu.npu.alignment import align_up, pad_m
-from npu.npu.regcmd_gen import (
+from npu.backend.alignment import align_up, pad_m
+from npu.backend.regcmd_gen import (
     RegCmdGenerator, _numpy_to_regcmds, _make_task, npuop,
     OP_REG_DPU, OP_REG_DPU_RDMA, OP_NONE,
     REGCMD_COUNT_EW, TASK_EW_ENABLE_MASK,
 )
-from npu.npu._dpu_regcfg import (
+from npu.backend._dpu_regcfg import (
     _EW_OP_TABLE, _LUT_REGS, _write_pc_tail,
     DPU_S_POINTER, DPU_RDMA_S_POINTER,
     DPU_FEATURE_MODE_CFG, DPU_DATA_FORMAT, DPU_OFFSET_PEND,

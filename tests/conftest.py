@@ -119,7 +119,7 @@ def lower_graph(graph):
 
 def build_plan(npu_graph):
     """Allocate and build execution plan from a lowered NPU graph."""
-    from npu.npu import Allocator, RegCmdGenerator
+    from npu.backend import Allocator, RegCmdGenerator
     from npu.runtime import ExecPlanBuilder
     Allocator(base_addr=0x10000000).allocate(npu_graph)
     return ExecPlanBuilder(base_addr=0x10000000).build(

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from npu.onnx import PatternMatcher
 from npu.lowering import LoweringPass
-from npu.npu import Allocator, RegCmdGenerator
+from npu.backend import Allocator, RegCmdGenerator
 from npu.runtime import ExecPlanBuilder
 from tests.sweeps.model_generator import create_matmul_onnx
 

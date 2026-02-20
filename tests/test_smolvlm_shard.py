@@ -280,7 +280,7 @@ class TestSmolVLMMlpShard:
         graph = matcher.match(model)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -328,7 +328,7 @@ class TestSmolVLMAttnShard:
         graph = matcher.match(model)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -353,7 +353,7 @@ class TestSmolVLMAttnShard:
         graph = matcher.match(model)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -427,7 +427,7 @@ class TestDecoderRMSNorm:
         graph = self._make_rmsnorm_graph(1, 576)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -446,7 +446,7 @@ class TestDecoderRMSNorm:
         graph = self._make_rmsnorm_graph(1, 100)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -459,7 +459,7 @@ class TestDecoderRMSNorm:
         graph = self._make_rmsnorm_graph(1, 128)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
         total = len(npu_graph.tasks)
@@ -514,7 +514,7 @@ class TestDecoderSkipRMSNorm:
         graph = self._make_skip_rmsnorm_graph(1, 576)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -533,7 +533,7 @@ class TestDecoderSkipRMSNorm:
         graph = self._make_skip_rmsnorm_graph(1, 128)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractElementwiseTask
+        from npu.backend.abstract import AbstractElementwiseTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -547,7 +547,7 @@ class TestDecoderSkipRMSNorm:
         graph = self._make_skip_rmsnorm_graph(1, 100)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
         cpu_tasks = [t for t in npu_graph.tasks if isinstance(t, AbstractCpuTask)]
@@ -559,7 +559,7 @@ class TestDecoderSkipRMSNorm:
         graph = self._make_skip_rmsnorm_graph(1, 128)
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
         total = len(npu_graph.tasks)
@@ -590,7 +590,7 @@ class TestDecoderSiLU2D:
         graph = self._make_silu_graph((1, 1536))
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 
@@ -602,7 +602,7 @@ class TestDecoderSiLU2D:
         graph = self._make_silu_graph((1, 1536))
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import (AbstractLutUploadTask, AbstractSigmoidTask,
+        from npu.backend.abstract import (AbstractLutUploadTask, AbstractSigmoidTask,
                                        AbstractElementwiseTask)
 
         npu_graph = LoweringPass().run(graph)
@@ -617,7 +617,7 @@ class TestDecoderSiLU2D:
         graph = self._make_silu_graph((64, 64, 384))
 
         from npu.lowering import LoweringPass
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
 
         npu_graph = LoweringPass().run(graph)
 

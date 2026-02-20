@@ -20,13 +20,13 @@ The register generation in rknpu-compiler has been successfully ported from rknp
 
 ### 1. Replaced Placeholder Implementation
 
-**Old file**: `npu/npu/regcmd_gen_old.py`
+**Old file**: `npu/backend/regcmd_gen_old.py`
 - Contained placeholder code with wrong register offsets and values
 - Example: `make_regcmd(BlockType.CNA, a_addr & 0xFFFFFFFF, 0x08)`
   - Wrong offset (0x08 instead of 0x1070)
   - Wrong value encoding
 
-**New file**: `npu/npu/regcmd_gen.py`
+**New file**: `npu/backend/regcmd_gen.py`
 - Ported complete implementation from rknpu-py
 - ~800 lines of correct register generation logic
 

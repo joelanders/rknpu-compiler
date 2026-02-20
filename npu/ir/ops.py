@@ -129,8 +129,8 @@ class MatmulOp(Op):
         - M_padded + 1 > 1023 (M-tiling, 10-bit register limit)
         When bias is set, appends an EW Add task.
         """
-        from npu.npu.abstract import AbstractMatmulTask, AbstractElementwiseTask
-        from npu.npu.alignment import pad_m as _pad_m, align_up as _align_up
+        from npu.backend.abstract import AbstractMatmulTask, AbstractElementwiseTask
+        from npu.backend.alignment import pad_m as _pad_m, align_up as _align_up
 
         # NPU_MAX_N_PER_SUBMIT = 8192 (from rknpu-py hardware limits)
         MAX_N_PER_TILE = 8192
@@ -142,7 +142,7 @@ class MatmulOp(Op):
         needs_m_tiling = Mp + 1 > 1023
 
         # Also check CBUF capacity (same as Conv2D 1x1 path)
-        from npu.npu.regcmd_gen import compute_m_tile
+        from npu.backend.regcmd_gen import compute_m_tile
         K_eff = _align_up(self.K, 32)
         m_tile_cbuf = compute_m_tile(K_eff, Mp)
         if m_tile_cbuf < Mp:
@@ -290,7 +290,7 @@ class ElementwiseOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
         """Lower to NPU EW task when supported, else CPU fallback."""
-        from npu.npu.abstract import AbstractElementwiseTask, AbstractCpuTask
+        from npu.backend.abstract import AbstractElementwiseTask, AbstractCpuTask
 
         op_type_l = self.op_type.lower()
         # Current EW regcmd supports only Add/Mul.
@@ -353,7 +353,7 @@ class ReduceMeanOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
         """Lower to AbstractReduceMeanTask."""
-        from npu.npu.abstract import AbstractReduceMeanTask
+        from npu.backend.abstract import AbstractReduceMeanTask
         return AbstractReduceMeanTask(
             op_name=self.name,
             shape=self.input.shape,
@@ -375,7 +375,7 @@ class ReduceSumOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='reducesum',
@@ -396,7 +396,7 @@ class ShapeOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='shape',
@@ -428,9 +428,9 @@ def _make_matmul_tiles(name, M_full, K_mm, N_mm, ir_inputs, ir_outputs):
     Returns:
         List of AbstractMatmulTask (1 if no tiling needed, >1 otherwise)
     """
-    from npu.npu.abstract import AbstractMatmulTask
-    from npu.npu.alignment import pad_m as _pad_m, align_up as _align_up
-    from npu.npu.regcmd_gen import compute_m_tile
+    from npu.backend.abstract import AbstractMatmulTask
+    from npu.backend.alignment import pad_m as _pad_m, align_up as _align_up
+    from npu.backend.regcmd_gen import compute_m_tile
 
     MAX_M_REG = 1020  # largest multiple of 4 where pad_m(M)+1 <= 1023
     K_eff = _align_up(K_mm, 32)
@@ -524,7 +524,7 @@ class LayerNormOp(Op):
         Falls back to CPU for non-2D inputs or missing weight/bias.
         """
         import numpy as np
-        from npu.npu.abstract import (AbstractElementwiseTask,
+        from npu.backend.abstract import (AbstractElementwiseTask,
                                        AbstractCpuTask)
 
 
@@ -716,7 +716,7 @@ class RMSNormOp(Op):
         Falls back to CPU for non-2D inputs or K not 32-aligned.
         """
         import numpy as np
-        from npu.npu.abstract import (AbstractElementwiseTask,
+        from npu.backend.abstract import (AbstractElementwiseTask,
                                        AbstractCpuTask)
 
         can_decompose = (
@@ -795,7 +795,7 @@ class RMSNormOp(Op):
             [sq_t, w_pos_mean_t], [var_t]))
 
         # Task 3a: Upload rsqrt LUT tables
-        from npu.npu.abstract import AbstractLutUploadTask, AbstractRsqrtTask
+        from npu.backend.abstract import AbstractLutUploadTask, AbstractRsqrtTask
         t3a = AbstractLutUploadTask(
             op_name=f"{pfx}_rsqrt_lut_upload", activation='rsqrt')
         tasks.append(t3a)
@@ -866,7 +866,7 @@ class SkipRMSNormOp(Op):
         Falls back to CPU for non-2D inputs or K not 32-aligned.
         """
         import numpy as np
-        from npu.npu.abstract import (AbstractElementwiseTask,
+        from npu.backend.abstract import (AbstractElementwiseTask,
                                        AbstractCpuTask)
 
         can_decompose = (
@@ -962,7 +962,7 @@ class SkipRMSNormOp(Op):
             [sq_t, w_pos_mean_t], [var_t]))
 
         # Task 3a: Upload rsqrt LUT tables
-        from npu.npu.abstract import AbstractLutUploadTask, AbstractRsqrtTask
+        from npu.backend.abstract import AbstractLutUploadTask, AbstractRsqrtTask
         t3a = AbstractLutUploadTask(
             op_name=f"{pfx}_rsqrt_lut_upload", activation='rsqrt')
         tasks.append(t3a)
@@ -1023,7 +1023,7 @@ class CastOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
         """Lower to AbstractCastTask."""
-        from npu.npu.abstract import AbstractCastTask
+        from npu.backend.abstract import AbstractCastTask
         return AbstractCastTask(
             op_name=self.name,
             shape=self.input.shape,
@@ -1044,8 +1044,8 @@ def _residual_task(op, H_out: int, W_out: int, N: int):
     fused residual coming from an earlier layer is read with the wrong
     layout.  The standalone EW Add reads the 8-channel layout correctly.
     """
-    from npu.npu.abstract import AbstractElementwiseTask
-    from npu.npu.alignment import align_up, pad_m
+    from npu.backend.abstract import AbstractElementwiseTask
+    from npu.backend.alignment import align_up, pad_m
     t = AbstractElementwiseTask(
         op_name=f"{op.name}_residual",
         op_type="Add",
@@ -1068,7 +1068,7 @@ def _dw_bias_task(op, ctx, H_out: int, W_out: int, C: int,
     0..15.  The EW Add reads a full [H_out*W_out, C] bias tensor instead,
     and applies the activation after the add.
     """
-    from npu.npu.abstract import AbstractElementwiseTask
+    from npu.backend.abstract import AbstractElementwiseTask
     from npu.ir.tensors import Tensor as _Tensor
     M = H_out * W_out
     bias_full = _Tensor(f"{op.name}_bias_full", (M, C), "float16")
@@ -1179,7 +1179,7 @@ class Conv2DOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
         """Lower to AbstractConv2DTask, optionally followed by bias EW task."""
-        from npu.npu.abstract import AbstractConv2DTask, AbstractElementwiseTask
+        from npu.backend.abstract import AbstractConv2DTask, AbstractElementwiseTask
 
         # Extract dimensions from tensor shapes
         # Input: [H, W, C]
@@ -1272,7 +1272,7 @@ class Conv2DOp(Op):
                 # If total features are too large but minimum fits, M-tiling
                 # handles it (processes rows incrementally).
                 from npu.hardware import NPU_CBUF_BANK_SIZE, NPU_CBUF_BANKS
-                from npu.npu.alignment import align_up as _au
+                from npu.backend.alignment import align_up as _au
                 C_al32 = _au(C, 32)
                 fd_min = kH * W * C_al32 * 2  # minimum feature data (kH rows)
                 wb_full = C_al32 * kH * kW * 2
@@ -1335,8 +1335,8 @@ class Conv2DOp(Op):
                 # Larger kernels use CNA sliding-window processing, so the
                 # feature_grains check above is sufficient.
                 if kH == 1 and kW == 1:
-                    from npu.npu.regcmd_gen import compute_m_tile
-                    from npu.npu.alignment import align_up as _align_up
+                    from npu.backend.regcmd_gen import compute_m_tile
+                    from npu.backend.alignment import align_up as _align_up
                     K_eff = _align_up(C, 32)
                     m_tile_cbuf = compute_m_tile(K_eff, Mp)
                     if m_tile_cbuf < Mp:
@@ -1354,7 +1354,7 @@ class Conv2DOp(Op):
                 # overflow CBUF for C = 64 at W = 160 and corrupt the later rows
                 # of every tile.
                 from npu.hardware import NPU_CBUF_BANK_SIZE as _BANK, NPU_CBUF_BANKS as _NB
-                from npu.npu.alignment import align_up as _au
+                from npu.backend.alignment import align_up as _au
                 from npu.runtime.weight_pack import mode0_weight_channels as _cwt
                 wbpk = _cwt(C) * kH * kW * 2
                 wb = min(-(-N * wbpk // _BANK), _NB - 1)
@@ -1467,7 +1467,7 @@ class MaxPoolOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
         """Lower to AbstractMaxPoolTask."""
-        from npu.npu.abstract import AbstractMaxPoolTask
+        from npu.backend.abstract import AbstractMaxPoolTask
 
         H, W, C = self.input.shape
         kH, kW = self.kernel_size
@@ -1529,7 +1529,7 @@ class ConcatOp(Op):
         ):
             return []
 
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='concat',
@@ -1572,7 +1572,7 @@ class SigmoidOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> list:
         """Lower to [AbstractLutUploadTask, AbstractSigmoidTask]."""
-        from npu.npu.abstract import AbstractLutUploadTask, AbstractSigmoidTask
+        from npu.backend.abstract import AbstractLutUploadTask, AbstractSigmoidTask
         if len(self.input.shape) == 2:
             M, N = self.input.shape
             H, W, C = M, 1, N
@@ -1616,7 +1616,7 @@ class SiLUOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> list:
-        from npu.npu.abstract import (
+        from npu.backend.abstract import (
             AbstractCpuTask,
             AbstractElementwiseTask,
             AbstractLutUploadTask,
@@ -1684,7 +1684,7 @@ class RoPEOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> list:
         # Fallback if decomposition pass is skipped.
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return [AbstractCpuTask(
             op_name=self.name,
             cpu_op='rope',
@@ -1711,7 +1711,7 @@ class RotaryEmbeddingOp(Op):
         Op.__init__(self, self.name, [self.input, self.position_ids, self.cos_cache, self.sin_cache], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='rotary_embedding',
@@ -1749,7 +1749,7 @@ class SigmoidCpuOp(Op):
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask':
         """Lower to AbstractCpuTask for sigmoid."""
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='sigmoid',
@@ -1788,7 +1788,7 @@ class SoftmaxOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask, AbstractSoftmaxTask
+        from npu.backend.abstract import AbstractCpuTask, AbstractSoftmaxTask
         enable_softmax_hw = False
         if isinstance(ctx, dict):
             cfg = ctx.get('config', {}) if isinstance(ctx.get('config', {}), dict) else {}
@@ -1859,7 +1859,7 @@ class GroupQueryAttentionOp(Op):
         Op.__init__(self, self.name, inputs, outputs)
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='group_query_attention',
@@ -1916,7 +1916,7 @@ class TransposeOp(Op):
         if self.perm == (0, 2, 3, 1) and len(self.input.shape) == 3:
             return []
         # CPU fallback for other permutations
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='transpose',
@@ -1969,7 +1969,7 @@ class SliceOp(Op):
                 self.starts[0] % 8 == 0):  # 8-aligned start
             return []
         # CPU fallback for other slices
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='slice',
@@ -2015,7 +2015,7 @@ class GatherOp(Op):
         Op.__init__(self, self.name, [self.input, self.indices], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='gather',
@@ -2055,7 +2055,7 @@ class ScatterNDOp(Op):
         Op.__init__(self, self.name, [self.data, self.indices, self.updates], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='scatternd',
@@ -2095,7 +2095,7 @@ class WhereOp(Op):
         Op.__init__(self, self.name, [self.condition, self.x, self.y], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='where',
@@ -2133,7 +2133,7 @@ class EqualOp(Op):
         Op.__init__(self, self.name, [self.a, self.b], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='equal',
@@ -2172,7 +2172,7 @@ class PowOp(Op):
         Op.__init__(self, self.name, [self.base, self.exponent], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='pow',
@@ -2209,7 +2209,7 @@ class SqrtOp(Op):
         Op.__init__(self, self.name, [self.input], [self.output])
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='sqrt',
@@ -2251,7 +2251,7 @@ class SplitOp(Op):
         Op.__init__(self, self.name, [self.input], self.outputs)
 
     def to_task(self, ctx: dict[str, Any]) -> 'AbstractTask | list[AbstractTask]':
-        from npu.npu.abstract import AbstractCpuTask
+        from npu.backend.abstract import AbstractCpuTask
         return AbstractCpuTask(
             op_name=self.name,
             cpu_op='split',

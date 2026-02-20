@@ -4,7 +4,7 @@
 import pytest
 import numpy as np
 
-from npu.npu import (
+from npu.backend import (
     AbstractMatmulTask,
     patch_pc_chain,
     compute_m_tile,

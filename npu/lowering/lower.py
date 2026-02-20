@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 
 from .context import LoweringContext
+from .dispatch import lower_op
 from npu.ir.graph import OpGraph
 from npu.backend.graph import NpuGraph
 
@@ -59,7 +60,7 @@ class LoweringPass:
 
         for op in sorted_ops:
             # Lower each op to AbstractTask(s)
-            tasks = op.to_task(ctx)
+            tasks = lower_op(op, ctx)
 
             # Handle both single tasks and lists of tasks
             if not isinstance(tasks, list):

@@ -13,7 +13,8 @@ from npu.ir import (
     RMSNormOp, SkipRMSNormOp, GroupQueryAttentionOp, ShapeOp, ReduceSumOp, RotaryEmbeddingOp,
     PowOp, SqrtOp, SplitOp, LayerNormOp, SigmoidCpuOp, SigmoidOp,
 )
-from npu.lowering import LoweringPass
+from npu.lowering import LoweringPass, LoweringContext, lower_op
+from npu.backend.graph import NpuGraph
 
 
 # =============================================================================
@@ -679,18 +680,14 @@ class TestSegmentedExecution:
 
     def test_rope_lowers_to_cpu_task_without_decompose(self):
         # Direct RoPEOp lowering path remains as a fallback.
-        graph = OpGraph()
         x = Tensor(name="x", shape=(1, 8), dtype="float32")
         cos = Tensor(name="cos", shape=(1, 8), dtype="float32")
         sin = Tensor(name="sin", shape=(1, 8), dtype="float32")
         out = Tensor(name="out", shape=(1, 8), dtype="float32")
-        graph.add_tensor(x)
-        graph.add_tensor(cos)
-        graph.add_tensor(sin)
-        graph.add_tensor(out)
         rope = RoPEOp(name="rope1", input=x, cos=cos, sin=sin, output=out)
-        # Call to_task directly (decomposition pass runs only in LoweringPass)
-        tasks = rope.to_task({})
+        # Call lower_op directly (decomposition pass runs only in LoweringPass)
+        ctx = LoweringContext(npu_graph=NpuGraph())
+        tasks = lower_op(rope, ctx)
         assert len(tasks) == 1
         assert isinstance(tasks[0], AbstractCpuTask)
         assert tasks[0].cpu_op == 'rope'

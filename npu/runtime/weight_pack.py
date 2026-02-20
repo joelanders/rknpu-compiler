@@ -4,17 +4,81 @@
 All packing functions write into a *buf* object that supports
 ``buf.as_np(dtype, count=...)`` — either a DMA ``Buffer`` (executor) or
 a ``_BufferView`` (compiled model).
+
+Weight tiling layouts (per reverse-engineered NPU register specs):
+  FP16:  16 kernels × 32 channels per tile (1024 bytes)
+  INT8:  32 kernels × 32 channels per tile (1024 bytes)
 """
 
-import os
 import numpy as np
-import sys
-
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.compute import pack_weights_fp16, pack_weights_int8, pack_conv2d_weights_mode6_fp16
 
 from ..backend.alignment import align_up
 
+
+# ---------------------------------------------------------------------------
+# Weight index / tiling — local reimplementations
+# ---------------------------------------------------------------------------
+
+def pack_weights_fp16(buf, src_fp16, K, N):
+    """Pack FP16 matmul weights [K, N] into NPU tiled layout.
+
+    Tile: 16 kernels × 32 channels.  K aligned to 32, N aligned to 16.
+    Layout: [N_al/16, K_al/32, 16, 32] in row-major order.
+    """
+    K_al = align_up(K, 32)
+    N_al = align_up(N, 16)
+    dst = buf.as_np(np.float16, count=K_al * N_al)
+    dst[:] = 0
+
+    padded = np.zeros((K_al, N_al), dtype=np.float16)
+    padded[:K, :N] = src_fp16.reshape(K, N)
+    # [K_al/32, 32, N_al/16, 16] → transpose(2,0,3,1) → [N_al/16, K_al/32, 16, 32]
+    tiled = padded.reshape(K_al // 32, 32, N_al // 16, 16).transpose(2, 0, 3, 1)
+    dst[:tiled.size] = tiled.ravel()
+
+
+def pack_weights_int8(buf, src_int8, K, N):
+    """Pack INT8 matmul weights [K, N] into NPU tiled layout.
+
+    Tile: 32 kernels × 32 channels.  K aligned to 64, N aligned to 32.
+    Layout: [N_al/32, K_al/32, 32, 32] in row-major order.
+    """
+    K_al = align_up(K, 64)
+    N_al = align_up(N, 32)
+    dst = buf.as_np(np.int8, count=K_al * N_al)
+    dst[:] = 0
+
+    padded = np.zeros((K_al, N_al), dtype=np.int8)
+    padded[:K, :N] = src_int8.reshape(K, N)
+    # [K_al/32, 32, N_al/32, 32] → transpose(2,0,3,1) → [N_al/32, K_al/32, 32, 32]
+    tiled = padded.reshape(K_al // 32, 32, N_al // 32, 32).transpose(2, 0, 3, 1)
+    dst[:tiled.size] = tiled.ravel()
+
+
+def pack_conv2d_weights_mode6_fp16(buf, src_fp16, C_in, kH, kW, N):
+    """Pack FP16 conv2d weights [N, C_in, kH, kW] into mode 6 layout.
+
+    Mode 6 layout: [kpos, N_al, C_al8] where kpos = kh * kW + kw.
+    C_in aligned to 8, N aligned to 16.
+    """
+    C_al = align_up(C_in, 8)
+    N_al = align_up(N, 16)
+    total = kH * kW * N_al * C_al
+
+    dst = buf.as_np(np.float16, count=total)
+    dst[:] = 0
+
+    src = np.asarray(src_fp16, dtype=np.float16).reshape(N, C_in, kH, kW)
+    # src[n, c, kh, kw] → transpose to [kH*kW, N, C_in] → pad → flatten
+    src_transposed = src.reshape(N, C_in, kH * kW).transpose(2, 0, 1)
+    padded = np.zeros((kH * kW, N_al, C_al), dtype=np.float16)
+    padded[:, :N, :C_in] = src_transposed
+    dst[:total] = padded.ravel()
+
+
+# ---------------------------------------------------------------------------
+# High-level packing API
+# ---------------------------------------------------------------------------
 
 def pack_conv2d_weights(buf, wdata_fp16: np.ndarray, meta: tuple) -> str:
     """Pack conv2d weight tensor into *buf* using the correct layout.

@@ -6,26 +6,14 @@ metadata, and build execution segments.  They are pure computation that
 reads from the ExecPlan and writes into pre-allocated buffers.
 """
 
-import os
 import numpy as np
-import sys
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
 
 # Weight packing
 from .weight_pack import pack_weight
 from .scatter_gather import scatter_conv2d_feature
-
-# Scatter helpers
-try:
-    from .npu_transpose import scatter_feature_neon
-    _HAS_NEON = True
-except (ImportError, OSError):
-    _HAS_NEON = False
-
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.compute import _scatter_to_feature
-
+from .npu_transpose import scatter_feature_neon
 from .cpu_ops import CPU_OPS
 
 
@@ -102,8 +90,8 @@ def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
 class _BufferView:
     """Lightweight view into a sub-region of a Buffer's mmap.
 
-    Implements the ``as_np()`` interface expected by rknpu-py layout
-    functions (pack_weights_fp16, _scatter_to_feature).
+    Implements the ``as_np()`` interface expected by weight packing
+    functions (pack_weights_fp16, etc.).
     """
     __slots__ = ('_mmap', '_offset', 'size')
 
@@ -242,11 +230,8 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
             Mp_fw = _pad_m(M_fw)
             G_fw = K_al_fw // 8
             buf = tensor_np_fn(wname, np.float16)
-            if _HAS_NEON:
-                result = scatter_feature_neon(wdata_fp16, M_fw, K_fw, G_fw, Mp_fw)
-                np.copyto(buf[:result.size], result)
-            else:
-                _scatter_to_feature(buf, wdata_fp16, M_fw, K_fw, K_al_fw, Mp_fw, 8)
+            result = scatter_feature_neon(wdata_fp16, M_fw, K_fw, G_fw, Mp_fw)
+            np.copyto(buf[:result.size], result)
             trace_fn('PACK', f"'{wname}'  feature weight {M_fw}x{K_fw}")
             continue
 

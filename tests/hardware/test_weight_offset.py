@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Create minimal test case to understand N-tiling weight offset."""
 
-import os
 import numpy as np
+
+def weight_index_fp16(C, k, c):
+    """Return flat element index for kernel *k*, channel *c* in FP16 weight layout.
+
+    Tiles of 16 kernels x 32 channels.  *k* and *c* are 1-based.
+    *C* is the total (aligned) channel count.
+    """
+    kpg = (k - 1) // 16
+    cpg = (c - 1) // 32
+    base = (cpg * 32) * 16 + kpg * 16 * C
+    return base + (c - 1) % 32 + ((k - 1) % 16) * 32
+
 
 def test_weight_index_calculation():
     """Test weight_index calculation for different scenarios."""
-    import sys
-    sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-    from rknpu.layout import weight_index_fp16
 
     print("=== Weight Index Calculation Tests ===\n")
 

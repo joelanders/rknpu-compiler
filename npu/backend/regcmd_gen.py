@@ -6,7 +6,6 @@ Implementation details are in _cna_regcfg.py (field computation)
 and _dpu_regcfg.py (register encoding).
 """
 
-import os
 from dataclasses import dataclass
 import numpy as np
 from typing import TYPE_CHECKING
@@ -323,6 +322,134 @@ from .tiling import compute_m_tile, compute_n_tile  # noqa: F401
 
 
 # =============================================================================
+# LUT Execute (DPU+DPU_RDMA activation via lookup table)
+# =============================================================================
+
+_REGCMD_COUNT_LUT_EXECUTE = 73   # 69 data + 4 PC tail (differs from REGCMD_COUNT_EW=74 for Add/Mul)
+_REGCFG_AMOUNT_LUT_EXECUTE = 69  # data commands in LUT execute
+
+
+def _gen_lut_execute(ops, cube_w, cube_h, cube_c,
+                     src_dma, dst_dma, surf_stride,
+                     bn_mul_cfg=0x6D4C0000,
+                     ew_cfg=0x00000302,
+                     out_cvt_offset=0x00000001,
+                     out_cvt_scale=0x00010001,
+                     out_cvt_shift=0x0000F000,
+                     lut_le_slope_scale=0,
+                     lut_le_slope_shift=0,
+                     lut_lo_slope_scale=0,
+                     lut_lo_slope_shift=0):
+    """Generate 73 register commands for DPU+DPU_RDMA LUT activation.
+
+    Applies the previously uploaded LUT to the input data.  The BN stage
+    pre-scales inputs to map the activation domain to the LUT index range,
+    the EW stage performs the LUT lookup, and the output conversion produces
+    the final FP16 result.
+
+    Must be submitted after a LUT upload task.
+    """
+    i = 0
+
+    # ---- S_POINTERs ----
+    ops[i] = npuop(OP_REG_DPU, 0x0E, DPU_S_POINTER); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x0E, DPU_RDMA_S_POINTER); i += 1
+
+    # ---- DPU configuration ----
+    ops[i] = npuop(OP_REG_DPU, 0x000001E5, DPU_FEATURE_MODE_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x48000002, DPU_DATA_FORMAT); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_OFFSET_PEND); i += 1
+    ops[i] = npuop(OP_REG_DPU, dst_dma & 0xFFFFFFFF, DPU_DST_BASE_ADD); i += 1
+    ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_DST_SURF_STRIDE); i += 1
+
+    # Cube dimensions (0-based)
+    ops[i] = npuop(OP_REG_DPU, cube_w & 0x1FFF, DPU_DATA_CUBE_WIDTH); i += 1
+    ops[i] = npuop(OP_REG_DPU, cube_h & 0x1FFF, DPU_DATA_CUBE_HEIGHT); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_DATA_CUBE_NOTCH); i += 1
+    cube_channel = ((cube_c & 0x1FFF) << 16) | (cube_c & 0x1FFF)
+    ops[i] = npuop(OP_REG_DPU, cube_channel, DPU_DATA_CUBE_CHANNEL); i += 1
+
+    # BS -- bypassed
+    ops[i] = npuop(OP_REG_DPU, 0x53, DPU_BS_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_ALU_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_MUL_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_RELUX_CMP); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x02, DPU_BS_OW_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_OW_OP); i += 1
+
+    # WDMA size
+    ops[i] = npuop(OP_REG_DPU, cube_c & 0xFFFF, DPU_WDMA_SIZE_0); i += 1
+    wdma_1 = ((cube_h & 0x1FFF) << 16) | (cube_w & 0x1FFF)
+    ops[i] = npuop(OP_REG_DPU, wdma_1, DPU_WDMA_SIZE_1); i += 1
+
+    # BN -- ACTIVE (pre-scaling for LUT input mapping)
+    ops[i] = npuop(OP_REG_DPU, 0x00020040, DPU_BN_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x80000000, DPU_BN_ALU_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, bn_mul_cfg, DPU_BN_MUL_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_BN_RELUX_CMP); i += 1
+
+    # EW -- LUT mode active
+    ops[i] = npuop(OP_REG_DPU, ew_cfg, DPU_EW_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, 1, DPU_EW_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_EW_RELUX_CMP); i += 1
+
+    # Output conversion
+    ops[i] = npuop(OP_REG_DPU, out_cvt_offset, DPU_OUT_CVT_OFFSET); i += 1
+    ops[i] = npuop(OP_REG_DPU, out_cvt_scale, DPU_OUT_CVT_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, out_cvt_shift, DPU_OUT_CVT_SHIFT); i += 1
+
+    # EW operand values (all zero)
+    for reg in range(DPU_EW_OP_VALUE_0, DPU_EW_OP_VALUE_7 + 4, 4):
+        ops[i] = npuop(OP_REG_DPU, 0, reg); i += 1
+
+    # Surface address
+    ops[i] = npuop(OP_REG_DPU, surf_stride & 0xFFFFFFFF, DPU_SURFACE_ADD); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_40C4); i += 1
+
+    # LUT configuration
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_ACCESS_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_ACCESS_DATA); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x00000068, DPU_LUT_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x00050500, DPU_LUT_INFO); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0xFFFFC000, DPU_LUT_LE_START); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LE_END); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0, DPU_LUT_LO_START); i += 1
+    ops[i] = npuop(OP_REG_DPU, 0x00004000, DPU_LUT_LO_END); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_le_slope_scale, DPU_LUT_LE_SLOPE_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_le_slope_shift, DPU_LUT_LE_SLOPE_SHIFT); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_lo_slope_scale, DPU_LUT_LO_SLOPE_SCALE); i += 1
+    ops[i] = npuop(OP_REG_DPU, lut_lo_slope_shift, DPU_LUT_LO_SLOPE_SHIFT); i += 1
+
+    # ---- DPU_RDMA (single operand) ----
+    ops[i] = npuop(OP_REG_DPU_RDMA, cube_w & 0x1FFF, DPU_RDMA_500C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, cube_h & 0x1FFF, DPU_RDMA_5010); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, cube_c & 0x1FFF, DPU_RDMA_5014); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, src_dma & 0xFFFFFFFF, DPU_RDMA_SRC_A_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_501C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5020); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5028); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_502C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01, DPU_RDMA_5034); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SRC_ADDR); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_EW_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x17849, DPU_RDMA_LINE_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_SURF_STRIDE); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_504C); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_5064); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0x01010101, DPU_RDMA_BURST_CFG); i += 1
+    ops[i] = npuop(OP_REG_DPU_RDMA, 0, DPU_RDMA_506C); i += 1
+
+    # ---- PC control tail ----
+    ops[i] = npuop(OP_REG_PC, 0, PC_BASE_ADDRESS); i += 1
+    ops[i] = npuop(OP_REG_PC, _REGCFG_AMOUNT_LUT_EXECUTE, PC_REGISTER_AMOUNTS); i += 1
+    ops[i] = npuop(OP_40, 0, 0); i += 1
+    ops[i] = npuop(OP_ENABLE, TASK_EW_ENABLE_MASK, PC_OPERATION_ENABLE); i += 1
+
+    assert i == _REGCMD_COUNT_LUT_EXECUTE, f"Expected {_REGCMD_COUNT_LUT_EXECUTE} commands, wrote {i}"
+
+
+# =============================================================================
 # RegCmdGenerator
 # =============================================================================
 
@@ -492,19 +619,19 @@ class RegCmdGenerator:
         K_aligned = align_up(task.K, pc.k_align)
         N_aligned = align_up(N_actual, pc.n_align)
 
-        # For N-tiling, add weight offset to read correct slice of weight matrix
+        # For N-tiling, add weight offset to read correct slice of weight matrix.
+        # Weight layout: tiles of (k_tile kernels × 32 channels).
+        #   FP16: k_tile=16, elem_size=2   INT8: k_tile=32, elem_size=1
+        # Offset formula (c=0, k=n_offset):
+        #   idx = (n_offset // k_tile) * k_tile * K_aligned + (n_offset % k_tile) * 32
         if task.is_ntile and task.n_offset > 0:
-            import sys
-            sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-
+            n_off = task.n_offset
             if task.precision == "int8":
-                from rknpu.layout import weight_index_int8
-                weight_offset_idx = weight_index_int8(K_aligned, task.n_offset + 1, 1)
-                weights_dma = weights_dma + weight_offset_idx * 1  # 1 byte per INT8
+                weight_offset_idx = (n_off // 32) * 32 * K_aligned + (n_off % 32) * 32
+                weights_dma += weight_offset_idx  # 1 byte per INT8
             else:
-                from rknpu.layout import weight_index_fp16
-                weight_offset_idx = weight_index_fp16(K_aligned, task.n_offset + 1, 1)
-                weights_dma = weights_dma + weight_offset_idx * 2  # 2 bytes per FP16
+                weight_offset_idx = (n_off // 16) * 16 * K_aligned + (n_off % 16) * 32
+                weights_dma += weight_offset_idx * 2  # 2 bytes per FP16
 
         # M-tiling: pass m_offset and M_full so fill_matmul_descriptors can
         # offset DMA addresses and use the full tensor's surf_stride.
@@ -811,9 +938,7 @@ class RegCmdGenerator:
         """
         activation = getattr(abstract_task, 'activation', 'sigmoid')
         if activation == 'sigmoid':
-            import sys
-            sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-            from rknpu.lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
+            from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
             le_table, lo_table = SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
         elif activation == 'rsqrt':
             from .lut_tables import RSQRT_LE_TABLE, RSQRT_LO_TABLE
@@ -943,7 +1068,7 @@ class RegCmdGenerator:
     # =================================================================
 
     def generate_sigmoid(self, abstract_task, input_handle, output_handle):
-        """Generate sigmoid LUT execute task using reference gen_lut_execute.
+        """Generate sigmoid LUT execute task (73 regcmds).
 
         Applies the previously uploaded sigmoid LUT to the input tensor.
         Must be submitted AFTER the LUT upload task.
@@ -953,10 +1078,6 @@ class RegCmdGenerator:
         abstract_task : AbstractSigmoidTask
         input_handle, output_handle : TensorHandle
         """
-        import sys
-        sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-        from rknpu.regcmd import gen_lut_execute, REGCMD_COUNT_EW as REF_REGCMD_COUNT_EW
-
         C = abstract_task.C
         H = abstract_task.H
         W = abstract_task.W
@@ -979,9 +1100,8 @@ class RegCmdGenerator:
             cube_c = C_al - 1
             surf_stride = M_pad * C2 * 2
 
-        # Use reference gen_lut_execute directly (73 regcmds)
-        ops = np.zeros(REF_REGCMD_COUNT_EW, dtype=np.uint64)
-        gen_lut_execute(
+        ops = np.zeros(_REGCMD_COUNT_LUT_EXECUTE, dtype=np.uint64)
+        _gen_lut_execute(
             ops,
             cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
             src_dma=src_dma, dst_dma=dst_dma,
@@ -991,7 +1111,7 @@ class RegCmdGenerator:
             lut_le_slope_scale=0x5A43,  # sigmoid LE slope
             lut_le_slope_shift=0x16,    # sigmoid LE slope shift
         )
-        regcmds = _numpy_to_regcmds(ops, REF_REGCMD_COUNT_EW)
+        regcmds = _numpy_to_regcmds(ops, _REGCMD_COUNT_LUT_EXECUTE)
         return Task(
             regcmds=regcmds,
             enable_mask=TASK_EW_ENABLE_MASK,
@@ -1004,7 +1124,7 @@ class RegCmdGenerator:
     # =================================================================
 
     def generate_rsqrt(self, abstract_task, input_handle, output_handle):
-        """Generate rsqrt LUT execute task using reference gen_lut_execute.
+        """Generate rsqrt LUT execute task (73 regcmds).
 
         Applies the previously uploaded rsqrt LUT to the input tensor.
         Must be submitted AFTER the rsqrt LUT upload task.
@@ -1014,10 +1134,6 @@ class RegCmdGenerator:
         abstract_task : AbstractRsqrtTask
         input_handle, output_handle : TensorHandle
         """
-        import sys
-        sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-        from rknpu.regcmd import gen_lut_execute, REGCMD_COUNT_EW as REF_REGCMD_COUNT_EW
-
         C = abstract_task.C
         H = abstract_task.H
         W = abstract_task.W
@@ -1040,12 +1156,11 @@ class RegCmdGenerator:
             cube_c = C_al - 1
             surf_stride = M_pad * C2 * 2
 
-        # Use reference gen_lut_execute with rsqrt-specific parameters:
         # bn_mul_cfg = 0x70000000 (prescale=8192.0, FP16 0x7000 in upper 16 bits)
         # ew_cfg = 0x300 (LUT mode, same as sigmoid)
         # All slope params = 0 (saturate at LUT edges)
-        ops = np.zeros(REF_REGCMD_COUNT_EW, dtype=np.uint64)
-        gen_lut_execute(
+        ops = np.zeros(_REGCMD_COUNT_LUT_EXECUTE, dtype=np.uint64)
+        _gen_lut_execute(
             ops,
             cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
             src_dma=src_dma, dst_dma=dst_dma,
@@ -1057,7 +1172,7 @@ class RegCmdGenerator:
             lut_lo_slope_scale=0,       # saturate at LO edge
             lut_lo_slope_shift=0,
         )
-        regcmds = _numpy_to_regcmds(ops, REF_REGCMD_COUNT_EW)
+        regcmds = _numpy_to_regcmds(ops, _REGCMD_COUNT_LUT_EXECUTE)
         return Task(
             regcmds=regcmds,
             enable_mask=TASK_EW_ENABLE_MASK,

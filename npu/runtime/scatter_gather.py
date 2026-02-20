@@ -5,29 +5,46 @@ All functions operate on flat numpy arrays (FP16 for scatter, FP16/FP32 for
 gather).  Callers obtain the array from either a DMA ``Buffer`` (executor)
 or a ``_BufferView`` / ``np.frombuffer`` (compiled model).
 
-Three implementations are provided (fastest first):
-- NEON fast path: C extension with ARM SIMD (7-9x faster than numpy)
-- Numpy fast path: reshape + transpose (no fancy indexing)
-- Fallback: feature_index fancy indexing (for edge cases)
+Two implementations are provided:
+- NEON fast path: C extension with ARM SIMD (7-9x faster for FP16)
+- Numpy fast path: reshape + transpose (for INT8/INT32 and conv2d residual)
 """
 
-import os
 import numpy as np
-import sys
 
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.layout import feature_index
+from .npu_transpose import (
+    gather_spatial_neon, scatter_spatial_neon, gather_conv_output_neon,
+    scatter_feature_neon)
 
-C2 = 8  # FP16 channel group size (used by all scatter/gather functions)
 
-# Try to load NEON C extension
-try:
-    from .npu_transpose import (
-        gather_spatial_neon, scatter_spatial_neon, gather_conv_output_neon,
-        scatter_feature_neon)
-    _HAS_NEON = True
-except (ImportError, OSError):
-    _HAS_NEON = False
+# ---------------------------------------------------------------------------
+# Generic scatter/gather (numpy, any C2 / dtype)
+# ---------------------------------------------------------------------------
+
+def scatter_feature(buf_np, src, M, K, K_al, Mp, C2):
+    """Scatter [M, K] into tiled [K_al/C2, Mp, C2] layout (any dtype/C2).
+
+    Used for INT8 inputs (C2=16) and other non-FP16 scatter cases.
+    For FP16, prefer scatter_feature_neon which is 7-9x faster.
+    """
+    buf_np[:] = 0
+    padded = np.zeros((Mp, K_al), dtype=src.dtype)
+    padded[:M, :K] = src.reshape(M, K)
+    G = K_al // C2
+    tiled = padded.reshape(Mp, G, C2).transpose(1, 0, 2)
+    buf_np[:tiled.size] = np.ascontiguousarray(tiled).ravel()
+
+
+def gather_feature(src, M, N, N_al, Mp, C2):
+    """Gather tiled [N_al/C2, Mp, C2] → [M, N] (any dtype/C2).
+
+    Used for INT32 outputs (C2=4) and other non-FP16 gather cases.
+    For FP16, prefer gather_conv_output_neon which is 7-9x faster.
+    """
+    G = N_al // C2
+    tiled = src[:G * Mp * C2].reshape(G, Mp, C2)
+    linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(Mp, N_al)
+    return linear[:M, :N].copy()
 
 
 # ---------------------------------------------------------------------------
@@ -40,14 +57,15 @@ def scatter_conv2d_feature(buf_np, data_fp16, C, H, W, C_al):
     Each 8-channel surface holds S = pad_m(H*W) positions, matching the
     layout conv outputs are written in (see AbstractConv2DTask).
     """
-    M = H * W
-    S = ((M + 3) // 4) * 4 if M > 1 else M
+    from ..backend.alignment import pad_m
     G = C_al // 8
-    full = np.zeros((M, C_al), dtype=np.float16)
-    full[:, :C] = data_fp16.reshape(M, C)
-    padded = np.zeros((G, S, 8), dtype=np.float16)
-    padded[:, :M, :] = full.reshape(M, G, 8).transpose(1, 0, 2)
-    np.copyto(buf_np[:padded.size], padded.ravel())
+    result = scatter_spatial_neon(data_fp16.reshape(H, W, C), C, H, W, G)
+    S = pad_m(H * W)
+    if S != H * W:
+        padded = np.zeros((G, S, 8), dtype=np.float16)
+        padded[:, :H * W, :] = result.reshape(G, H * W, 8)
+        result = padded.ravel()
+    np.copyto(buf_np[:result.size], result)
 
 
 def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
@@ -67,16 +85,9 @@ def scatter_conv2d_residual(buf_np, data_fp16, N, H_out, W_out, N_al, M_pad):
 
 def scatter_elementwise(buf_np, data_fp16, H, C, C_al, Mp):
     """Scatter [H, C] FP16 data into NPU matmul-style [C_al/8, Mp, 1, 8] layout."""
-    if _HAS_NEON:
-        G = C_al // 8
-        result = scatter_feature_neon(data_fp16, H, C, G, Mp)
-        np.copyto(buf_np[:result.size], result)
-        return
-
-    padded = np.zeros((Mp, C_al), dtype=np.float16)
-    padded[:H, :C] = data_fp16.reshape(H, C)
-    tiled = padded.reshape(Mp, C_al // 8, 8).transpose(1, 0, 2)
-    np.copyto(buf_np[:tiled.size], np.ascontiguousarray(tiled).ravel())
+    G = C_al // 8
+    result = scatter_feature_neon(data_fp16, H, C, G, Mp)
+    np.copyto(buf_np[:result.size], result)
 
 
 # ---------------------------------------------------------------------------
@@ -87,37 +98,22 @@ def gather_conv2d_output(npu_data, N, H_out, W_out, N_al, M_pad):
     """Gather NPU feature layout [N_al/8, M_pad, 1, 8] into [H_out, W_out, N] FP16."""
     M = H_out * W_out
     G = N_al // 8
-    if _HAS_NEON:
-        flat = gather_conv_output_neon(npu_data, G, M, N, M_pad)
-        return flat.reshape(H_out, W_out, N)
-
-    tiled = npu_data[:G * M_pad * 8].reshape(G, M_pad, 8)
-    linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(M_pad, N_al)
-    return linear[:M, :N].reshape(H_out, W_out, N).copy()
+    flat = gather_conv_output_neon(npu_data, G, M, N, M_pad)
+    return flat.reshape(H_out, W_out, N)
 
 
 def gather_pool_output(npu_data, C, H_out, W_out, C_al):
     """Gather NPU spatial [C_al/8, H_out, W_out, 8] layout into [H_out, W_out, C] FP16."""
     G = C_al // 8
-    if _HAS_NEON:
-        full = gather_spatial_neon(npu_data, G, H_out, W_out)
-        return full[:, :, :C].copy() if C < C_al else full
-
-    tiled = npu_data[:G * H_out * W_out * 8].reshape(G, H_out, W_out, 8)
-    linear = np.ascontiguousarray(tiled.transpose(1, 2, 0, 3)).reshape(H_out, W_out, C_al)
-    return linear[:, :, :C].copy()
+    full = gather_spatial_neon(npu_data, G, H_out, W_out)
+    return full[:, :, :C].copy() if C < C_al else full
 
 
 def gather_elementwise(npu_data, H, C, C_al, Mp):
     """Gather NPU matmul-style [C_al/8, Mp, 1, 8] layout into [H, C] float32."""
     G = C_al // 8
-    if _HAS_NEON:
-        flat = gather_conv_output_neon(npu_data, G, H, C, Mp)
-        return flat.astype(np.float32)
-
-    tiled = npu_data[:G * Mp * 8].reshape(G, Mp, 8)
-    linear = np.ascontiguousarray(tiled.transpose(1, 0, 2)).reshape(Mp, C_al)
-    return linear[:H, :C].astype(np.float32)
+    flat = gather_conv_output_neon(npu_data, G, H, C, Mp)
+    return flat.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

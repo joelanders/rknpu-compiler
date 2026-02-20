@@ -9,7 +9,6 @@ new activations, zeros outputs, syncs, submits, and gathers.
 import ctypes
 import os
 import struct
-import sys
 import time
 
 import numpy as np
@@ -20,19 +19,11 @@ from ..lowering.lower import LoweringPass
 from ..backend.allocator import Allocator
 from ..backend.regcmd_gen import RegCmdGenerator
 
-# NEON-accelerated scatter/gather (preferred) with rknpu-py fallback
 from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
                              scatter_elementwise, gather_conv2d_output,
-                             gather_pool_output, gather_elementwise)
-try:
-    from .npu_transpose import scatter_feature_neon, gather_conv_output_neon
-    _HAS_NEON = True
-except (ImportError, OSError):
-    _HAS_NEON = False
-
-# rknpu-py fallback for non-NEON paths
-sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-from rknpu.compute import _scatter_to_feature, _gather_from_feature
+                             gather_pool_output, gather_elementwise,
+                             scatter_feature, gather_feature)
+from .npu_transpose import scatter_feature_neon, gather_conv_output_neon
 from .cpu_ops import CPU_OPS
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
@@ -401,7 +392,7 @@ class CompiledModel:
                 data_int8 = data.astype(np.int8) if data.dtype != np.int8 else data
                 _, M, K, K_al, Mp = meta
                 buf_view = self._tensor_np(name, np.int8)
-                _scatter_to_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
+                scatter_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
             else:
                 data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
                 if meta[0] == 'conv2d_residual':
@@ -415,12 +406,9 @@ class CompiledModel:
                 elif meta[0] == 'matmul':
                     _, M, K, K_al, Mp = meta
                     buf_view = self._tensor_np(name, np.float16)
-                    if _HAS_NEON:
-                        G = K_al // 8
-                        result = scatter_feature_neon(data_fp16, M, K, G, Mp)
-                        np.copyto(buf_view[:result.size], result)
-                    else:
-                        _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+                    G = K_al // 8
+                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                    np.copyto(buf_view[:result.size], result)
 
         # 2. Sync input regions to device (per-region, inputs are scattered).
         # Weights are synced once at compile time and don't change.
@@ -535,7 +523,7 @@ class CompiledModel:
             data_int8 = data.astype(np.int8) if data.dtype != np.int8 else data
             _, M, K, K_al, Mp = meta
             buf_view = self._tensor_np(name, np.int8)
-            _scatter_to_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
+            scatter_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
         else:
             data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
             buf_view = self._tensor_np(name, np.float16)
@@ -547,12 +535,9 @@ class CompiledModel:
                 scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
             elif meta[0] == 'matmul':
                 _, M, K, K_al, Mp = meta
-                if _HAS_NEON:
-                    G = K_al // 8
-                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
-                    np.copyto(buf_view[:result.size], result)
-                else:
-                    _scatter_to_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+                G = K_al // 8
+                result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                np.copyto(buf_view[:result.size], result)
 
         # Sync this input region to device
         for off, sz in self._input_sync_regions:
@@ -640,15 +625,11 @@ class CompiledModel:
             _, M, N, N_al, Mp, C2 = meta
             if C2 == 4:  # INT32 output from INT8 matmul
                 out = self._tensor_np(name, np.int32)
-                gathered = _gather_from_feature(out, M, N, N_al, Mp, 4)
-                return gathered.astype(np.float32)
+                return gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
             else:
                 out = self._tensor_np(name, np.float16)
-                if _HAS_NEON:
-                    G = N_al // 8
-                    return gather_conv_output_neon(out, G, M, N, Mp)
-                else:
-                    return _gather_from_feature(out, M, N, N_al, Mp, C2)
+                G = N_al // 8
+                return gather_conv_output_neon(out, G, M, N, Mp)
 
     # ------------------------------------------------------------------
     # Gather / scatter helpers
@@ -691,15 +672,11 @@ class CompiledModel:
                 _, M, N, N_al, Mp, C2 = meta
                 if C2 == 4:  # INT32 output from INT8 matmul
                     out = self._tensor_np(name, np.int32)
-                    gathered = _gather_from_feature(out, M, N, N_al, Mp, 4)
-                    outputs[name] = gathered.astype(np.float32)
+                    outputs[name] = gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
                 else:
                     out = self._tensor_np(name, np.float16)
-                    if _HAS_NEON:
-                        G = N_al // 8
-                        outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
-                    else:
-                        outputs[name] = _gather_from_feature(out, M, N, N_al, Mp, C2)
+                    G = N_al // 8
+                    outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
 
     def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
         """Gather inputs for a CPU task from DMA buffer or outputs dict."""
@@ -723,11 +700,8 @@ class CompiledModel:
                     elif meta[0] == 'matmul':
                         _, M, N, N_al, Mp, C2 = meta
                         out_data = self._tensor_np(inp_name, np.float16)
-                        if _HAS_NEON:
-                            G = N_al // 8
-                            arr = gather_conv_output_neon(out_data, G, M, N, Mp)
-                        else:
-                            arr = _gather_from_feature(out_data, M, N, N_al, Mp, C2)
+                        G = N_al // 8
+                        arr = gather_conv_output_neon(out_data, G, M, N, Mp)
                     else:
                         arr = npu_data.astype(np.float32)
                     cpu_inputs.append(arr)
@@ -760,12 +734,9 @@ class CompiledModel:
                     buf = self._tensor_np(out_name, np.float16)
                     if meta[0] == 'matmul':
                         _, M, K, K_al, Mp = meta
-                        if _HAS_NEON:
-                            G = K_al // 8
-                            result_neon = scatter_feature_neon(result_fp16, M, K, G, Mp)
-                            np.copyto(buf[:result_neon.size], result_neon)
-                        else:
-                            _scatter_to_feature(buf, result_fp16, M, K, K_al, Mp, 8)
+                        G = K_al // 8
+                        result_neon = scatter_feature_neon(result_fp16, M, K, G, Mp)
+                        np.copyto(buf[:result_neon.size], result_neon)
                 else:
                     # Fallback: flat FP16 write (for graph outputs or CPU-to-CPU)
                     buf = self._tensor_np(out_name, np.float16)
@@ -784,7 +755,7 @@ class CompiledModel:
                              count=count, offset=offset)
 
     def _tensor_buf_view(self, name):
-        """Return a _BufferView (has .as_np()) for rknpu-py functions."""
+        """Return a _BufferView (has .as_np()) for weight packing functions."""
         offset = self.tensor_offsets[name]
         size = self.tensor_sizes[name]
         return _BufferView(self.mem._mmap, offset, size)

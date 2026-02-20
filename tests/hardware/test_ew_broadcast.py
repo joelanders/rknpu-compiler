@@ -15,7 +15,6 @@ If it fails: Use physical tiling fallback (NEON memcpy).
 Usage:
     python3 tests/hardware/test_ew_broadcast.py
 """
-import os
 import sys
 import numpy as np
 
@@ -50,14 +49,7 @@ from npu.backend._dpu_regcfg import (
 from npu.runtime.device import Device
 from npu.hardware import RegCmd, Task, BlockType, pack_regcmds, PC_REGISTER_AMOUNTS, PC_OPERATION_ENABLE, PC_BASE_ADDRESS
 
-# NEON scatter/gather
-try:
-    from npu.runtime.npu_transpose import scatter_feature_neon, gather_conv_output_neon
-    _HAS_NEON = True
-except (ImportError, OSError):
-    _HAS_NEON = False
-    sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
-    from rknpu.compute import _scatter_to_feature, _gather_from_feature
+from npu.runtime.npu_transpose import scatter_feature_neon, gather_conv_output_neon
 
 
 def gen_ew_broadcast(ops, op, cube_w, cube_h, cube_c,
@@ -142,21 +134,13 @@ def gen_ew_broadcast(ops, op, cube_w, cube_h, cube_c,
 def scatter_feature(data_fp16, M, K, K_al, Mp):
     """Scatter [M, K] FP16 data into NPU [G, Mp, 8] layout."""
     G = K_al // 8
-    if _HAS_NEON:
-        return scatter_feature_neon(data_fp16, M, K, G, Mp)
-    else:
-        buf = np.zeros(G * Mp * 8, dtype=np.float16)
-        _scatter_to_feature(buf, data_fp16, M, K, K_al, Mp, 8)
-        return buf
+    return scatter_feature_neon(data_fp16, M, K, G, Mp)
 
 
 def gather_feature(npu_data, M, N, N_al, Mp):
     """Gather NPU [G, Mp, 8] layout back to [M, N]."""
     G = N_al // 8
-    if _HAS_NEON:
-        return gather_conv_output_neon(npu_data, G, M, N, Mp)
-    else:
-        return _gather_from_feature(npu_data, M, N, N_al, Mp, 8)
+    return gather_conv_output_neon(npu_data, G, M, N, Mp)
 
 
 def test_ew_broadcast(M=16, C=128):

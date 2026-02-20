@@ -4,13 +4,15 @@
 Runs the full SmolLM2-1.7B decoder (24 layers) using our NPU compiler
 with real weights loaded from HuggingFace safetensors.
 
-NPU handles: all 7 matmul projections, SiLU, elementwise ops.
-CPU handles: RMSNorm (FP32), attention, RoPE, embedding, lm_head.
+NPU handles: RMSNorm (rsqrt LUT), all 7 matmul projections, SiLU,
+             SkipRMSNorm, elementwise ops — the ENTIRE layer on NPU.
+CPU handles: attention, RoPE, embedding, lm_head, final norm.
 
-Each decoder layer = 3 NPU submissions:
-  Graph A: Q/K/V matmuls (multi-core)
-  Graph B: O matmul (multi-core)
-  Graph C: gate/up + SiLU + mul + down + residual_add (single-core, has SiLU LUT)
+Each decoder layer = 1 CompiledModel, 2 execute() calls:
+  1st execute: x valid → RMSNorm+QKV correct (h_attn garbage → rest garbage)
+  2nd execute: h_attn valid → O+SkipRMSNorm+MLP correct → x_out correct
+
+Result: 24 CompiledModels, 48 execute() calls/token.
 
 Usage:
     python3 tests/hardware/run_smolvlm2_npu.py
@@ -133,118 +135,95 @@ def _cpu_attention(q, k_cache, v_cache):
 # NPU Graph builders
 # ══════════════════════════════════════════════════════════════════════════════
 
-def build_qkv_graph(hidden):
-    """Graph A: Q/K/V matmuls only (RMSNorm done on CPU).
+def build_decoder_layer_graph(hidden, mlp_dim):
+    """Single graph for an entire decoder layer (all ops on NPU).
 
-    Inputs:  h [1, hidden] (already normalized)
-    Outputs: q, k, v [1, hidden]
+    RMSNorm → QKV → [break for CPU attention] → O → SkipRMSNorm →
+    gate/up → SiLU → mul → down → residual_add.
+
+    Activation inputs: x [1, hidden], h_attn [1, hidden]
+    Weight inputs: rms1_w, W_q, W_k, W_v, W_o, rms2_w, W_gate, W_up, W_down
+    Outputs: q, k, v [1, hidden], x_out [1, hidden]
+
+    Double-execution protocol:
+      1st execute(): x valid → RMSNorm+QKV correct. h_attn garbage → rest garbage.
+      2nd execute(): h_attn valid → O+SkipRMSNorm+MLP → x_out correct.
     """
     from npu.ir.tensors import Tensor
     from npu.ir.graph import OpGraph
-    from npu.ir import MatmulOp
+    from npu.ir import (RMSNormOp, SkipRMSNormOp, MatmulOp, SiLUOp,
+                         ElementwiseOp)
 
     t = lambda name, shape: Tensor(name, shape, "float16")
 
-    t_h  = t("h",   (1, hidden))
-    t_Wq = t("W_q", (hidden, hidden))
-    t_Wk = t("W_k", (hidden, hidden))
-    t_Wv = t("W_v", (hidden, hidden))
-    t_q  = t("q",   (1, hidden))
-    t_k  = t("k",   (1, hidden))
-    t_v  = t("v",   (1, hidden))
+    # ── Activation inputs ──
+    t_x      = t("x",      (1, hidden))
+    t_h_attn = t("h_attn", (1, hidden))
 
-    g = OpGraph()
-    for tensor in [t_h, t_Wq, t_Wk, t_Wv]:
-        g.add_tensor(tensor)
+    # ── Weight inputs ──
+    t_rms1_w = t("rms1_w", (hidden,))
+    t_Wq     = t("W_q",    (hidden, hidden))
+    t_Wk     = t("W_k",    (hidden, hidden))
+    t_Wv     = t("W_v",    (hidden, hidden))
+    t_Wo     = t("W_o",    (hidden, hidden))
+    t_rms2_w = t("rms2_w", (hidden,))
+    t_Wgate  = t("W_gate", (hidden, mlp_dim))
+    t_Wup    = t("W_up",   (hidden, mlp_dim))
+    t_Wdown  = t("W_down", (mlp_dim, hidden))
 
-    g.add_op(MatmulOp(name="q_proj", A=t_h, B=t_Wq, C=t_q, precision="float16"))
-    g.add_op(MatmulOp(name="k_proj", A=t_h, B=t_Wk, C=t_k, precision="float16"))
-    g.add_op(MatmulOp(name="v_proj", A=t_h, B=t_Wv, C=t_v, precision="float16"))
-
-    g.set_inputs(["h", "W_q", "W_k", "W_v"])
-    g.set_outputs(["q", "k", "v"])
-    return g
-
-
-def build_o_proj_graph(hidden):
-    """Graph B: O projection matmul only.
-
-    Inputs:  attn_out [1, hidden]
-    Outputs: o [1, hidden]
-    """
-    from npu.ir.tensors import Tensor
-    from npu.ir.graph import OpGraph
-    from npu.ir import MatmulOp
-
-    t = lambda name, shape: Tensor(name, shape, "float16")
-
-    t_attn_out = t("attn_out", (1, hidden))
-    t_Wo       = t("W_o",      (hidden, hidden))
-    t_o        = t("o",         (1, hidden))
-
-    g = OpGraph()
-    for tensor in [t_attn_out, t_Wo]:
-        g.add_tensor(tensor)
-
-    g.add_op(MatmulOp(name="o_proj", A=t_attn_out, B=t_Wo, C=t_o,
-                       precision="float16"))
-
-    g.set_inputs(["attn_out", "W_o"])
-    g.set_outputs(["o"])
-    return g
-
-
-def build_mlp_graph(hidden, mlp_dim):
-    """Graph C: gate/up → SiLU → mul → down → residual_add.
-
-    RMSNorm already done on CPU. Takes normalized h2 and residual res2.
-
-    Inputs:  h2 [1, hidden], res2 [1, hidden]
-    Outputs: x_out [1, hidden]
-    """
-    from npu.ir.tensors import Tensor
-    from npu.ir.graph import OpGraph
-    from npu.ir import MatmulOp, SiLUOp, ElementwiseOp
-
-    t = lambda name, shape: Tensor(name, shape, "float16")
-
-    # Inputs (activations from CPU)
-    t_h2   = t("h2",   (1, hidden))
-    t_res2 = t("res2", (1, hidden))
-
-    # Weights
-    t_Wgate = t("W_gate", (hidden, mlp_dim))
-    t_Wup   = t("W_up",   (hidden, mlp_dim))
-    t_Wdown = t("W_down", (mlp_dim, hidden))
-
-    # Intermediates
+    # ── Intermediates ──
+    t_h      = t("h",         (1, hidden))     # RMSNorm1 output
+    t_q      = t("q",         (1, hidden))
+    t_k      = t("k",         (1, hidden))
+    t_v      = t("v",         (1, hidden))
+    t_o      = t("o",         (1, hidden))     # O matmul output
+    t_h2     = t("h2",        (1, hidden))     # SkipRMSNorm output
+    t_res2   = t("res2",      (1, hidden))     # SkipRMSNorm residual out
     t_gate   = t("gate",      (1, mlp_dim))
     t_up     = t("up",        (1, mlp_dim))
     t_silu_g = t("silu_gate", (1, mlp_dim))
     t_h_mlp  = t("h_mlp",    (1, mlp_dim))
     t_down   = t("down",      (1, hidden))
 
-    # Output
-    t_x_out = t("x_out", (1, hidden))
+    # ── Output ──
+    t_x_out  = t("x_out",    (1, hidden))
 
     g = OpGraph()
-    for tensor in [t_h2, t_res2, t_Wgate, t_Wup, t_Wdown]:
+    for tensor in [t_x, t_h_attn, t_rms1_w, t_Wq, t_Wk, t_Wv, t_Wo,
+                   t_rms2_w, t_Wgate, t_Wup, t_Wdown]:
         g.add_tensor(tensor)
 
-    g.add_op(MatmulOp(name="gate_proj", A=t_h2, B=t_Wgate, C=t_gate,
-                       precision="float16"))
-    g.add_op(MatmulOp(name="up_proj", A=t_h2, B=t_Wup, C=t_up,
-                       precision="float16"))
+    # RMSNorm1: x → h
+    g.add_op(RMSNormOp(name="rms1", input=t_x, weight=t_rms1_w,
+                        output=t_h, eps=1e-5))
+
+    # QKV matmuls: h → q, k, v
+    g.add_op(MatmulOp(name="q_proj", A=t_h, B=t_Wq, C=t_q))
+    g.add_op(MatmulOp(name="k_proj", A=t_h, B=t_Wk, C=t_k))
+    g.add_op(MatmulOp(name="v_proj", A=t_h, B=t_Wv, C=t_v))
+
+    # O matmul: h_attn → o
+    g.add_op(MatmulOp(name="o_proj", A=t_h_attn, B=t_Wo, C=t_o))
+
+    # SkipRMSNorm: o + x → h2, res2
+    g.add_op(SkipRMSNormOp(name="rms2", input=t_o, residual=t_x,
+                            weight=t_rms2_w, output=t_h2,
+                            residual_out=t_res2, eps=1e-5))
+
+    # MLP: gate/up → SiLU → mul → down → residual_add
+    g.add_op(MatmulOp(name="gate_proj", A=t_h2, B=t_Wgate, C=t_gate))
+    g.add_op(MatmulOp(name="up_proj",   A=t_h2, B=t_Wup,   C=t_up))
     g.add_op(SiLUOp(name="silu", input=t_gate, output=t_silu_g))
     g.add_op(ElementwiseOp(name="mul_gate_up", op_type="Mul",
                             inputs=[t_silu_g, t_up], output=t_h_mlp))
-    g.add_op(MatmulOp(name="down_proj", A=t_h_mlp, B=t_Wdown, C=t_down,
-                       precision="float16"))
+    g.add_op(MatmulOp(name="down_proj", A=t_h_mlp, B=t_Wdown, C=t_down))
     g.add_op(ElementwiseOp(name="residual_add", op_type="Add",
                             inputs=[t_down, t_res2], output=t_x_out))
 
-    g.set_inputs(["h2", "res2", "W_gate", "W_up", "W_down"])
-    g.set_outputs(["x_out"])
+    g.set_inputs(["x", "h_attn",
+                   "rms1_w", "W_q", "W_k", "W_v", "W_o",
+                   "rms2_w", "W_gate", "W_up", "W_down"])
+    g.set_outputs(["q", "k", "v", "x_out"])
     return g
 
 
@@ -265,13 +244,11 @@ def _cpu_rmsnorm(x_fp16, w_fp16, eps=1e-5):
 class SmolVLM2NPU:
     """SmolVLM2-2.2B decoder running on RK3588 NPU with real weights.
 
-    NPU handles: all 7 matmul projections, SiLU, elementwise ops.
-    CPU handles: RMSNorm (FP32), attention, RoPE, embedding, lm_head.
+    NPU handles: RMSNorm, all 7 matmul projections, SkipRMSNorm, SiLU,
+                 elementwise ops — the entire layer on NPU.
+    CPU handles: attention, RoPE, embedding, lm_head, final norm.
 
-    Each layer = 3 NPU submissions:
-      Graph A: Q/K/V matmuls (multi-core)
-      Graph B: O matmul (multi-core)
-      Graph C: gate/up + SiLU + mul + down + residual_add (single-core)
+    Each layer = 1 CompiledModel, 2 execute() calls per token.
     """
 
     def __init__(self, model_dir=MODEL_DIR, max_seq_len=512):
@@ -309,52 +286,33 @@ class SmolVLM2NPU:
         self._load_weights(weight_index)
         print(f"  Weights loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
 
-        # Keep norm weights on CPU (FP32 norms needed for numerical stability)
-        self.norm1_weights = []  # input_layernorm per layer
-        self.norm2_weights = []  # post_attention_layernorm per layer
-
-        # Compile NPU models (3 graphs per layer)
-        print(f"  Compiling {self.n_layers} decoder layers (3 NPU models each)...")
+        # Compile NPU models (1 graph per layer, all ops on NPU)
+        print(f"  Compiling {self.n_layers} decoder layers (1 NPU model each)...")
         t0 = time.perf_counter()
-        self.qkv_models = []    # Graph A: Q/K/V matmuls
-        self.o_models = []      # Graph B: O matmul
-        self.mlp_models = []    # Graph C: MLP + residual
+        self.layer_models = []
 
         for i in range(self.n_layers):
             lw = self.layer_weights[i]
 
-            # Save norm weights for CPU execution
-            self.norm1_weights.append(lw['input_layernorm'])
-            self.norm2_weights.append(lw['post_attention_layernorm'])
-
-            # Graph A: Q/K/V matmuls (multi-core, no LUT)
-            g_a = build_qkv_graph(self.hidden)
-            self.qkv_models.append(CompiledModel(
-                g_a,
+            graph = build_decoder_layer_graph(self.hidden, self.mlp_dim)
+            model = CompiledModel(
+                graph,
                 weights={
+                    'rms1_w': lw['input_layernorm'],
                     'W_q': lw['q_proj'],
                     'W_k': lw['k_proj'],
                     'W_v': lw['v_proj'],
-                },
-                core_mask=0x7))
-
-            # Graph B: O matmul (multi-core, no LUT)
-            g_b = build_o_proj_graph(self.hidden)
-            self.o_models.append(CompiledModel(
-                g_b,
-                weights={'W_o': lw['o_proj']},
-                core_mask=0x7))
-
-            # Graph C: MLP + residual (single-core due to SiLU LUT)
-            g_c = build_mlp_graph(self.hidden, self.mlp_dim)
-            self.mlp_models.append(CompiledModel(
-                g_c,
-                weights={
+                    'W_o': lw['o_proj'],
+                    'rms2_w': lw['post_attention_layernorm'],
                     'W_gate': lw['gate_proj'],
                     'W_up': lw['up_proj'],
                     'W_down': lw['down_proj'],
                 },
-                core_mask=0x7))
+                core_mask=0x7)
+
+            # Init h_attn to zeros (garbage on first execute, overwritten before second)
+            model.write_input("h_attn", np.zeros((1, self.hidden), dtype=np.float16))
+            self.layer_models.append(model)
 
             # Free numpy weight arrays — data is now in DMA buffers
             self.layer_weights[i] = None
@@ -364,7 +322,7 @@ class SmolVLM2NPU:
 
         compile_ms = (time.perf_counter() - t0) * 1000
         print(f"  Compiled in {compile_ms:.0f}ms "
-              f"({3*self.n_layers} NPU models)")
+              f"({self.n_layers} NPU models)")
 
     def _load_weights(self, weight_index):
         """Load all weights from safetensors into numpy arrays."""
@@ -415,15 +373,15 @@ class SmolVLM2NPU:
         return logits[0]  # [vocab]
 
     def _run_layer(self, layer_idx, x, kv_cache, position):
-        """Run one decoder layer. Returns next x [1, hidden] FP16."""
-        # ── CPU: RMSNorm1 (FP32 for numerical stability) ──
-        h = _cpu_rmsnorm(x, self.norm1_weights[layer_idx])
+        """Run one decoder layer via double execution. Returns next x [1, hidden] FP16."""
+        model = self.layer_models[layer_idx]
 
-        # ── NPU Graph A: Q/K/V matmuls (multi-core) ──
-        qkv = self.qkv_models[layer_idx](h=h)
-        q_flat = qkv["q"]
-        k_flat = qkv["k"]
-        v_flat = qkv["v"]
+        # ── 1st execute: x → RMSNorm + QKV (correct), rest garbage ──
+        model.write_input("x", x)
+        model.execute()
+        q_flat = model.read_output("q")
+        k_flat = model.read_output("k")
+        v_flat = model.read_output("v")
 
         # Reshape to [n_heads, 1, head_dim]
         q = q_flat.reshape(self.n_heads, 1, self.head_dim).astype(np.float32)
@@ -448,17 +406,10 @@ class SmolVLM2NPU:
         attn_out = _cpu_attention(q, k_cache, v_cache)  # [1, hidden] FP32
         attn_out_fp16 = attn_out.astype(np.float16)
 
-        # ── NPU Graph B: O matmul (multi-core) ──
-        o_result = self.o_models[layer_idx](attn_out=attn_out_fp16)
-        o = o_result["o"]
-
-        # ── CPU: Residual add + RMSNorm2 (FP32 for stability) ──
-        res2 = (o.astype(np.float32) + x.astype(np.float32)).astype(np.float16)
-        h2 = _cpu_rmsnorm(res2, self.norm2_weights[layer_idx])
-
-        # ── NPU Graph C: MLP + residual (single-core due to SiLU LUT) ──
-        result = self.mlp_models[layer_idx](h2=h2, res2=res2)
-        return result["x_out"]
+        # ── 2nd execute: h_attn valid → O + SkipRMSNorm + MLP correct ──
+        model.write_input("h_attn", attn_out_fp16)
+        model.execute()
+        return model.read_output("x_out")
 
     def generate(self, prompt, max_tokens=50):
         """Generate text from a prompt."""
@@ -531,11 +482,7 @@ class SmolVLM2NPU:
 
     def close(self):
         """Release all NPU resources."""
-        for m in self.qkv_models:
-            m.close()
-        for m in self.o_models:
-            m.close()
-        for m in self.mlp_models:
+        for m in self.layer_models:
             m.close()
 
 

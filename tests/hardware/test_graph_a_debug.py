@@ -8,7 +8,7 @@ ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 
 sys.path.insert(0, os.path.join(ROOT, "tests/hardware"))
-from run_smolvlm2_npu import build_attn_input_graph, _cpu_rmsnorm
+from run_smolvlm2_npu import build_decoder_layer_graph, _cpu_rmsnorm
 
 from npu.runtime.compiled import CompiledModel
 
@@ -39,14 +39,22 @@ print(f"CPU q  range: [{q_ref.min():.4f}, {q_ref.max():.4f}]")
 print(f"CPU k  range: [{k_ref.min():.4f}, {k_ref.max():.4f}]")
 print(f"CPU v  range: [{v_ref.min():.4f}, {v_ref.max():.4f}]")
 
-# Build and compile Graph A
-g = build_attn_input_graph(H)
+# Build and compile full decoder layer graph (we only test QKV part via 1st execute)
+MLP_DIM = 8192
+g = build_decoder_layer_graph(H, MLP_DIM)
+# Need all weights for the full graph — use random for non-QKV weights
+W_o = np.random.randn(H, H).astype(np.float16) * 0.02
+rms2_w = np.random.randn(H).astype(np.float16) * 0.1 + 1.0
+W_gate = np.random.randn(H, MLP_DIM).astype(np.float16) * 0.02
+W_up = np.random.randn(H, MLP_DIM).astype(np.float16) * 0.02
+W_down = np.random.randn(MLP_DIM, H).astype(np.float16) * 0.02
 model = CompiledModel(g, weights={
-    'rms_w': rms_w, 'W_q': W_q, 'W_k': W_k, 'W_v': W_v,
+    'rms1_w': rms_w, 'W_q': W_q, 'W_k': W_k, 'W_v': W_v,
+    'W_o': W_o, 'rms2_w': rms2_w,
+    'W_gate': W_gate, 'W_up': W_up, 'W_down': W_down,
 }, core_mask=0x7, trace=True)
 
-print(f"\nsubmit_core_mask=0x{model._submit_core_mask:x}")
-print(f"activation_names: {model._activation_names}")
+print(f"\nactivation_names: {model._activation_names}")
 print(f"output_names: {model._output_names}")
 print(f"weight_names: {model._weight_names}")
 
@@ -56,11 +64,13 @@ for name, meta in model._scatter_meta.items():
 for name, meta in model._gather_meta.items():
     print(f"gather[{name}]: {meta}")
 
-# Run
-result = model(x=x)
-q = result.get("q")
-k = result.get("k")
-v = result.get("v")
+# Run (1st execute: x valid → QKV correct)
+model.write_input("x", x)
+model.write_input("h_attn", np.zeros((1, H), dtype=np.float16))
+model.execute()
+q = model.read_output("q")
+k = model.read_output("k")
+v = model.read_output("v")
 
 print(f"\nNPU q: nonzero={np.count_nonzero(q)}/{q.size}, "
       f"range=[{q.min():.4f}, {q.max():.4f}]")

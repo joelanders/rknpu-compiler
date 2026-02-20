@@ -170,9 +170,10 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
     regcmd_buf_dma : int
         DMA base address of the regcmd buffer.
     """
-    from ..backend.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
-                                   patch_pc_chain_task1, patch_pc_chain_ppu,
-                                   patch_pc_chain_ew, _REGCMD_COUNT_TASK1)
+    from ..backend.pc_chaining import (patch_pc_chain, patch_pc_chain_mode6,
+                                      patch_pc_chain_task1, patch_pc_chain_ppu,
+                                      patch_pc_chain_ew)
+    from ..backend.regcmd_gen import _REGCMD_COUNT_TASK1
     from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
                             TASK_EW_ENABLE_MASK)
 

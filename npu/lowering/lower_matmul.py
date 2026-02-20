@@ -34,7 +34,7 @@ def lower_matmul(op: MatmulOp, ctx: LoweringContext):
     needs_m_tiling = Mp + 1 > 1023
 
     # Also check CBUF capacity (same as Conv2D 1x1 path)
-    from npu.backend.regcmd_gen import compute_m_tile
+    from npu.backend.tiling import compute_m_tile
     K_eff = _align_up(op.K, 32)
     m_tile_cbuf = compute_m_tile(K_eff, Mp)
     if m_tile_cbuf < Mp:

@@ -37,7 +37,7 @@ def _make_matmul_tiles(name, M_full, K_mm, N_mm, ir_inputs, ir_outputs):
     """
     from npu.backend.abstract import AbstractMatmulTask
     from npu.backend.alignment import pad_m as _pad_m, align_up as _align_up
-    from npu.backend.regcmd_gen import compute_m_tile
+    from npu.backend.tiling import compute_m_tile
 
     MAX_M_REG = 1020  # largest multiple of 4 where pad_m(M)+1 <= 1023
     K_eff = _align_up(K_mm, 32)

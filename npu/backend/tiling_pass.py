@@ -139,7 +139,7 @@ class TilingPass:
             # Forced tiles always trigger tiling
             needs_n_tiling = self.config.enable_n_tiling and task.N > n_tile
         else:
-            from .regcmd_gen import compute_n_tile
+            from .tiling import compute_n_tile
             n_tile = compute_n_tile(task.N)
             needs_n_tiling = self.config.enable_n_tiling and task.N > n_tile
 

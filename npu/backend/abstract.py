@@ -177,7 +177,7 @@ class AbstractMatmulTask(AbstractTask):
         int
             Maximum tile size for M dimension (multiple of 4).
         """
-        from .regcmd_gen import compute_m_tile
+        from .tiling import compute_m_tile
 
         k_align = 64 if self.precision == "int8" else 32
         elem_size = 1 if self.precision == "int8" else 2

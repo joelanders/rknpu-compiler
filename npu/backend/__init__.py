@@ -11,7 +11,9 @@ from .abstract import (
 )
 from .handles import TensorHandle
 from .graph import NpuGraph
-from .regcmd_gen import RegCmdGenerator, patch_pc_chain, compute_m_tile, compute_n_tile
+from .regcmd_gen import RegCmdGenerator
+from .pc_chaining import patch_pc_chain
+from .tiling import compute_m_tile, compute_n_tile
 from .allocator import LivenessAnalyzer, Allocator, SimpleAllocator
 from .tiling_pass import TilingPass, TilingConfig
 

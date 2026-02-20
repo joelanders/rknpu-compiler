@@ -21,7 +21,6 @@ from ..backend.allocator import Allocator
 from ..backend.regcmd_gen import RegCmdGenerator
 
 # NEON-accelerated scatter/gather (preferred) with rknpu-py fallback
-from .weight_pack import pack_weight
 from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
                              scatter_elementwise, gather_conv2d_output,
                              gather_pool_output, gather_elementwise)
@@ -37,95 +36,13 @@ from rknpu.compute import _scatter_to_feature, _gather_from_feature
 from .cpu_ops import CPU_OPS
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
+from ._model_setup import (
+    _compute_kv_arena_layout, _apply_pc_chaining_range, _BufferView,
+    build_submit_groups, pack_model_weights, build_io_metadata,
+    build_exec_segments,
+)
 
 BASE = 0xDEAD0000  # Allocator base address (must not collide with HW config values like 0x108202C0)
-
-
-def _compute_kv_arena_layout(kv_cache_bytes: int, kv_cache_slots: int, alignment: int = 16) -> dict:
-    """Compute aligned KV arena/slot sizes.
-
-    Returns dict:
-      - enabled: bool
-      - slot_size_bytes: int
-      - num_slots: int
-      - arena_size_bytes: int
-    """
-    if kv_cache_bytes < 0:
-        raise ValueError(f"kv_cache_bytes must be >= 0, got {kv_cache_bytes}")
-    if kv_cache_slots < 0:
-        raise ValueError(f"kv_cache_slots must be >= 0, got {kv_cache_slots}")
-
-    if kv_cache_bytes == 0:
-        return {
-            'enabled': False,
-            'slot_size_bytes': 0,
-            'num_slots': 0,
-            'arena_size_bytes': 0,
-        }
-
-    if kv_cache_slots == 0:
-        kv_cache_slots = 1
-
-    slot_size = ((kv_cache_bytes + alignment - 1) // alignment) * alignment
-    arena_size = slot_size * kv_cache_slots
-    return {
-        'enabled': True,
-        'slot_size_bytes': slot_size,
-        'num_slots': kv_cache_slots,
-        'arena_size_bytes': arena_size,
-    }
-
-
-def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
-    """PC-chain tasks within a range [start, start+count), leaving other tasks untouched."""
-    from ..backend.regcmd_gen import (patch_pc_chain, patch_pc_chain_mode6,
-                                   patch_pc_chain_task1, patch_pc_chain_ppu,
-                                   patch_pc_chain_ew, _REGCMD_COUNT_TASK1)
-    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
-                            TASK_EW_ENABLE_MASK)
-
-    for i in range(start, start + count - 1):
-        meta_i = plan.metadata.get(f'task_{i}', {})
-        meta_next = plan.metadata.get(f'task_{i+1}', {})
-        offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
-        offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
-
-        n_cmds_i = len(plan.tasks[i].regcmds)
-        task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
-
-        next_dma = regcmd_buf_dma + offset_next * 8
-        next_n_cmds = len(plan.tasks[i + 1].regcmds)
-
-        task = plan.tasks[i]
-        if task.enable_mask == TASK_PPU_ENABLE_MASK:
-            patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
-        elif task.enable_mask == TASK_EW_ENABLE_MASK:
-            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
-        elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
-            if n_cmds_i == _REGCMD_COUNT_TASK1:
-                patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
-            else:
-                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
-        else:
-            patch_pc_chain(task_ops, next_dma, next_n_cmds)
-
-
-class _BufferView:
-    """Lightweight view into a sub-region of a Buffer's mmap.
-
-    Implements the ``as_np()`` interface expected by rknpu-py layout
-    functions (pack_weights_fp16, _scatter_to_feature).
-    """
-    __slots__ = ('_mmap', '_offset', 'size')
-
-    def __init__(self, mmap_obj, offset, size):
-        self._mmap = mmap_obj
-        self._offset = offset
-        self.size = size
-
-    def as_np(self, dtype=np.uint8, count=-1):
-        return np.frombuffer(self._mmap, dtype=dtype, count=count,
-                             offset=self._offset)
 
 
 class CompiledModel:
@@ -357,108 +274,12 @@ class CompiledModel:
                                 f"{n_cmds}×8B dma@0x{lut_buf.dma_addr:x}")
 
         # ------------------------------------------------------------------
-        # 6. PC-chain consecutive tasks (skip LUT barriers)
+        # 6. PC-chain consecutive tasks and build submit groups
         # ------------------------------------------------------------------
-        # Detect LUT task boundaries — LUT upload and execute cannot be
-        # PC-chained (WDMA/RDMA hazard on DPU SRAM).
-        lut_upload_indices = set()
-        lut_execute_indices = set()
-        for i in range(num_tasks):
-            meta = plan.metadata.get(f'task_{i}', {})
-            name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
-            if 'lut_upload' in name:
-                lut_upload_indices.add(i)
-            elif 'lut_exec' in name:
-                lut_execute_indices.add(i)
-
-        # Build submit groups: consecutive tasks that can be PC-chained.
-        # Each LUT task (upload or execute) is a standalone single-task group.
-        # Hardware confirmed: LUT tasks CANNOT be PC-chained with CNA/EW tasks
-        # (NPU hangs with ETIMEDOUT if attempted).
-        # CPU task positions also act as group breaks (segmented execution).
-        lut_indices = lut_upload_indices | lut_execute_indices
-
-        # Per-group core masking.  A group can use full core_mask only if:
-        #   1. It's not a LUT task (DPU SRAM is per-core)
-        #   2. All tasks in the group have the SAME enable_mask (type).
-        #      Mixed EW+matmul PC-chains fail on multi-core due to
-        #      inter-core coherency issues with intermediate buffers.
-        self._lut_indices = lut_indices
-
-        cpu_break_positions = set(
-            plan.metadata.get('cpu_task_positions', {}).values()
-        )
-
-        raw_groups = []  # list of (start, count) before core mask assignment
-        group_start = 0
-        for i in range(num_tasks):
-            if i in lut_indices:
-                # Close preceding group (if any)
-                if i > group_start:
-                    raw_groups.append((group_start, i - group_start))
-                # LUT task is its own group
-                raw_groups.append((i, 1))
-                group_start = i + 1
-            elif i in cpu_break_positions:
-                # CPU task boundary — close preceding group
-                if i > group_start:
-                    raw_groups.append((group_start, i - group_start))
-                group_start = i
-            elif i > group_start:
-                # Break on task type change: mixed EW+CNA PC-chains fail
-                # on multi-core due to inter-core coherency issues.
-                if plan.tasks[i].enable_mask != plan.tasks[i - 1].enable_mask:
-                    raw_groups.append((group_start, i - group_start))
-                    group_start = i
-        if group_start < num_tasks:
-            raw_groups.append((group_start, num_tasks - group_start))
-
-        # Assign core mask per group: (start, count, core_mask).
-        # All groups are now homogeneous in task type (same enable_mask).
-        self._submit_groups = []
-        for g_start, g_count in raw_groups:
-            if g_count == 1 and g_start in lut_indices:
-                self._submit_groups.append((g_start, g_count, 0x1))
-            else:
-                self._submit_groups.append((g_start, g_count, self.core_mask))
-
-        if num_tasks > 1:
-            # Only PC-chain within each submit group
-            for g_start, g_count, _ in self._submit_groups:
-                if g_count > 1:
-                    # Create a temporary sub-plan view for chaining
-                    _apply_pc_chaining_range(
-                        plan, regcmd_array, self.regcmd_buf.dma_addr,
-                        g_start, g_count)
-
-        # Build repeat-run submit groups: skip LUT upload tasks (DPU SRAM
-        # persists between submits, so the LUT only needs uploading once).
-        # HOWEVER: DPU SRAM has only one bank — when a graph has multiple
-        # distinct LUT types (e.g. rsqrt + sigmoid), later uploads overwrite
-        # earlier ones.  Skipping uploads on repeat would cause exec tasks
-        # to use stale LUT data.  Only safe to skip when all LUTs are the
-        # same type.
-        lut_types = set()
-        for i in lut_upload_indices:
-            meta_i = plan.metadata.get(f'task_{i}', {})
-            name_i = meta_i.get('name', '') if isinstance(meta_i, dict) else str(meta_i)
-            if 'rsqrt' in name_i:
-                lut_types.add('rsqrt')
-            elif 'sigmoid' in name_i:
-                lut_types.add('sigmoid')
-            else:
-                lut_types.add(name_i)
-
-        if len(lut_types) <= 1:
-            # Single LUT type: safe to skip all uploads on repeat
-            self._submit_groups_repeat = [
-                (g_start, g_count, g_mask)
-                for g_start, g_count, g_mask in self._submit_groups
-                if not (g_count == 1 and g_start in lut_upload_indices)
-            ]
-        else:
-            # Multiple LUT types: must re-upload before each type change
-            self._submit_groups_repeat = list(self._submit_groups)
+        self._submit_groups, self._submit_groups_repeat, self._lut_indices = \
+            build_submit_groups(plan, num_tasks, self.core_mask, regcmd_array,
+                                self.regcmd_buf.dma_addr,
+                                self._lut_task_regcmd_addrs, self._trace_log)
         self._lut_loaded = False
 
         # Upload regcmds
@@ -495,64 +316,12 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 8. Pack weights into tensor buffer
         # ------------------------------------------------------------------
-
-        # 8a. Process derived weights from LayerNorm/etc decompositions
-        derived_weights = getattr(npu_graph, 'derived_weights', {})
-        for dname, spec in derived_weights.items():
-            if dname not in self.tensor_offsets:
-                continue
-            if isinstance(spec, np.ndarray):
-                # Direct constant (e.g., W_neg_mean, W_pos_mean)
-                weights[dname] = spec
-            elif isinstance(spec, dict) and 'data' in spec:
-                # Direct constant with metadata (e.g., prescale with feature_layout)
-                weights[dname] = spec['data']
-            elif isinstance(spec, dict) and spec.get('op') == 'row_broadcast':
-                # Row-broadcast: tile [K] → [M, K]
-                source_name = spec['source']
-                M_bcast = spec['M']
-                K_bcast = spec['K']
-                if source_name in weights:
-                    src = weights[source_name].astype(np.float16).ravel()[:K_bcast]
-                    weights[dname] = np.tile(src.reshape(1, -1), (M_bcast, 1))
-
-        # 8b. Identify feature-layout weights (EW operands, not matmul/conv weights)
-        # These need scatter_feature packing instead of pack_weights_fp16.
-        feature_weight_names = set()
-        for dname, spec in derived_weights.items():
-            if isinstance(spec, dict) and (
-                spec.get('op') == 'row_broadcast' or spec.get('feature_layout')
-            ):
-                feature_weight_names.add(dname)
-
-        for wname, wdata in weights.items():
-            if wname not in self.tensor_offsets:
-                continue  # Skip weights not used in the plan (e.g., pre-broadcast originals)
-
-            if wname in feature_weight_names:
-                # Feature-layout weight: scatter as [G, Mp, 8] FP16
-                wdata_fp16 = wdata.astype(np.float16) if wdata.dtype != np.float16 else wdata
-                M_fw, K_fw = wdata_fp16.shape
-                K_al_fw = _align_up(K_fw, 16)
-                Mp_fw = _pad_m(M_fw)
-                G_fw = K_al_fw // 8
-                buf = self._tensor_np(wname, np.float16)
-                if _HAS_NEON:
-                    result = scatter_feature_neon(wdata_fp16, M_fw, K_fw, G_fw, Mp_fw)
-                    np.copyto(buf[:result.size], result)
-                else:
-                    _scatter_to_feature(buf, wdata_fp16, M_fw, K_fw, K_al_fw, Mp_fw, 8)
-                self._trace_log('PACK', f"'{wname}'  feature weight {M_fw}x{K_fw}")
-                continue
-
-            buf_view = self._tensor_buf_view(wname)
-            info = self.tensor_infos[wname]
-            prec = self._matmul_weight_precision.get(wname, "float16")
-            desc = pack_weight(buf_view, wdata, wname,
-                               self._conv2d_weight_meta, self._conv2d_bias_meta,
-                               info.shape, precision=prec)
-            if desc:
-                self._trace_log('PACK', f"'{wname}'  {desc}")
+        pack_model_weights(weights, npu_graph, self.tensor_offsets,
+                           self.tensor_infos, self._tensor_np,
+                           self._tensor_buf_view,
+                           self._matmul_weight_precision,
+                           self._conv2d_weight_meta, self._conv2d_bias_meta,
+                           self._trace_log)
 
         # Upload entire tensor buffer (weights are now in place)
         self.device.sync_to_device(self.mem)
@@ -561,225 +330,28 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 9. Pre-compute scatter/gather metadata per tensor
         # ------------------------------------------------------------------
-        self._scatter_meta = {}  # name → (type, ...)
-        for name in self._activation_names:
-            info = self._input_infos[name]
-            if name in self._conv2d_residual_meta:
-                # Residual: [H_out, W_out, N] → FP16 [N_al/8, M_pad, 1, 8]
-                N_r, H_out, W_out, N_al, M_pad = self._conv2d_residual_meta[name]
-                self._scatter_meta[name] = ('conv2d_residual', N_r, H_out, W_out, N_al, M_pad)
-            elif name in self._pool_input_meta:
-                # Pool input: same spatial layout as conv2d feature
-                C_in, H_in, W_in, C_al = self._pool_input_meta[name]
-                self._scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
-            elif name in self._conv2d_input_meta:
-                # Conv2d input: [H, W, C] → spatial layout [C_aligned/8, H, W, 8]
-                C_in, H_in, W_in, C_al = self._conv2d_input_meta[name]
-                self._scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
-            elif len(info.shape) == 2:
-                # Both matmul and EW now use the same [C_al/C2, Mp, 1, C2] layout.
-                # Matmul inputs use K-aligned (32 FP16 / 64 INT8), EW inputs use C-aligned (16).
-                if info.dtype == 'elementwise':
-                    H, C = info.shape
-                    C_al = _align_up(C, 16)
-                    Mp = _pad_m(H)
-                    self._scatter_meta[name] = ('matmul', H, C, C_al, Mp)
-                else:
-                    M, K = info.shape
-                    if name in self._int8_matmul_inputs:
-                        K_al = _align_up(K, 64)  # INT8
-                    else:
-                        K_al = _align_up(K, 32)  # FP16
-                    Mp = _pad_m(M)
-                    self._scatter_meta[name] = ('matmul', M, K, K_al, Mp)
-
-        self._gather_meta = {}  # name → (op_type, ...)
-        for name in self._output_names:
-            info = self._output_infos[name]
-            if name in self._sigmoid_output_meta:
-                # Sigmoid output: [C_al/8, M_pad, 8] → [H, W, C] (same as conv2d)
-                C_sig, H_out, W_out, C_al, M_pad = self._sigmoid_output_meta[name]
-                self._gather_meta[name] = ('conv2d', C_sig, H_out, W_out, C_al, M_pad)
-            elif name in self._rsqrt_output_meta:
-                # Rsqrt output: same spatial layout as sigmoid
-                C_rs, H_out, W_out, C_al, M_pad = self._rsqrt_output_meta[name]
-                self._gather_meta[name] = ('conv2d', C_rs, H_out, W_out, C_al, M_pad)
-            elif name in self._pool_output_meta:
-                # Pool output: spatial [C_al/8, H_out, W_out, 8] → [H_out, W_out, C]
-                C_pool, H_out, W_out, C_al = self._pool_output_meta[name]
-                self._gather_meta[name] = ('pool', C_pool, H_out, W_out, C_al)
-            elif name in self._conv2d_output_meta:
-                # Conv2d output: FP16 [N_aligned/8, M_padded, 1, 8]
-                meta = self._conv2d_output_meta[name]
-                N_conv, H_out, W_out, N_al, M_pad = meta[0], meta[1], meta[2], meta[3], meta[4]
-                mode = meta[5] if len(meta) > 5 else 6
-                self._gather_meta[name] = ('conv2d', N_conv, H_out, W_out, N_al, M_pad)
-            elif len(info.shape) == 2:
-                # Both matmul and EW now use [C_al/C2, Mp, 1, C2] layout.
-                if name in self._matmul_outputs:
-                    M, N = info.shape
-                    Mp = _pad_m(M)
-                    if name in self._int8_matmul_outputs:
-                        N_al = _align_up(N, 32)  # INT8 → INT32 output
-                        self._gather_meta[name] = ('matmul', M, N, N_al, Mp, 4)
-                    else:
-                        N_al = _align_up(N, 16)
-                        self._gather_meta[name] = ('matmul', M, N, N_al, Mp, 8)
-                else:
-                    H, C = info.shape
-                    C_al = _align_up(C, 16)
-                    Mp = _pad_m(H)
-                    self._gather_meta[name] = ('matmul', H, C, C_al, Mp, 8)
-
-        # Pre-compute sync regions: only need to flush input regions to
-        # device and invalidate output regions from device.  Intermediate
-        # tensors stay in DMA memory — the NPU writes them before reading.
-        self._input_sync_regions = []  # (offset, size) for sync_to_device
-        for name in self._activation_names:
-            if name in self.tensor_offsets:
-                off = self.tensor_offsets[name]
-                sz = self.tensor_sizes[name]
-                self._input_sync_regions.append((off, sz))
-        self._output_sync_regions = []  # (offset, size) for sync_from_device
-        for name in self._output_names:
-            if name in self.tensor_offsets:
-                off = self.tensor_offsets[name]
-                sz = self.tensor_sizes[name]
-                self._output_sync_regions.append((off, sz))
-
-        # Batch DMA sync for output regions: compute single contiguous range.
-        # Output regions are typically close together so one sync call is
-        # far cheaper than N per-tensor calls.
-        # Input regions can be scattered (weights at offset 0, activations at end),
-        # so we keep per-region sync for inputs.
-        if self._output_sync_regions:
-            lo = min(o for o, _ in self._output_sync_regions)
-            hi = max(o + s for o, s in self._output_sync_regions)
-            self._output_sync_range = (lo, hi - lo)
-        else:
-            self._output_sync_range = None
+        (self._scatter_meta, self._gather_meta,
+         self._input_sync_regions, self._output_sync_regions,
+         self._output_sync_range) = build_io_metadata(
+            plan, self._activation_names, self._output_names,
+            self._input_infos, self._output_infos,
+            self.tensor_offsets, self.tensor_sizes,
+            self._conv2d_input_meta, self._conv2d_residual_meta,
+            self._pool_input_meta, self._pool_output_meta,
+            self._sigmoid_output_meta, self._rsqrt_output_meta,
+            self._conv2d_output_meta, self._matmul_outputs,
+            self._int8_matmul_inputs, self._int8_matmul_outputs)
 
         # ------------------------------------------------------------------
         # 10. Build CPU scatter/gather metadata and detect CPU tasks
         # ------------------------------------------------------------------
-        # For CPU outputs that feed downstream NPU tasks, we need to know
-        # the correct tiled layout to scatter into.  Build a map from
-        # output tensor name → scatter type.
-        self._cpu_scatter_meta = {}  # name → (type, ...)
-        # Inspect abstract tasks: if a CPU task output feeds a matmul input,
-        # scatter as matmul feature; if it feeds an EW input, scatter as EW.
-        from npu.backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
-                                       AbstractConv2DTask, AbstractCpuTask)
-        for abstract_task in npu_graph.tasks:
-            if isinstance(abstract_task, AbstractCpuTask):
-                continue
-            for inp_handle in abstract_task.inputs:
-                name = inp_handle.name
-                if name in self._cpu_scatter_meta:
-                    continue
-                shape = inp_handle.shape
-                if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
-                    M, K = shape
-                    if name in self._int8_matmul_inputs:
-                        K_al = _align_up(K, 64)
-                    else:
-                        K_al = _align_up(K, 32)
-                    Mp = _pad_m(M)
-                    self._cpu_scatter_meta[name] = ('matmul', M, K, K_al, Mp)
-                elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
-                    H, C = shape
-                    C_al = _align_up(C, 16)
-                    Mp = _pad_m(H)
-                    self._cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
-
-        # Build gather metadata for intermediate tensors consumed by CPU tasks.
-        # _gather_meta only covers graph outputs; this covers NPU-produced
-        # intermediates that CPU tasks need to read from DMA.
-        self._cpu_gather_meta = {}  # name → (type, ...)
-        for abstract_task in npu_graph.tasks:
-            if isinstance(abstract_task, AbstractCpuTask):
-                continue
-            for out_handle in abstract_task.outputs:
-                name = out_handle.name
-                if name in self._cpu_gather_meta or name in self._gather_meta:
-                    continue
-                shape = out_handle.shape
-                if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
-                    M_g, N_g = shape
-                    if name in self._int8_matmul_outputs:
-                        N_al = _align_up(N_g, 32)
-                        Mp_g = _pad_m(M_g)
-                        self._cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 4)
-                    else:
-                        N_al = _align_up(N_g, 16)
-                        Mp_g = _pad_m(M_g)
-                        self._cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
-                elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
-                    H_g, C_g = shape
-                    C_al_g = _align_up(C_g, 16)
-                    Mp_g = _pad_m(H_g)
-                    self._cpu_gather_meta[name] = ('matmul', H_g, C_g, C_al_g, Mp_g, 8)
-
-        self._cpu_tasks = plan.metadata.get('cpu_tasks', {})
-        self._has_cpu_tasks = len(self._cpu_tasks) > 0
-
-        if self._has_cpu_tasks:
-            # Build execution segments: interleaved NPU and CPU segments.
-            # Each segment is either:
-            #   ('npu', submit_groups, sync_from_regions)
-            #   ('cpu', cpu_task, inp_names, out_names, sync_to_regions)
-            cpu_positions = plan.metadata.get('cpu_task_positions', {})
-            self._exec_segments = []
-            sg_idx = 0  # index into self._submit_groups
-
-            for npu_idx, hw_pos in sorted(cpu_positions.items()):
-                # Collect submit groups for the NPU segment before this CPU task
-                npu_groups = []
-                while sg_idx < len(self._submit_groups):
-                    g_start, g_count, g_mask = self._submit_groups[sg_idx]
-                    if g_start + g_count <= hw_pos:
-                        npu_groups.append((g_start, g_count, g_mask))
-                        sg_idx += 1
-                    else:
-                        break
-
-                if npu_groups:
-                    # Compute sync-from regions: NPU outputs consumed by this CPU task
-                    cpu_task = self._cpu_tasks[npu_idx]
-                    sync_from = []
-                    for h in cpu_task.inputs:
-                        if h.name in self.tensor_offsets:
-                            sync_from.append((self.tensor_offsets[h.name],
-                                              self.tensor_sizes[h.name]))
-                    self._exec_segments.append(('npu', npu_groups, sync_from))
-
-                # CPU segment
-                cpu_task = self._cpu_tasks[npu_idx]
-                inp_names = [h.name for h in cpu_task.inputs]
-                out_names = [h.name for h in cpu_task.outputs]
-                # Compute sync-to regions: CPU outputs that feed next NPU segment
-                sync_to = []
-                for h in cpu_task.outputs:
-                    if h.name in self.tensor_offsets:
-                        sync_to.append((self.tensor_offsets[h.name],
-                                        self.tensor_sizes[h.name]))
-                self._exec_segments.append(('cpu', cpu_task, inp_names, out_names, sync_to))
-
-            # Trailing NPU segment (after last CPU task)
-            trailing_groups = self._submit_groups[sg_idx:]
-            if trailing_groups:
-                # Final NPU segment — sync from handled by normal output sync
-                self._exec_segments.append(('npu', trailing_groups, []))
-
-            # Also build legacy cpu_task_details for compatibility
-            self._cpu_task_details = []
-            for idx, cpu_task in sorted(self._cpu_tasks.items()):
-                inp_names = [h.name for h in cpu_task.inputs]
-                out_names = [h.name for h in cpu_task.outputs]
-                self._cpu_task_details.append((cpu_task, inp_names, out_names))
-
-            self._trace_log('CPU', f"{len(self._cpu_tasks)} CPU tasks, "
-                            f"{len(self._exec_segments)} execution segments")
+        (self._exec_segments, self._has_cpu_tasks,
+         self._cpu_scatter_meta, self._cpu_gather_meta,
+         self._cpu_tasks, self._cpu_task_details) = build_exec_segments(
+            plan, npu_graph, self._submit_groups,
+            self.tensor_offsets, self.tensor_sizes,
+            self._gather_meta, self._int8_matmul_inputs,
+            self._int8_matmul_outputs, self._trace_log)
 
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "

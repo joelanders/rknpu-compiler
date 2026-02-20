@@ -1,0 +1,470 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CompiledModel setup helpers — extracted from CompiledModel.__init__.
+
+These functions build submit groups, pack weights, compute scatter/gather
+metadata, and build execution segments.  They are pure computation that
+reads from the ExecPlan and writes into pre-allocated buffers.
+"""
+
+import os
+import numpy as np
+import sys
+
+from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
+
+# Weight packing
+from .weight_pack import pack_weight
+from .scatter_gather import scatter_conv2d_feature
+
+# Scatter helpers
+try:
+    from .npu_transpose import scatter_feature_neon
+    _HAS_NEON = True
+except (ImportError, OSError):
+    _HAS_NEON = False
+
+sys.path.insert(0, os.path.expanduser('~/code/rknpu-py'))
+from rknpu.compute import _scatter_to_feature
+
+from .cpu_ops import CPU_OPS
+
+
+def _compute_kv_arena_layout(kv_cache_bytes: int, kv_cache_slots: int, alignment: int = 16) -> dict:
+    """Compute aligned KV arena/slot sizes.
+
+    Returns dict:
+      - enabled: bool
+      - slot_size_bytes: int
+      - num_slots: int
+      - arena_size_bytes: int
+    """
+    if kv_cache_bytes < 0:
+        raise ValueError(f"kv_cache_bytes must be >= 0, got {kv_cache_bytes}")
+    if kv_cache_slots < 0:
+        raise ValueError(f"kv_cache_slots must be >= 0, got {kv_cache_slots}")
+
+    if kv_cache_bytes == 0:
+        return {
+            'enabled': False,
+            'slot_size_bytes': 0,
+            'num_slots': 0,
+            'arena_size_bytes': 0,
+        }
+
+    if kv_cache_slots == 0:
+        kv_cache_slots = 1
+
+    slot_size = ((kv_cache_bytes + alignment - 1) // alignment) * alignment
+    arena_size = slot_size * kv_cache_slots
+    return {
+        'enabled': True,
+        'slot_size_bytes': slot_size,
+        'num_slots': kv_cache_slots,
+        'arena_size_bytes': arena_size,
+    }
+
+
+def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
+    """PC-chain tasks within a range [start, start+count), leaving other tasks untouched."""
+    from ..backend.pc_chaining import (patch_pc_chain, patch_pc_chain_mode6,
+                                      patch_pc_chain_task1, patch_pc_chain_ppu,
+                                      patch_pc_chain_ew)
+    from ..backend.regcmd_gen import _REGCMD_COUNT_TASK1
+    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
+                            TASK_EW_ENABLE_MASK)
+
+    for i in range(start, start + count - 1):
+        meta_i = plan.metadata.get(f'task_{i}', {})
+        meta_next = plan.metadata.get(f'task_{i+1}', {})
+        offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
+        offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
+
+        n_cmds_i = len(plan.tasks[i].regcmds)
+        task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
+
+        next_dma = regcmd_buf_dma + offset_next * 8
+        next_n_cmds = len(plan.tasks[i + 1].regcmds)
+
+        task = plan.tasks[i]
+        if task.enable_mask == TASK_PPU_ENABLE_MASK:
+            patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_EW_ENABLE_MASK:
+            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
+            if n_cmds_i == _REGCMD_COUNT_TASK1:
+                patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+        else:
+            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+
+
+class _BufferView:
+    """Lightweight view into a sub-region of a Buffer's mmap.
+
+    Implements the ``as_np()`` interface expected by rknpu-py layout
+    functions (pack_weights_fp16, _scatter_to_feature).
+    """
+    __slots__ = ('_mmap', '_offset', 'size')
+
+    def __init__(self, mmap_obj, offset, size):
+        self._mmap = mmap_obj
+        self._offset = offset
+        self.size = size
+
+    def as_np(self, dtype=np.uint8, count=-1):
+        return np.frombuffer(self._mmap, dtype=dtype, count=count,
+                             offset=self._offset)
+
+
+def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
+                        regcmd_buf_dma, lut_task_addrs, trace_fn):
+    """Build submit groups from the execution plan.
+
+    Returns (submit_groups, repeat_groups, lut_indices).
+    """
+    # Detect LUT task boundaries
+    lut_upload_indices = set()
+    lut_execute_indices = set()
+    for i in range(num_tasks):
+        meta = plan.metadata.get(f'task_{i}', {})
+        name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
+        if 'lut_upload' in name:
+            lut_upload_indices.add(i)
+        elif 'lut_exec' in name:
+            lut_execute_indices.add(i)
+
+    lut_indices = lut_upload_indices | lut_execute_indices
+
+    cpu_break_positions = set(
+        plan.metadata.get('cpu_task_positions', {}).values()
+    )
+
+    raw_groups = []
+    group_start = 0
+    for i in range(num_tasks):
+        if i in lut_indices:
+            if i > group_start:
+                raw_groups.append((group_start, i - group_start))
+            raw_groups.append((i, 1))
+            group_start = i + 1
+        elif i in cpu_break_positions:
+            if i > group_start:
+                raw_groups.append((group_start, i - group_start))
+            group_start = i
+        elif i > group_start:
+            if plan.tasks[i].enable_mask != plan.tasks[i - 1].enable_mask:
+                raw_groups.append((group_start, i - group_start))
+                group_start = i
+    if group_start < num_tasks:
+        raw_groups.append((group_start, num_tasks - group_start))
+
+    submit_groups = []
+    for g_start, g_count in raw_groups:
+        if g_count == 1 and g_start in lut_indices:
+            submit_groups.append((g_start, g_count, 0x1))
+        else:
+            submit_groups.append((g_start, g_count, core_mask))
+
+    if num_tasks > 1:
+        for g_start, g_count, _ in submit_groups:
+            if g_count > 1:
+                _apply_pc_chaining_range(
+                    plan, regcmd_array, regcmd_buf_dma,
+                    g_start, g_count)
+
+    # Build repeat-run submit groups
+    lut_types = set()
+    for i in lut_upload_indices:
+        meta_i = plan.metadata.get(f'task_{i}', {})
+        name_i = meta_i.get('name', '') if isinstance(meta_i, dict) else str(meta_i)
+        if 'rsqrt' in name_i:
+            lut_types.add('rsqrt')
+        elif 'sigmoid' in name_i:
+            lut_types.add('sigmoid')
+        else:
+            lut_types.add(name_i)
+
+    if len(lut_types) <= 1:
+        repeat_groups = [
+            (g_start, g_count, g_mask)
+            for g_start, g_count, g_mask in submit_groups
+            if not (g_count == 1 and g_start in lut_upload_indices)
+        ]
+    else:
+        repeat_groups = list(submit_groups)
+
+    return submit_groups, repeat_groups, lut_indices
+
+
+def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
+                       tensor_np_fn, tensor_buf_view_fn,
+                       matmul_weight_precision,
+                       conv2d_weight_meta, conv2d_bias_meta, trace_fn):
+    """Pack weights into the DMA buffer in-place.
+
+    Processes derived weights from LayerNorm/etc decompositions, then
+    packs all weight tensors using the appropriate layout.
+    """
+    # Process derived weights
+    derived_weights = getattr(npu_graph, 'derived_weights', {})
+    for dname, spec in derived_weights.items():
+        if dname not in tensor_offsets:
+            continue
+        if isinstance(spec, np.ndarray):
+            weights[dname] = spec
+        elif isinstance(spec, dict) and 'data' in spec:
+            weights[dname] = spec['data']
+        elif isinstance(spec, dict) and spec.get('op') == 'row_broadcast':
+            source_name = spec['source']
+            M_bcast = spec['M']
+            K_bcast = spec['K']
+            if source_name in weights:
+                src = weights[source_name].astype(np.float16).ravel()[:K_bcast]
+                weights[dname] = np.tile(src.reshape(1, -1), (M_bcast, 1))
+
+    # Identify feature-layout weights
+    feature_weight_names = set()
+    for dname, spec in derived_weights.items():
+        if isinstance(spec, dict) and (
+            spec.get('op') == 'row_broadcast' or spec.get('feature_layout')
+        ):
+            feature_weight_names.add(dname)
+
+    for wname, wdata in weights.items():
+        if wname not in tensor_offsets:
+            continue
+
+        if wname in feature_weight_names:
+            wdata_fp16 = wdata.astype(np.float16) if wdata.dtype != np.float16 else wdata
+            M_fw, K_fw = wdata_fp16.shape
+            K_al_fw = _align_up(K_fw, 16)
+            Mp_fw = _pad_m(M_fw)
+            G_fw = K_al_fw // 8
+            buf = tensor_np_fn(wname, np.float16)
+            if _HAS_NEON:
+                result = scatter_feature_neon(wdata_fp16, M_fw, K_fw, G_fw, Mp_fw)
+                np.copyto(buf[:result.size], result)
+            else:
+                _scatter_to_feature(buf, wdata_fp16, M_fw, K_fw, K_al_fw, Mp_fw, 8)
+            trace_fn('PACK', f"'{wname}'  feature weight {M_fw}x{K_fw}")
+            continue
+
+        buf_view = tensor_buf_view_fn(wname)
+        info = tensor_infos[wname]
+        prec = matmul_weight_precision.get(wname, "float16")
+        desc = pack_weight(buf_view, wdata, wname,
+                           conv2d_weight_meta, conv2d_bias_meta,
+                           info.shape, precision=prec)
+        if desc:
+            trace_fn('PACK', f"'{wname}'  {desc}")
+
+
+def build_io_metadata(plan, activation_names, output_names, input_infos,
+                      output_infos, tensor_offsets, tensor_sizes,
+                      conv2d_input_meta, conv2d_residual_meta,
+                      pool_input_meta, pool_output_meta,
+                      sigmoid_meta, rsqrt_meta,
+                      conv2d_output_meta, matmul_outputs,
+                      int8_matmul_inputs, int8_matmul_outputs):
+    """Build scatter/gather metadata and sync regions.
+
+    Returns (scatter_meta, gather_meta, input_sync_regions, output_sync_regions,
+             output_sync_range).
+    """
+    scatter_meta = {}
+    for name in activation_names:
+        info = input_infos[name]
+        if name in conv2d_residual_meta:
+            N_r, H_out, W_out, N_al, M_pad = conv2d_residual_meta[name]
+            scatter_meta[name] = ('conv2d_residual', N_r, H_out, W_out, N_al, M_pad)
+        elif name in pool_input_meta:
+            C_in, H_in, W_in, C_al = pool_input_meta[name]
+            scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
+        elif name in conv2d_input_meta:
+            C_in, H_in, W_in, C_al = conv2d_input_meta[name]
+            scatter_meta[name] = ('conv2d', C_in, H_in, W_in, C_al)
+        elif len(info.shape) == 2:
+            if info.dtype == 'elementwise':
+                H, C = info.shape
+                C_al = _align_up(C, 16)
+                Mp = _pad_m(H)
+                scatter_meta[name] = ('matmul', H, C, C_al, Mp)
+            else:
+                M, K = info.shape
+                if name in int8_matmul_inputs:
+                    K_al = _align_up(K, 64)
+                else:
+                    K_al = _align_up(K, 32)
+                Mp = _pad_m(M)
+                scatter_meta[name] = ('matmul', M, K, K_al, Mp)
+
+    gather_meta = {}
+    for name in output_names:
+        info = output_infos[name]
+        if name in sigmoid_meta:
+            C_sig, H_out, W_out, C_al, M_pad = sigmoid_meta[name]
+            gather_meta[name] = ('conv2d', C_sig, H_out, W_out, C_al, M_pad)
+        elif name in rsqrt_meta:
+            C_rs, H_out, W_out, C_al, M_pad = rsqrt_meta[name]
+            gather_meta[name] = ('conv2d', C_rs, H_out, W_out, C_al, M_pad)
+        elif name in pool_output_meta:
+            C_pool, H_out, W_out, C_al = pool_output_meta[name]
+            gather_meta[name] = ('pool', C_pool, H_out, W_out, C_al)
+        elif name in conv2d_output_meta:
+            meta = conv2d_output_meta[name]
+            N_conv, H_out, W_out, N_al, M_pad = meta[0], meta[1], meta[2], meta[3], meta[4]
+            gather_meta[name] = ('conv2d', N_conv, H_out, W_out, N_al, M_pad)
+        elif len(info.shape) == 2:
+            if name in matmul_outputs:
+                M, N = info.shape
+                Mp = _pad_m(M)
+                if name in int8_matmul_outputs:
+                    N_al = _align_up(N, 32)
+                    gather_meta[name] = ('matmul', M, N, N_al, Mp, 4)
+                else:
+                    N_al = _align_up(N, 16)
+                    gather_meta[name] = ('matmul', M, N, N_al, Mp, 8)
+            else:
+                H, C = info.shape
+                C_al = _align_up(C, 16)
+                Mp = _pad_m(H)
+                gather_meta[name] = ('matmul', H, C, C_al, Mp, 8)
+
+    input_sync_regions = []
+    for name in activation_names:
+        if name in tensor_offsets:
+            off = tensor_offsets[name]
+            sz = tensor_sizes[name]
+            input_sync_regions.append((off, sz))
+
+    output_sync_regions = []
+    for name in output_names:
+        if name in tensor_offsets:
+            off = tensor_offsets[name]
+            sz = tensor_sizes[name]
+            output_sync_regions.append((off, sz))
+
+    if output_sync_regions:
+        lo = min(o for o, _ in output_sync_regions)
+        hi = max(o + s for o, s in output_sync_regions)
+        output_sync_range = (lo, hi - lo)
+    else:
+        output_sync_range = None
+
+    return (scatter_meta, gather_meta, input_sync_regions,
+            output_sync_regions, output_sync_range)
+
+
+def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
+                        tensor_sizes, gather_meta, int8_matmul_inputs,
+                        int8_matmul_outputs, trace_fn):
+    """Build CPU scatter/gather metadata and execution segments.
+
+    Returns (exec_segments, has_cpu_tasks, cpu_scatter_meta, cpu_gather_meta,
+             cpu_tasks, cpu_task_details).
+    """
+    from npu.backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
+                                      AbstractConv2DTask, AbstractCpuTask)
+
+    cpu_scatter_meta = {}
+    for abstract_task in npu_graph.tasks:
+        if isinstance(abstract_task, AbstractCpuTask):
+            continue
+        for inp_handle in abstract_task.inputs:
+            name = inp_handle.name
+            if name in cpu_scatter_meta:
+                continue
+            shape = inp_handle.shape
+            if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
+                M, K = shape
+                if name in int8_matmul_inputs:
+                    K_al = _align_up(K, 64)
+                else:
+                    K_al = _align_up(K, 32)
+                Mp = _pad_m(M)
+                cpu_scatter_meta[name] = ('matmul', M, K, K_al, Mp)
+            elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
+                H, C = shape
+                C_al = _align_up(C, 16)
+                Mp = _pad_m(H)
+                cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
+
+    cpu_gather_meta = {}
+    for abstract_task in npu_graph.tasks:
+        if isinstance(abstract_task, AbstractCpuTask):
+            continue
+        for out_handle in abstract_task.outputs:
+            name = out_handle.name
+            if name in cpu_gather_meta or name in gather_meta:
+                continue
+            shape = out_handle.shape
+            if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
+                M_g, N_g = shape
+                if name in int8_matmul_outputs:
+                    N_al = _align_up(N_g, 32)
+                    Mp_g = _pad_m(M_g)
+                    cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 4)
+                else:
+                    N_al = _align_up(N_g, 16)
+                    Mp_g = _pad_m(M_g)
+                    cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
+            elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
+                H_g, C_g = shape
+                C_al_g = _align_up(C_g, 16)
+                Mp_g = _pad_m(H_g)
+                cpu_gather_meta[name] = ('matmul', H_g, C_g, C_al_g, Mp_g, 8)
+
+    cpu_tasks = plan.metadata.get('cpu_tasks', {})
+    has_cpu_tasks = len(cpu_tasks) > 0
+
+    exec_segments = []
+    cpu_task_details = []
+
+    if has_cpu_tasks:
+        cpu_positions = plan.metadata.get('cpu_task_positions', {})
+        sg_idx = 0
+
+        for npu_idx, hw_pos in sorted(cpu_positions.items()):
+            npu_groups = []
+            while sg_idx < len(submit_groups):
+                g_start, g_count, g_mask = submit_groups[sg_idx]
+                if g_start + g_count <= hw_pos:
+                    npu_groups.append((g_start, g_count, g_mask))
+                    sg_idx += 1
+                else:
+                    break
+
+            if npu_groups:
+                cpu_task = cpu_tasks[npu_idx]
+                sync_from = []
+                for h in cpu_task.inputs:
+                    if h.name in tensor_offsets:
+                        sync_from.append((tensor_offsets[h.name],
+                                          tensor_sizes[h.name]))
+                exec_segments.append(('npu', npu_groups, sync_from))
+
+            cpu_task = cpu_tasks[npu_idx]
+            inp_names = [h.name for h in cpu_task.inputs]
+            out_names = [h.name for h in cpu_task.outputs]
+            sync_to = []
+            for h in cpu_task.outputs:
+                if h.name in tensor_offsets:
+                    sync_to.append((tensor_offsets[h.name],
+                                    tensor_sizes[h.name]))
+            exec_segments.append(('cpu', cpu_task, inp_names, out_names, sync_to))
+
+        trailing_groups = submit_groups[sg_idx:]
+        if trailing_groups:
+            exec_segments.append(('npu', trailing_groups, []))
+
+        for idx, cpu_task in sorted(cpu_tasks.items()):
+            inp_names = [h.name for h in cpu_task.inputs]
+            out_names = [h.name for h in cpu_task.outputs]
+            cpu_task_details.append((cpu_task, inp_names, out_names))
+
+        trace_fn('CPU', f"{len(cpu_tasks)} CPU tasks, "
+                 f"{len(exec_segments)} execution segments")
+
+    return (exec_segments, has_cpu_tasks, cpu_scatter_meta, cpu_gather_meta,
+            cpu_tasks, cpu_task_details)

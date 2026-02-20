@@ -13,13 +13,8 @@ Tests:
 Usage:
     python3 tests/hardware/test_skip_rmsnorm_npu.py
 """
-import os
 import sys
 import numpy as np
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-sys.path.insert(0, ROOT)
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import SkipRMSNormOp

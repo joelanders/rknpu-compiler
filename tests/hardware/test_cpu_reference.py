@@ -1,41 +1,12 @@
 #!/usr/bin/env python3
 """CPU-only reference for first few layers to check if blowup is inherent."""
-import os, sys, json, struct
+import os, sys, json
 import numpy as np
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-sys.path.insert(0, ROOT)
+from conftest import cpu_rmsnorm, cpu_silu
+from npu.utils.safetensors import load_safetensors_tensor
 
 MODEL_DIR = os.path.expanduser("~/code/SmolVLM2-2.2B-Instruct")
-
-
-def load_safetensors_tensor(path, name):
-    with open(path, 'rb') as f:
-        header_size = struct.unpack('<Q', f.read(8))[0]
-        header = json.loads(f.read(header_size))
-        data_offset = 8 + header_size
-        info = header[name]
-        dtype_str, shape = info['dtype'], info['shape']
-        start, end = info['data_offsets']
-        f.seek(data_offset + start)
-        raw = f.read(end - start)
-        if dtype_str == 'BF16':
-            bf16 = np.frombuffer(raw, dtype=np.uint16)
-            return (bf16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
-        dtype_map = {'F16': np.float16, 'F32': np.float32}
-        return np.frombuffer(raw, dtype=dtype_map[dtype_str]).reshape(shape)
-
-
-def cpu_rmsnorm(x_fp16, w_fp16, eps=1e-5):
-    x = x_fp16.astype(np.float32)
-    w = w_fp16.astype(np.float32)
-    var = np.mean(x ** 2, axis=-1, keepdims=True)
-    return ((x / np.sqrt(var + eps)) * w).astype(np.float16)
-
-
-def cpu_silu(x):
-    return x / (1.0 + np.exp(-x))
 
 
 # Load index
@@ -86,7 +57,7 @@ for i in range(10):
 
     # Forward pass (all FP32 except where noted)
     # 1. RMSNorm
-    h = cpu_rmsnorm(x, norm1_w)  # returns FP16
+    h = cpu_rmsnorm(x, norm1_w)
 
     # 2. QKV (simplified: no RoPE, no attention, just v passthrough for single token)
     h32 = h.astype(np.float32)

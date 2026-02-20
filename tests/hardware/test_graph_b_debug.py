@@ -6,22 +6,12 @@ import numpy as np
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
-
 sys.path.insert(0, os.path.join(ROOT, "tests/hardware"))
+
+from conftest import cpu_rmsnorm, cpu_silu
 from run_smolvlm2_npu import build_mlp_block_graph
 
 from npu.runtime.compiled import CompiledModel
-
-
-def cpu_rmsnorm(x, w, eps=1e-5):
-    x32 = x.astype(np.float32)
-    w32 = w.astype(np.float32)
-    rms = np.sqrt((x32 ** 2).mean(axis=-1, keepdims=True) + eps)
-    return (x32 / rms * w32)
-
-
-def cpu_silu(x):
-    return x * (1.0 / (1.0 + np.exp(-x)))
 
 
 H = 2048

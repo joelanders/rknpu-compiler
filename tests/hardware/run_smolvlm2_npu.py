@@ -18,9 +18,7 @@ Usage:
     python3 tests/hardware/run_smolvlm2_npu.py --max-tokens 100
 """
 import argparse
-import json
 import os
-import struct
 import sys
 import time
 
@@ -30,73 +28,17 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 
+from npu.utils.safetensors import load_safetensors_tensor as _load_safetensors_tensor
+from npu.utils.safetensors import build_weight_index as _build_weight_index
+from npu.utils.rope import build_rope_cache, apply_rope as _apply_rope
+
 # ── Model path ────────────────────────────────────────────────────────────────
 MODEL_DIR = os.path.expanduser("~/code/SmolVLM2-2.2B-Instruct")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Safetensors loading (no torch dependency)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _load_safetensors_tensor(path, name):
-    """Load a single tensor from a safetensors file."""
-    with open(path, 'rb') as f:
-        header_size = struct.unpack('<Q', f.read(8))[0]
-        header = json.loads(f.read(header_size))
-        data_offset = 8 + header_size
-        info = header[name]
-        dtype_str, shape = info['dtype'], info['shape']
-        start, end = info['data_offsets']
-        dtype_map = {'F16': np.float16, 'F32': np.float32, 'BF16': None}
-        f.seek(data_offset + start)
-        raw = f.read(end - start)
-        if dtype_str == 'BF16':
-            bf16 = np.frombuffer(raw, dtype=np.uint16)
-            return (bf16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
-        return np.frombuffer(raw, dtype=dtype_map[dtype_str]).reshape(shape)
-
-
-def _build_weight_index(model_dir):
-    """Map tensor names → safetensors file paths."""
-    index_path = os.path.join(model_dir, "model.safetensors.index.json")
-    with open(index_path) as f:
-        index = json.load(f)
-    return {name: os.path.join(model_dir, fname)
-            for name, fname in index['weight_map'].items()}
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# RoPE (Rotary Position Embeddings)
-# ══════════════════════════════════════════════════════════════════════════════
-
 def _build_rope_cache(max_seq_len, head_dim, rope_theta=130000.0):
-    """Pre-compute cos/sin tables for RoPE."""
-    dim = head_dim
-    freqs = 1.0 / (rope_theta ** (np.arange(0, dim, 2, dtype=np.float32) / dim))
-    t = np.arange(max_seq_len, dtype=np.float32)
-    angles = np.outer(t, freqs)  # [max_seq, dim//2]
-    cos = np.cos(angles).astype(np.float32)  # [max_seq, dim//2]
-    sin = np.sin(angles).astype(np.float32)
-    return cos, sin
-
-
-def _apply_rope(x, cos, sin, position):
-    """Apply rotary embeddings to x at given position.
-
-    x: [n_heads, 1, head_dim] or [n_heads, seq_len, head_dim]
-    Returns same shape.
-    """
-    d2 = x.shape[-1] // 2
-    x1 = x[..., :d2]
-    x2 = x[..., d2:]
-    # cos/sin are [seq_len, dim//2], index by position
-    if np.isscalar(position):
-        c = cos[position]  # [dim//2]
-        s = sin[position]
-    else:
-        c = cos[position]  # [seq_len, dim//2]
-        s = sin[position]
-    return np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], axis=-1)
+    """SmolVLM2 RoPE with theta=130000."""
+    return build_rope_cache(max_seq_len, head_dim, rope_theta=rope_theta)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

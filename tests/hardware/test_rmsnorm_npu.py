@@ -12,26 +12,15 @@ Tests:
 Usage:
     python3 tests/hardware/test_rmsnorm_npu.py
 """
-import os
 import sys
 import numpy as np
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-sys.path.insert(0, ROOT)
+from conftest import cpu_rmsnorm
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import RMSNormOp
 from npu.ir.graph import OpGraph
 from npu.runtime.compiled import CompiledModel
-
-
-def cpu_rmsnorm(x, weight, eps=1e-5):
-    """Reference RMSNorm in float32."""
-    x32 = x.astype(np.float32)
-    w32 = weight.astype(np.float32)
-    rms = np.sqrt((x32 ** 2).mean(axis=-1, keepdims=True) + eps)
-    return (x32 / rms * w32).astype(np.float32)
 
 
 def test_rmsnorm(M, K, eps=1e-5, label=""):

@@ -19,10 +19,6 @@ import os
 import sys
 import numpy as np
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
-sys.path.insert(0, ROOT)
-
 from npu.backend.alignment import align_up, pad_m
 from npu.backend.regcmd_gen import (
     RegCmdGenerator, _numpy_to_regcmds, _make_task, npuop,

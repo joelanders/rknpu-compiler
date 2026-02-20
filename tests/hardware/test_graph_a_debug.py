@@ -6,18 +6,12 @@ import numpy as np
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
-
 sys.path.insert(0, os.path.join(ROOT, "tests/hardware"))
+
+from conftest import cpu_rmsnorm
 from run_smolvlm2_npu import build_attn_input_graph, _cpu_rmsnorm
 
 from npu.runtime.compiled import CompiledModel
-
-
-def cpu_rmsnorm_ref(x, w, eps=1e-5):
-    x32 = x.astype(np.float32)
-    w32 = w.astype(np.float32)
-    rms = np.sqrt((x32 ** 2).mean(axis=-1, keepdims=True) + eps)
-    return (x32 / rms * w32).astype(np.float32)
 
 
 H = 2048
@@ -29,7 +23,7 @@ W_k = np.random.randn(H, H).astype(np.float16) * 0.02
 W_v = np.random.randn(H, H).astype(np.float16) * 0.02
 
 # CPU reference
-h_ref = cpu_rmsnorm_ref(x, rms_w)
+h_ref = cpu_rmsnorm(x, rms_w)
 q_ref = (h_ref.astype(np.float16).astype(np.float32) @ W_q.astype(np.float32))
 k_ref = (h_ref.astype(np.float16).astype(np.float32) @ W_k.astype(np.float32))
 v_ref = (h_ref.astype(np.float16).astype(np.float32) @ W_v.astype(np.float32))

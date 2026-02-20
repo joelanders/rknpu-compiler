@@ -385,7 +385,7 @@ class Device:
 
     # -- buffer management -------------------------------------------------
 
-    def alloc(self, size, flags=MEM_DEFAULT):
+    def alloc(self, size, flags=MEM_DEFAULT, core_mask=0):
         """Allocate a DMA buffer and mmap it into user space.
 
         Returns a :class:`Buffer` (check ``.valid`` on failure).
@@ -396,7 +396,7 @@ class Device:
             debug.log_alloc(buf)
             return buf
 
-        buf = self._alloc_raw(size, flags)
+        buf = self._alloc_raw(size, flags, core_mask)
 
         # If the buffer's usable range exceeds the IOMMU limit, pad the
         # allocation so the kernel places it at a lower IOVA base.
@@ -404,15 +404,16 @@ class Device:
             padding = (buf.dma_addr + size) - IOVA_LIMIT
             padding = (padding + 0xFFF) & ~0xFFF  # round up to page
             self.free(buf)
-            buf = self._alloc_raw(size + padding, flags)
+            buf = self._alloc_raw(size + padding, flags, core_mask)
 
         debug.log_alloc(buf)
         return buf
 
-    def _alloc_raw(self, size, flags):
+    def _alloc_raw(self, size, flags, core_mask=0):
         """Low-level DMA buffer allocation (no IOVA limit check)."""
         # Step 1: create kernel DMA memory.
         mc = _RknpuMemCreate(flags=flags, size=size)
+        mc.core_mask = core_mask
         try:
             fcntl.ioctl(self.fd, _CMD_MEM_CREATE, mc)
         except OSError as exc:

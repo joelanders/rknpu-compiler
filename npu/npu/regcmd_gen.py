@@ -1171,7 +1171,7 @@ class RegCmdGenerator:
             surf_stride = M_pad * C2 * 2
 
         # Use reference gen_lut_execute with rsqrt-specific parameters:
-        # bn_mul_cfg = 0x5C000000 (prescale=256.0, FP16 0x5C00 in upper 16 bits)
+        # bn_mul_cfg = 0x70000000 (prescale=8192.0, FP16 0x7000 in upper 16 bits)
         # ew_cfg = 0x300 (LUT mode, same as sigmoid)
         # All slope params = 0 (saturate at LUT edges)
         ops = np.zeros(REF_REGCMD_COUNT_EW, dtype=np.uint64)
@@ -1180,7 +1180,7 @@ class RegCmdGenerator:
             cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
             src_dma=src_dma, dst_dma=dst_dma,
             surf_stride=surf_stride,
-            bn_mul_cfg=0x5C000000,      # rsqrt pre-scale (prescale=256)
+            bn_mul_cfg=0x70000000,      # rsqrt pre-scale (prescale=8192)
             ew_cfg=0x300,               # LUT mode
             lut_le_slope_scale=0,       # saturate at LE edge
             lut_le_slope_shift=0,

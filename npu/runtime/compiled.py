@@ -283,7 +283,7 @@ class CompiledModel:
         self._trace_log('INIT', f"Opened NPU device (fd={self.device.fd})")
 
         # ONE buffer for all tensors
-        self.mem = self.device.alloc(total_size)
+        self.mem = self.device.alloc(total_size, core_mask=self.core_mask)
         self._trace_log('ALLOC', f"tensor_buf  {total_size}B  dma@0x{self.mem.dma_addr:x}")
 
         kv_meta = plan.metadata.get('kv_cache')
@@ -302,13 +302,13 @@ class CompiledModel:
 
         # RegCmd buffer
         regcmd_size = len(plan.regcmd_buffer)
-        self.regcmd_buf = self.device.alloc(regcmd_size)
+        self.regcmd_buf = self.device.alloc(regcmd_size, core_mask=self.core_mask)
         self._trace_log('ALLOC', f"regcmd_buf  {regcmd_size}B  dma@0x{self.regcmd_buf.dma_addr:x}")
 
         # Task struct buffer
         num_tasks = len(plan.tasks)
         task_struct_size = ctypes.sizeof(RknpuTask)
-        self.task_buf = self.device.alloc(num_tasks * task_struct_size, flags=MEM_TASK)
+        self.task_buf = self.device.alloc(num_tasks * task_struct_size, flags=MEM_TASK, core_mask=self.core_mask)
         self._trace_log('ALLOC', f"task_buf  {num_tasks}×{task_struct_size}B  dma@0x{self.task_buf.dma_addr:x}")
 
         # ------------------------------------------------------------------
@@ -347,7 +347,7 @@ class CompiledModel:
             if 'lut_upload' in name or 'lut_exec' in name:
                 regcmd_offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
                 n_cmds = len(plan.tasks[i].regcmds)
-                lut_buf = self.device.alloc(n_cmds * 8)
+                lut_buf = self.device.alloc(n_cmds * 8, core_mask=self.core_mask)
                 lut_arr = lut_buf.as_np(np.uint64, count=n_cmds)
                 lut_arr[:] = regcmd_array[regcmd_offset:regcmd_offset + n_cmds]
                 self.device.sync_to_device(lut_buf)
@@ -377,6 +377,12 @@ class CompiledModel:
         # (NPU hangs with ETIMEDOUT if attempted).
         # CPU task positions also act as group breaks (segmented execution).
         lut_indices = lut_upload_indices | lut_execute_indices
+
+        # Multi-core submit breaks when a graph contains LUT operations
+        # (DPU SRAM is per-core; rsqrt/sigmoid LUT loads are not visible
+        # across cores).  Fall back to single-core submit for such graphs.
+        self._submit_core_mask = 0x1 if lut_indices else self.core_mask
+
         cpu_break_positions = set(
             plan.metadata.get('cpu_task_positions', {}).values()
         )
@@ -462,6 +468,9 @@ class CompiledModel:
             if isinstance(spec, np.ndarray):
                 # Direct constant (e.g., W_neg_mean, W_pos_mean)
                 weights[dname] = spec
+            elif isinstance(spec, dict) and 'data' in spec:
+                # Direct constant with metadata (e.g., prescale with feature_layout)
+                weights[dname] = spec['data']
             elif isinstance(spec, dict) and spec.get('op') == 'row_broadcast':
                 # Row-broadcast: tile [K] → [M, K]
                 source_name = spec['source']
@@ -475,7 +484,9 @@ class CompiledModel:
         # These need scatter_feature packing instead of pack_weights_fp16.
         feature_weight_names = set()
         for dname, spec in derived_weights.items():
-            if isinstance(spec, dict) and spec.get('op') == 'row_broadcast':
+            if isinstance(spec, dict) and (
+                spec.get('op') == 'row_broadcast' or spec.get('feature_layout')
+            ):
                 feature_weight_names.add(dname)
 
         for wname, wdata in weights.items():
@@ -825,7 +836,7 @@ class CompiledModel:
                 self._trace_log('GROUP', f"submit group {g_idx}: task_start={g_start} count={g_count}")
                 hw_ns = self.device.submit(
                     self.task_buf,
-                    core_mask=self.core_mask,
+                    core_mask=self._submit_core_mask,
                     num_tasks=g_count,
                     task_start=g_start,
                 )
@@ -852,7 +863,7 @@ class CompiledModel:
                         self._trace_log('SEG_NPU', f"submit task_start={g_start} count={g_count}")
                         hw_ns = self.device.submit(
                             self.task_buf,
-                            core_mask=self.core_mask,
+                            core_mask=self._submit_core_mask,
                             num_tasks=g_count,
                             task_start=g_start,
                         )
@@ -970,7 +981,7 @@ class CompiledModel:
         if not self._has_cpu_tasks:
             for g_start, g_count in groups:
                 hw_ns = self.device.submit(
-                    self.task_buf, core_mask=self.core_mask,
+                    self.task_buf, core_mask=self._submit_core_mask,
                     num_tasks=g_count, task_start=g_start)
                 total_hw_ns += hw_ns or 0
         else:
@@ -980,7 +991,7 @@ class CompiledModel:
                     _, seg_groups, sync_from = seg
                     for g_start, g_count in seg_groups:
                         hw_ns = self.device.submit(
-                            self.task_buf, core_mask=self.core_mask,
+                            self.task_buf, core_mask=self._submit_core_mask,
                             num_tasks=g_count, task_start=g_start)
                         total_hw_ns += hw_ns or 0
                     for off, sz in sync_from:

@@ -130,6 +130,10 @@ if __name__ == "__main__":
     ok3, nt3, ng3 = test_rmsnorm(1, 128, label="Minimal K")
     results.append(("Minimal [1,128]", ok3, nt3, ng3))
 
+    # Test 4: SmolVLM2 decode dimensions (K=2048)
+    ok4, nt4, ng4 = test_rmsnorm(1, 2048, label="SmolVLM2 decode (K=2048)")
+    results.append(("SmolVLM2 [1,2048]", ok4, nt4, ng4))
+
     print("\n" + "=" * 60)
     print("SUMMARY")
     print("=" * 60)

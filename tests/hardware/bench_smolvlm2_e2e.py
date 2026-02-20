@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""SmolVLM2-2.2B: head-to-head NPU benchmark.
+"""SmolVLM2-2.2B: head-to-head NPU benchmark with datatype sweep.
 
-Compares Rockchip RKLLM (W8A8) vs our NPU compiler (FP16) on the
-SmolVLM2-2.2B decoder, both using 3 NPU cores.
+Sweeps FP16 and W8A8 for our NPU compiler and compares against
+Rockchip RKLLM (W8A8 only) on SmolVLM2-2.2B decoder, all using
+3 NPU cores.
 
 RKLLM runs the full model end-to-end. Our compiler benchmarks one
 decoder layer (all 7 matmuls + norms + activations) and projects to
@@ -230,21 +231,17 @@ def run_rkllm_decoder(image_embed, n_image_tokens, embed_size,
 # Our NPU Compiler — decoder layer benchmark (SmolVLM2-2.2B dimensions)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def benchmark_our_compiler(n_iter=50, warmup=10):
+def benchmark_our_compiler(precision="int8", n_iter=50, warmup=10):
     """Compile and benchmark one SmolVLM2-2.2B decoder layer on our NPU.
 
-    Uses W8A8 INT8 matmuls (matching RKLLM) with 3 NPU cores.
-    Tasks are distributed across cores for parallel execution.
+    Args:
+        precision: "int8" (W8A8) or "float16" (W16A16) for matmul weights.
+        n_iter: Number of benchmark iterations.
+        warmup: Number of warmup iterations.
 
-    INT8 matmul outputs INT32 (hardware constraint — no DPU INT32→FP16).
-    Graph is structured with decoupled FP16 inputs between stages:
-      - Q/K/V projections: INT8 matmul from RMSNorm FP16 output
-      - O_proj: INT8 matmul from separate FP16 input (attention output)
-      - SkipRMSNorm: FP16 from separate input (dequantized O_proj)
-      - gate/up: INT8 matmul from SkipRMSNorm FP16 output
-      - down_proj: INT8 matmul from separate FP16 input (SiLU*gate)
-
-    At M=1 decode, DDR bandwidth dominates — SiLU + gate_mul take ~0.01ms.
+    At M=1 decode, DDR bandwidth dominates. INT8 halves weight reads.
+    INT8 matmul outputs INT32 (hardware constraint), so graph uses
+    decoupled FP16 inputs between stages. FP16 matmul outputs FP16.
     """
     from npu.ir.tensors import Tensor
     from npu.ir.graph import OpGraph
@@ -252,63 +249,57 @@ def benchmark_our_compiler(n_iter=50, warmup=10):
     from npu.runtime.compiled import CompiledModel
 
     M = 1
+    is_int8 = (precision == "int8")
+    w_dtype = "int8" if is_int8 else "float16"
     t = lambda name, shape, dtype="float16": Tensor(name, shape, dtype)
 
     # ── Attention block ──────────────────────────────────────────────────
-    t_x    = t("x",         (M, HIDDEN))           # input activation
-    t_rw1  = t("rms1_w",    (HIDDEN,))              # RMSNorm weight
-    t_h    = t("h",         (M, HIDDEN))            # RMSNorm output (FP16)
-    t_Wq   = t("W_q",       (HIDDEN, HIDDEN), "int8")
-    t_q    = t("q",         (M, HIDDEN))            # Q projection output (INT32)
-    t_Wk   = t("W_k",       (HIDDEN, HIDDEN), "int8")
-    t_k    = t("k",         (M, HIDDEN))            # K projection output (INT32)
-    t_Wv   = t("W_v",       (HIDDEN, HIDDEN), "int8")
-    t_v    = t("v",         (M, HIDDEN))            # V projection output (INT32)
-    # O_proj input: FP16 (from attention mechanism, not INT32 q)
-    t_h_attn = t("h_attn",  (M, HIDDEN))            # attention output (FP16 input)
-    t_Wo   = t("W_o",       (HIDDEN, HIDDEN), "int8")
-    t_o    = t("o",         (M, HIDDEN))            # O projection output (INT32)
+    t_x    = t("x",         (M, HIDDEN))
+    t_rw1  = t("rms1_w",    (HIDDEN,))
+    t_h    = t("h",         (M, HIDDEN))
+    t_Wq   = t("W_q",       (HIDDEN, HIDDEN), w_dtype)
+    t_q    = t("q",         (M, HIDDEN))
+    t_Wk   = t("W_k",       (HIDDEN, HIDDEN), w_dtype)
+    t_k    = t("k",         (M, HIDDEN))
+    t_Wv   = t("W_v",       (HIDDEN, HIDDEN), w_dtype)
+    t_v    = t("v",         (M, HIDDEN))
+    t_h_attn = t("h_attn",  (M, HIDDEN))
+    t_Wo   = t("W_o",       (HIDDEN, HIDDEN), w_dtype)
+    t_o    = t("o",         (M, HIDDEN))
 
     # ── SkipRMSNorm ──────────────────────────────────────────────────────
-    # Input: FP16 (from O_proj dequant, not raw INT32)
-    t_o_fp16 = t("o_fp16",  (M, HIDDEN))            # dequantized O_proj output
+    t_o_fp16 = t("o_fp16",  (M, HIDDEN))
     t_res  = t("residual",  (M, HIDDEN))
     t_rw2  = t("rms2_w",    (HIDDEN,))
-    t_h2   = t("h2",        (M, HIDDEN))            # SkipRMSNorm output (FP16)
-    t_rs2  = t("res2",      (M, HIDDEN))            # residual output (FP16)
+    t_h2   = t("h2",        (M, HIDDEN))
+    t_rs2  = t("res2",      (M, HIDDEN))
 
     # ── MLP block ────────────────────────────────────────────────────────
-    t_Wg   = t("W_gate",    (HIDDEN, MLP_DIM), "int8")
-    t_gate = t("gate",      (M, MLP_DIM))           # gate projection output (INT32)
-    t_Wu   = t("W_up",      (HIDDEN, MLP_DIM), "int8")
-    t_up   = t("up",        (M, MLP_DIM))           # up projection output (INT32)
-    # down_proj input: FP16 (from SiLU*gate dequant, not INT32)
-    t_h_mlp = t("h_mlp",   (M, MLP_DIM))            # gated MLP output (FP16 input)
-    t_Wd   = t("W_down",    (MLP_DIM, HIDDEN), "int8")
-    t_dn   = t("down",      (M, HIDDEN))            # down projection output (INT32)
+    t_Wg   = t("W_gate",    (HIDDEN, MLP_DIM), w_dtype)
+    t_gate = t("gate",      (M, MLP_DIM))
+    t_Wu   = t("W_up",      (HIDDEN, MLP_DIM), w_dtype)
+    t_up   = t("up",        (M, MLP_DIM))
+    t_h_mlp = t("h_mlp",   (M, MLP_DIM))
+    t_Wd   = t("W_down",    (MLP_DIM, HIDDEN), w_dtype)
+    t_dn   = t("down",      (M, HIDDEN))
 
     graph = OpGraph()
     for tensor in [t_x, t_res, t_rw1, t_Wq, t_Wk, t_Wv, t_h_attn, t_Wo,
                    t_o_fp16, t_rw2, t_Wg, t_Wu, t_h_mlp, t_Wd]:
         graph.add_tensor(tensor)
 
-    # Attention: RMSNorm → Q/K/V projections
     graph.add_op(RMSNormOp(name="rms1", input=t_x, weight=t_rw1, output=t_h, eps=EPS))
-    graph.add_op(MatmulOp(name="q_proj", A=t_h, B=t_Wq, C=t_q, precision="int8"))
-    graph.add_op(MatmulOp(name="k_proj", A=t_h, B=t_Wk, C=t_k, precision="int8"))
-    graph.add_op(MatmulOp(name="v_proj", A=t_h, B=t_Wv, C=t_v, precision="int8"))
-    # O_proj reads from h_attn (FP16), not from q (INT32)
-    graph.add_op(MatmulOp(name="o_proj", A=t_h_attn, B=t_Wo, C=t_o, precision="int8"))
+    graph.add_op(MatmulOp(name="q_proj", A=t_h, B=t_Wq, C=t_q, precision=precision))
+    graph.add_op(MatmulOp(name="k_proj", A=t_h, B=t_Wk, C=t_k, precision=precision))
+    graph.add_op(MatmulOp(name="v_proj", A=t_h, B=t_Wv, C=t_v, precision=precision))
+    graph.add_op(MatmulOp(name="o_proj", A=t_h_attn, B=t_Wo, C=t_o, precision=precision))
 
-    # SkipRMSNorm reads from o_fp16 (FP16), not from o (INT32)
     graph.add_op(SkipRMSNormOp(name="rms2", input=t_o_fp16, residual=t_res, weight=t_rw2,
                                 output=t_h2, residual_out=t_rs2, eps=EPS))
 
-    # MLP: gate/up projections read from h2 (FP16)
-    graph.add_op(MatmulOp(name="gate_proj", A=t_h2, B=t_Wg, C=t_gate, precision="int8"))
-    graph.add_op(MatmulOp(name="up_proj", A=t_h2, B=t_Wu, C=t_up, precision="int8"))
-    # down_proj reads from h_mlp (FP16), not from gate*up (INT32)
-    graph.add_op(MatmulOp(name="down_proj", A=t_h_mlp, B=t_Wd, C=t_dn, precision="int8"))
+    graph.add_op(MatmulOp(name="gate_proj", A=t_h2, B=t_Wg, C=t_gate, precision=precision))
+    graph.add_op(MatmulOp(name="up_proj", A=t_h2, B=t_Wu, C=t_up, precision=precision))
+    graph.add_op(MatmulOp(name="down_proj", A=t_h_mlp, B=t_Wd, C=t_dn, precision=precision))
 
     graph.set_inputs(["x", "residual", "rms1_w", "W_q", "W_k", "W_v",
                        "h_attn", "W_o", "o_fp16", "rms2_w",
@@ -316,32 +307,36 @@ def benchmark_our_compiler(n_iter=50, warmup=10):
     graph.set_outputs(["q", "k", "v", "o", "gate", "up", "down", "res2"])
 
     np.random.seed(42)
-    # Quantize weights to INT8 (simple scale+clip, same as RKLLM W8A8)
+
     def quantize_int8(shape):
         w_fp = np.random.randn(*shape).astype(np.float32) * 0.02
         scale = np.abs(w_fp).max() / 127.0
         return np.clip(np.round(w_fp / scale), -128, 127).astype(np.int8)
 
+    def rand_fp16(shape):
+        return (np.random.randn(*shape) * 0.02).astype(np.float16)
+
+    make_weight = quantize_int8 if is_int8 else rand_fp16
+
     weights = {
         'rms1_w':  np.random.randn(HIDDEN).astype(np.float16) * 0.1,
-        'W_q':     quantize_int8((HIDDEN, HIDDEN)),
-        'W_k':     quantize_int8((HIDDEN, HIDDEN)),
-        'W_v':     quantize_int8((HIDDEN, HIDDEN)),
-        'W_o':     quantize_int8((HIDDEN, HIDDEN)),
+        'W_q':     make_weight((HIDDEN, HIDDEN)),
+        'W_k':     make_weight((HIDDEN, HIDDEN)),
+        'W_v':     make_weight((HIDDEN, HIDDEN)),
+        'W_o':     make_weight((HIDDEN, HIDDEN)),
         'rms2_w':  np.random.randn(HIDDEN).astype(np.float16) * 0.1,
-        'W_gate':  quantize_int8((HIDDEN, MLP_DIM)),
-        'W_up':    quantize_int8((HIDDEN, MLP_DIM)),
-        'W_down':  quantize_int8((MLP_DIM, HIDDEN)),
+        'W_gate':  make_weight((HIDDEN, MLP_DIM)),
+        'W_up':    make_weight((HIDDEN, MLP_DIM)),
+        'W_down':  make_weight((MLP_DIM, HIDDEN)),
     }
 
-    weight_bytes_int8 = sum(w.nbytes for w in weights.values()
-                            if w.dtype == np.int8)
+    matmul_weight_names = ['W_q', 'W_k', 'W_v', 'W_o', 'W_gate', 'W_up', 'W_down']
+    weight_bytes = sum(weights[n].nbytes for n in matmul_weight_names)
 
     t0 = time.perf_counter()
     model = CompiledModel(graph, weights=weights, core_mask=0x7, trace=False)
     compile_ms = (time.perf_counter() - t0) * 1000
 
-    # Write activation inputs (FP16)
     x = np.random.randn(M, HIDDEN).astype(np.float16)
     residual = np.random.randn(M, HIDDEN).astype(np.float16)
     h_attn = np.random.randn(M, HIDDEN).astype(np.float16)
@@ -368,11 +363,12 @@ def benchmark_our_compiler(n_iter=50, warmup=10):
     num_tasks = model._num_tasks
     model.close()
     return {
+        'precision': precision,
         'compile_ms': compile_ms,
         'num_tasks': num_tasks,
         'wall_times': wall_times,
         'hw_times': hw_times,
-        'weight_bytes': weight_bytes_int8,
+        'weight_bytes': weight_bytes,
     }
 
 
@@ -404,7 +400,7 @@ def compute_weight_bytes_per_layer():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="SmolVLM2-2.2B: Rockchip vs Our NPU Compiler")
+        description="SmolVLM2-2.2B: datatype sweep NPU benchmark")
     parser.add_argument("--image", default="Moon.jpg")
     parser.add_argument("--prompt", default="Describe this image in detail.")
     parser.add_argument("--max-tokens", type=int, default=50)
@@ -418,11 +414,10 @@ def main():
         sys.exit(1)
 
     print("=" * 70)
-    print("  SmolVLM2-2.2B Decoder: Head-to-Head NPU Benchmark")
+    print("  SmolVLM2-2.2B Decoder: Datatype Sweep NPU Benchmark")
     print("=" * 70)
     print(f"  Model:  SmolVLM2-2.2B (SmolLM2-1.7B, 24 layers)")
     print(f"  Image:  {os.path.basename(image_path)}")
-    print(f"  Prompt: {args.prompt}")
 
     # ══════════════════════════════════════════════════════════════════════
     # Vision Encoder (RKNN FP16, 3 cores — shared)
@@ -451,7 +446,6 @@ def main():
 
     rkllm_pertok = 0.0
     rkllm_tps = 0.0
-    rkllm_text = ""
     rkllm_measured = False
 
     if not RKLLM_MODEL or not os.path.exists(RKLLM_MODEL):
@@ -472,7 +466,6 @@ def main():
             prefill_tok = perf.get('prefill_tokens', 0)
             rkllm_tps = (gen_tok / (gen_ms / 1000)) if gen_ms > 0 else 0
             rkllm_pertok = (gen_ms / gen_tok) if gen_tok > 0 else 0
-            rkllm_text = rkllm_result['output_text']
             rkllm_measured = True
 
             rkllm_per_layer = rkllm_pertok / NUM_LAYERS
@@ -480,76 +473,127 @@ def main():
             print(f"  Decode:          {gen_ms:7.0f} ms  ({gen_tok} tokens)")
             print(f"  Per-token:       {rkllm_pertok:7.1f} ms  ({rkllm_tps:.1f} tok/s)")
             print(f"  Per-layer:       {rkllm_per_layer:7.2f} ms  ({rkllm_pertok:.1f}/{NUM_LAYERS})")
-            print(f"  Output: {rkllm_text[:80]}{'...' if len(rkllm_text) > 80 else ''}")
+            print(f"  Output: {rkllm_result['output_text'][:80]}")
 
     # ══════════════════════════════════════════════════════════════════════
-    # Our NPU Compiler (W8A8, 3 NPU cores)
+    # Our NPU Compiler — sweep FP16 and W8A8
+    # ══════════════════════════════════════════════════════════════════════
+    precisions = ["float16", "int8"]
+    results = {}
+
+    for prec in precisions:
+        label = "W8A8" if prec == "int8" else "FP16"
+        print()
+        print("─" * 70)
+        print(f"  OUR NPU COMPILER ({label}, 3 NPU cores)")
+        print("─" * 70)
+        print(f"  Compiling decoder layer (hidden={HIDDEN}, MLP={MLP_DIM})...")
+
+        r = benchmark_our_compiler(precision=prec, n_iter=args.n, warmup=args.warmup)
+        wall = np.mean(r['wall_times'])
+        hw = np.mean(r['hw_times'])
+        wall_p50 = np.percentile(r['wall_times'], 50)
+        proj_24l = wall * NUM_LAYERS
+        tps = 1000.0 / proj_24l
+
+        results[prec] = {
+            'wall': wall, 'hw': hw, 'wall_p50': wall_p50,
+            'proj_24l': proj_24l, 'tps': tps,
+            'num_tasks': r['num_tasks'],
+            'weight_bytes': r['weight_bytes'],
+            'compile_ms': r['compile_ms'],
+        }
+
+        print(f"  Tasks:           {r['num_tasks']} HW, 0 CPU")
+        print(f"  Per-layer wall:  {wall:.2f} ms  (P50: {wall_p50:.2f} ms)")
+        print(f"  Per-layer HW:    {hw:.2f} ms")
+        print(f"  NPU utilization: {hw/wall*100:.0f}%")
+        print(f"  Projected 24L:   {proj_24l:.1f} ms  ({tps:.1f} tok/s)")
+        print(f"  Weight data:     {r['weight_bytes']/1e6:.1f} MB/layer")
+
+    # ══════════════════════════════════════════════════════════════════════
+    # COMPARISON TABLE
     # ══════════════════════════════════════════════════════════════════════
     print()
-    print("─" * 70)
-    print("  OUR NPU COMPILER (W8A8, 3 NPU cores)")
-    print("─" * 70)
-
-    print(f"  Compiling decoder layer (hidden={HIDDEN}, MLP={MLP_DIM})...")
-    our = benchmark_our_compiler(n_iter=args.n, warmup=args.warmup)
-    our_wall = np.mean(our['wall_times'])
-    our_hw = np.mean(our['hw_times'])
-    our_wall_p50 = np.percentile(our['wall_times'], 50)
-
-    our_24layer_ms = our_wall * NUM_LAYERS
-    our_tps = 1000.0 / our_24layer_ms
-
-    print(f"  Tasks:           {our['num_tasks']} HW, 0 CPU")
-    print(f"  Per-layer wall:  {our_wall:.2f} ms  (P50: {our_wall_p50:.2f} ms)")
-    print(f"  Per-layer HW:    {our_hw:.2f} ms")
-    print(f"  NPU utilization: {our_hw/our_wall*100:.0f}%")
-    print(f"  Projected 24L:   {our_24layer_ms:.1f} ms  ({our_tps:.1f} tok/s)")
-
-    # ══════════════════════════════════════════════════════════════════════
-    # HEAD-TO-HEAD COMPARISON
-    # ══════════════════════════════════════════════════════════════════════
-    print()
-    print("═" * 70)
-    print("  HEAD-TO-HEAD COMPARISON")
-    print("═" * 70)
+    print("=" * 70)
+    print("  DATATYPE SWEEP COMPARISON")
+    print("=" * 70)
 
     bw = compute_weight_bytes_per_layer()
-    bw_fp16_mb = bw['fp16_bytes'] / 1e6
-    bw_w8a8_mb = bw['w8a8_bytes'] / 1e6
+    fp16 = results["float16"]
+    int8 = results["int8"]
 
     print()
-    print(f"                        Rockchip RKLLM    Our Compiler")
-    print(f"                        ──────────────    ────────────")
-    print(f"  Quantization          W8A8 (8-bit)      W8A8 (8-bit)")
-    print(f"  NPU cores             3                 3")
-    print(f"  Matmul projections    7                 7 (Q/K/V/O + gate/up/down)")
-    if rkllm_measured:
-        rkllm_pl = rkllm_pertok / NUM_LAYERS
-        print(f"  Per-layer             {rkllm_pl:6.2f} ms          {our_wall:6.2f} ms")
-        print(f"  Per-token (24L)       {rkllm_pertok:6.1f} ms         {our_24layer_ms:6.1f} ms")
-        print(f"  Throughput            {rkllm_tps:6.1f} tok/s       {our_tps:6.1f} tok/s")
-    else:
-        print(f"  Per-layer             (not measured)    {our_wall:6.2f} ms")
-        print(f"  Throughput            (not measured)    {our_tps:6.1f} tok/s")
+    W = 14
+    print(f"  {'':22s} {'RKLLM W8A8':>{W}}  {'Ours FP16':>{W}}  {'Ours W8A8':>{W}}")
+    print(f"  {'':22s} {'─'*W}  {'─'*W}  {'─'*W}")
 
-    print()
-    print(f"  Weight data per layer (W8A8):")
-    print(f"    {bw_w8a8_mb:.1f} MB  (both sides read same amount)")
-    print()
-    print(f"  DDR bandwidth achieved:")
-    our_bw = bw['w8a8_bytes'] / (our_hw / 1000) / 1e9
-    print(f"    Our compiler:   {our_bw:.1f} GB/s  ({bw_w8a8_mb:.1f} MB / {our_hw:.2f} ms)")
+    rkllm_pl = f"{rkllm_pertok/NUM_LAYERS:.2f} ms" if rkllm_measured else "—"
+    row2 = lambda lbl, a, b, c: print(f"  {lbl:22s} {a:>{W}}  {b:>{W}}  {c:>{W}}")
+
+    row2("Per-layer (wall)",
+         rkllm_pl,
+         f"{fp16['wall']:.2f} ms",
+         f"{int8['wall']:.2f} ms")
+
+    row2("Per-layer (HW)",
+         "—",
+         f"{fp16['hw']:.2f} ms",
+         f"{int8['hw']:.2f} ms")
+
+    row2("NPU utilization",
+         "—",
+         f"{fp16['hw']/fp16['wall']*100:.0f}%",
+         f"{int8['hw']/int8['wall']*100:.0f}%")
+
+    rkllm_tok_s = f"{rkllm_pertok:.1f} ms" if rkllm_measured else "—"
+    row2("Per-token (24L)",
+         rkllm_tok_s,
+         f"{fp16['proj_24l']:.1f} ms",
+         f"{int8['proj_24l']:.1f} ms")
+
+    rkllm_tps_s = f"{rkllm_tps:.1f} tok/s" if rkllm_measured else "—"
+    row2("Throughput",
+         rkllm_tps_s,
+         f"{fp16['tps']:.1f} tok/s",
+         f"{int8['tps']:.1f} tok/s")
+
+    row2("Weight bytes/layer",
+         f"{bw['w8a8_bytes']/1e6:.1f} MB",
+         f"{bw['fp16_bytes']/1e6:.1f} MB",
+         f"{bw['w8a8_bytes']/1e6:.1f} MB")
+
+    # Bandwidth
+    fp16_bw = bw['fp16_bytes'] / (fp16['hw'] / 1000) / 1e9
+    int8_bw = bw['w8a8_bytes'] / (int8['hw'] / 1000) / 1e9
+    rkllm_bw_s = "—"
     if rkllm_measured:
         rkllm_bw = bw['w8a8_bytes'] / ((rkllm_pertok / NUM_LAYERS) / 1000) / 1e9
-        print(f"    Rockchip RKLLM: {rkllm_bw:.1f} GB/s  ({bw_w8a8_mb:.1f} MB / {rkllm_pertok/NUM_LAYERS:.2f} ms)")
+        rkllm_bw_s = f"{rkllm_bw:.1f} GB/s"
+    row2("DDR bandwidth",
+         rkllm_bw_s,
+         f"{fp16_bw:.1f} GB/s",
+         f"{int8_bw:.1f} GB/s")
+
+    row2("HW tasks",
+         "—",
+         f"{fp16['num_tasks']}",
+         f"{int8['num_tasks']}")
+
+    # ── Speedup summary ──────────────────────────────────────────────────
+    print()
+    int8_vs_fp16 = fp16['wall'] / int8['wall']
+    print(f"  W8A8 vs FP16 (ours):  {int8_vs_fp16:.2f}x faster  "
+          f"({fp16['wall']:.2f} → {int8['wall']:.2f} ms/layer)")
 
     if rkllm_measured:
-        ratio = our_tps / rkllm_tps
-        print()
-        if ratio >= 1.0:
-            print(f"  Our compiler is {ratio:.2f}x faster than RKLLM")
-        else:
-            print(f"  RKLLM is {1/ratio:.2f}x faster than our compiler")
+        rkllm_pl_ms = rkllm_pertok / NUM_LAYERS
+        int8_vs_rkllm = rkllm_pl_ms / int8['wall']
+        fp16_vs_rkllm = rkllm_pl_ms / fp16['wall']
+        print(f"  Ours W8A8 vs RKLLM:   {int8_vs_rkllm:.2f}x {'faster' if int8_vs_rkllm >= 1 else 'slower'}  "
+              f"({rkllm_pl_ms:.2f} → {int8['wall']:.2f} ms/layer)")
+        print(f"  Ours FP16 vs RKLLM:   {fp16_vs_rkllm:.2f}x {'faster' if fp16_vs_rkllm >= 1 else 'slower'}  "
+              f"({rkllm_pl_ms:.2f} → {fp16['wall']:.2f} ms/layer)")
 
     if vision:
         print()

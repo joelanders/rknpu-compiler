@@ -615,10 +615,27 @@ class LayerNormOp(Op):
         t3._ir_outputs = [centered_t]
         tasks.append(t3)
 
-        # Task 4: sq = centered * centered
+        # Task 3b: centered_s = centered / LN_SCALE.  Squaring a value above 256
+        # overflows FP16, and transformer residual streams have outliers well past
+        # that (Whisper's encoder reaches ~640).  The scale cancels:
+        # normed = (c/s) * rsqrt(var/s^2 + eps/s^2) = c * rsqrt(var + eps).
+        LN_SCALE = 16.0
+        inv_scale_t = Tensor(f"{pfx}_inv_scale", (M, K), "float16")
+        npu_graph.derived_weights[inv_scale_t.name] = {
+            'data': np.full((M, K), 1.0 / LN_SCALE, dtype=np.float16),
+            'feature_layout': True,
+        }
+        centered_s_t = Tensor(f"{pfx}_centered_s", (M, K), "float16")
+        t3b = AbstractElementwiseTask(
+            op_name=f"{pfx}_center_scale", op_type="Mul", n_inputs=2, shape=(M, K))
+        t3b._ir_inputs = [centered_t, inv_scale_t]
+        t3b._ir_outputs = [centered_s_t]
+        tasks.append(t3b)
+
+        # Task 4: sq = centered_s * centered_s
         t4 = AbstractElementwiseTask(
             op_name=f"{pfx}_square", op_type="Mul", n_inputs=2, shape=(M, K))
-        t4._ir_inputs = [centered_t, centered_t]
+        t4._ir_inputs = [centered_s_t, centered_s_t]
         t4._ir_outputs = [sq_t]
         tasks.append(t4)
 
@@ -631,7 +648,7 @@ class LayerNormOp(Op):
         t6 = AbstractCpuTask(
             op_name=f"{pfx}_rsqrt",
             cpu_op='rsqrt',
-            op_params={'eps': self.eps},
+            op_params={'eps': self.eps / (LN_SCALE * LN_SCALE)},
             input_shapes=[(M, N_reduce)],
             output_shapes=[(M, N_reduce)],
         )
@@ -647,7 +664,7 @@ class LayerNormOp(Op):
         # Task 8: normed = centered * inv_std_tiled
         t8 = AbstractElementwiseTask(
             op_name=f"{pfx}_norm_mul", op_type="Mul", n_inputs=2, shape=(M, K))
-        t8._ir_inputs = [centered_t, inv_std_tiled_t]
+        t8._ir_inputs = [centered_s_t, inv_std_tiled_t]
         t8._ir_outputs = [normed_t]
         tasks.append(t8)
 
@@ -688,11 +705,12 @@ class RMSNormOp(Op):
         """Lower RMSNorm to NPU task decomposition.
 
         For 2D input [M, K] with K % 32 == 0, decomposes into:
-          1. EW Mul: sq = x * x
-          2. MatMul: var = sq @ W_pos_mean           (W_pos_mean = 1/K)
+          0. EW Mul: x_ps = x * prescale            (prescale = 1/S, prevents FP16 overflow)
+          1. EW Mul: sq = x_ps * x_ps                (x²/S², fits in FP16)
+          2. MatMul: var = sq @ W_pos_mean           (W_pos_mean = S²/K, cancels prescale)
           3. CPU:    inv_rms = rsqrt(var + eps)       ([M,16] → [M,16])
           4. MatMul: inv_rms_tiled = inv_rms @ W_tile (broadcast [M,16]→[M,K])
-          5. EW Mul: normed = x * inv_rms_tiled
+          5. EW Mul: normed = x * inv_rms_tiled       (uses ORIGINAL x)
           6. EW Mul: output = normed * weight_tiled   (pre-tiled constant)
 
         Falls back to CPU for non-2D inputs or K not 32-aligned.
@@ -718,7 +736,13 @@ class RMSNormOp(Op):
         N_reduce = 16
         pfx = self.name
 
+        # Prescale factor: x/S keeps x² in FP16 range (max 65504).
+        # S=32 → handles |x| up to 256*32 = 8192.
+        # S² absorbed into W_pos_mean so variance is unchanged.
+        PRESCALE_S = 32
+
         # --- Intermediate IR tensors ---
+        x_prescaled_t = Tensor(f"{pfx}_x_ps", (M, K), "float16")
         sq_t = Tensor(f"{pfx}_sq", (M, K), "float16")
         var_t = Tensor(f"{pfx}_var", (M, N_reduce), "float16")
         inv_rms_t = Tensor(f"{pfx}_inv_rms", (M, N_reduce), "float16")
@@ -726,6 +750,7 @@ class RMSNormOp(Op):
         normed_t = Tensor(f"{pfx}_normed", (M, K), "float16")
 
         # --- Constant weight tensors ---
+        prescale_w_t = Tensor(f"{pfx}_prescale_w", (M, K), "float16")
         w_pos_mean_t = Tensor(f"{pfx}_w_pos_mean", (K, N_reduce), "float16")
         w_tile_t = Tensor(f"{pfx}_w_tile", (N_reduce, K), "float16")
         weight_tiled_t = Tensor(f"{pfx}_weight_tiled", (M, K), "float16")
@@ -733,11 +758,16 @@ class RMSNormOp(Op):
         # --- Store derived weights ---
         if hasattr(ctx, 'npu_graph'):
             npu_graph = ctx.npu_graph
+            npu_graph.derived_weights[prescale_w_t.name] = {
+                'data': np.full((M, K), 1.0 / PRESCALE_S, dtype=np.float16),
+                'feature_layout': True,
+            }
+            # W_pos_mean = S²/K (absorbs prescale so var = mean(x²) unchanged)
             npu_graph.derived_weights[w_pos_mean_t.name] = np.full(
-                (K, N_reduce), 1.0 / K, dtype=np.float16)
-            # W_tile = OUT_SCALE/N_reduce = 4.0/16 = 0.25 to absorb rsqrt LUT output scale
+                (K, N_reduce), float(PRESCALE_S * PRESCALE_S) / K, dtype=np.float16)
+            # W_tile = OUT_SCALE/N_reduce = 32.0/16 = 2.0 to absorb rsqrt LUT output scale
             npu_graph.derived_weights[w_tile_t.name] = np.full(
-                (N_reduce, K), 0.25, dtype=np.float16)
+                (N_reduce, K), 2.0, dtype=np.float16)
             npu_graph.derived_weights[weight_tiled_t.name] = {
                 'source': self.weight.name, 'op': 'row_broadcast', 'M': M, 'K': K,
             }
@@ -745,14 +775,21 @@ class RMSNormOp(Op):
         # --- Build task list ---
         tasks = []
 
-        # Task 1: sq = x * x
+        # Task 0: x_prescaled = x * (1/S) — prevents FP16 overflow in squaring
+        t0 = AbstractElementwiseTask(
+            op_name=f"{pfx}_prescale", op_type="Mul", n_inputs=2, shape=(M, K))
+        t0._ir_inputs = [self.input, prescale_w_t]
+        t0._ir_outputs = [x_prescaled_t]
+        tasks.append(t0)
+
+        # Task 1: sq = x_prescaled * x_prescaled (x²/S², fits in FP16)
         t1 = AbstractElementwiseTask(
             op_name=f"{pfx}_square", op_type="Mul", n_inputs=2, shape=(M, K))
-        t1._ir_inputs = [self.input, self.input]
+        t1._ir_inputs = [x_prescaled_t, x_prescaled_t]
         t1._ir_outputs = [sq_t]
         tasks.append(t1)
 
-        # Task 2: var = sq @ W_pos_mean (M-tiled if needed)
+        # Task 2: var = sq @ W_pos_mean (W_pos_mean = S²/K, cancels prescale)
         tasks.extend(_make_matmul_tiles(
             f"{pfx}_matmul_var", M, K, N_reduce,
             [sq_t, w_pos_mean_t], [var_t]))
@@ -814,13 +851,14 @@ class SkipRMSNormOp(Op):
         """Lower SkipRMSNorm to NPU task decomposition.
 
         For 2D input [M, K] with K % 32 == 0, decomposes into:
-          0. EW Add: summed = input + residual
-          1. EW Mul: sq = summed * summed
-          2. MatMul: var = sq @ W_pos_mean
-          3. CPU:    inv_rms = rsqrt(var + eps)
-          4. MatMul: inv_rms_tiled = inv_rms @ W_tile
-          5. EW Mul: normed = summed * inv_rms_tiled
-          6. EW Mul: output = normed * weight_tiled
+          0. EW Add:  summed = input + residual
+          0b. EW Mul: summed_ps = summed * prescale   (prescale = 1/S)
+          1. EW Mul:  sq = summed_ps * summed_ps       (x²/S², fits in FP16)
+          2. MatMul:  var = sq @ W_pos_mean            (W_pos_mean = S²/K)
+          3. CPU:     inv_rms = rsqrt(var + eps)
+          4. MatMul:  inv_rms_tiled = inv_rms @ W_tile
+          5. EW Mul:  normed = summed * inv_rms_tiled   (uses ORIGINAL summed)
+          6. EW Mul:  output = normed * weight_tiled
 
         When residual_out is set, the summed tensor also serves as a
         graph output for the next layer's residual connection.
@@ -852,6 +890,11 @@ class SkipRMSNormOp(Op):
         N_reduce = 16
         pfx = self.name
 
+        # Prescale factor: x/S keeps x² in FP16 range (max 65504).
+        # S=32 → handles |x| up to 256*32 = 8192.
+        # S² absorbed into W_pos_mean so variance is unchanged.
+        PRESCALE_S = 32
+
         # --- Intermediate IR tensors ---
         # When residual_out is set, the add result serves as both an
         # intermediate for the RMSNorm tasks AND a graph output
@@ -859,6 +902,7 @@ class SkipRMSNormOp(Op):
                            and self.residual_out.name != self.output.name)
         summed_t = self.residual_out if has_residual_out else \
             Tensor(f"{pfx}_summed", (M, K), "float16")
+        summed_ps_t = Tensor(f"{pfx}_summed_ps", (M, K), "float16")
         sq_t = Tensor(f"{pfx}_sq", (M, K), "float16")
         var_t = Tensor(f"{pfx}_var", (M, N_reduce), "float16")
         inv_rms_t = Tensor(f"{pfx}_inv_rms", (M, N_reduce), "float16")
@@ -866,6 +910,7 @@ class SkipRMSNormOp(Op):
         normed_t = Tensor(f"{pfx}_normed", (M, K), "float16")
 
         # --- Constant weight tensors ---
+        prescale_w_t = Tensor(f"{pfx}_prescale_w", (M, K), "float16")
         w_pos_mean_t = Tensor(f"{pfx}_w_pos_mean", (K, N_reduce), "float16")
         w_tile_t = Tensor(f"{pfx}_w_tile", (N_reduce, K), "float16")
         weight_tiled_t = Tensor(f"{pfx}_weight_tiled", (M, K), "float16")
@@ -873,11 +918,16 @@ class SkipRMSNormOp(Op):
         # --- Store derived weights ---
         if hasattr(ctx, 'npu_graph'):
             npu_graph = ctx.npu_graph
+            npu_graph.derived_weights[prescale_w_t.name] = {
+                'data': np.full((M, K), 1.0 / PRESCALE_S, dtype=np.float16),
+                'feature_layout': True,
+            }
+            # W_pos_mean = S²/K (absorbs prescale so var = mean(x²) unchanged)
             npu_graph.derived_weights[w_pos_mean_t.name] = np.full(
-                (K, N_reduce), 1.0 / K, dtype=np.float16)
-            # W_tile = OUT_SCALE/N_reduce = 4.0/16 = 0.25 to absorb rsqrt LUT output scale
+                (K, N_reduce), float(PRESCALE_S * PRESCALE_S) / K, dtype=np.float16)
+            # W_tile = OUT_SCALE/N_reduce = 32.0/16 = 2.0 to absorb rsqrt LUT output scale
             npu_graph.derived_weights[w_tile_t.name] = np.full(
-                (N_reduce, K), 0.25, dtype=np.float16)
+                (N_reduce, K), 2.0, dtype=np.float16)
             npu_graph.derived_weights[weight_tiled_t.name] = {
                 'source': self.weight.name, 'op': 'row_broadcast', 'M': M, 'K': K,
             }
@@ -892,14 +942,21 @@ class SkipRMSNormOp(Op):
         t0._ir_outputs = [summed_t]
         tasks.append(t0)
 
-        # Task 1: sq = summed * summed
+        # Task 0b: summed_ps = summed * (1/S) — prevents FP16 overflow in squaring
+        t0b = AbstractElementwiseTask(
+            op_name=f"{pfx}_prescale", op_type="Mul", n_inputs=2, shape=(M, K))
+        t0b._ir_inputs = [summed_t, prescale_w_t]
+        t0b._ir_outputs = [summed_ps_t]
+        tasks.append(t0b)
+
+        # Task 1: sq = summed_ps * summed_ps (x²/S², fits in FP16)
         t1 = AbstractElementwiseTask(
             op_name=f"{pfx}_square", op_type="Mul", n_inputs=2, shape=(M, K))
-        t1._ir_inputs = [summed_t, summed_t]
+        t1._ir_inputs = [summed_ps_t, summed_ps_t]
         t1._ir_outputs = [sq_t]
         tasks.append(t1)
 
-        # Task 2: var = sq @ W_pos_mean (M-tiled if needed)
+        # Task 2: var = sq @ W_pos_mean (W_pos_mean = S²/K, cancels prescale)
         tasks.extend(_make_matmul_tiles(
             f"{pfx}_matmul_var", M, K, N_reduce,
             [sq_t, w_pos_mean_t], [var_t]))

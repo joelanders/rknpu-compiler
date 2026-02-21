@@ -20,12 +20,6 @@ def _cpu_softmax(inputs, params):
     return [e / np.sum(e, axis=axis, keepdims=True)]
 
 
-def _cpu_sigmoid(inputs, params):
-    """Sigmoid: 1 / (1 + exp(-x))."""
-    x = inputs[0]
-    return [1.0 / (1.0 + np.exp(-x))]
-
-
 def _cpu_silu(inputs, params):
     """SiLU/Swish: x * sigmoid(x)."""
     x = inputs[0]
@@ -394,7 +388,6 @@ def _cpu_sigmoid(inputs, params):
 
 CPU_OPS = {
     'softmax': _cpu_softmax,
-    'sigmoid': _cpu_sigmoid,
     'silu': _cpu_silu,
     'concat': _cpu_concat,
     'rope': _cpu_rope,

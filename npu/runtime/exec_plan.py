@@ -170,38 +170,8 @@ def apply_pc_chaining(plan: ExecPlan, regcmd_array, regcmd_buf_dma: int) -> None
     regcmd_buf_dma : int
         DMA base address of the regcmd buffer.
     """
-    from ..backend.pc_chaining import (patch_pc_chain, patch_pc_chain_mode6,
-                                      patch_pc_chain_task1, patch_pc_chain_ppu,
-                                      patch_pc_chain_ew)
-    from ..backend.regcmd_gen import _REGCMD_COUNT_TASK1
-    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
-                            TASK_EW_ENABLE_MASK)
-
-    num_tasks = len(plan.tasks)
-    for i in range(num_tasks - 1):
-        meta_i = plan.metadata.get(f'task_{i}', {})
-        meta_next = plan.metadata.get(f'task_{i+1}', {})
-        offset_i = meta_i.get('regcmd_offset', 0) if isinstance(meta_i, dict) else 0
-        offset_next = meta_next.get('regcmd_offset', 0) if isinstance(meta_next, dict) else 0
-
-        n_cmds_i = len(plan.tasks[i].regcmds)
-        task_ops = regcmd_array[offset_i:offset_i + n_cmds_i]
-
-        next_dma = regcmd_buf_dma + offset_next * 8
-        next_n_cmds = len(plan.tasks[i + 1].regcmds)
-
-        task = plan.tasks[i]
-        if task.enable_mask == TASK_PPU_ENABLE_MASK:
-            patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
-        elif task.enable_mask == TASK_EW_ENABLE_MASK:
-            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
-        elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
-            if n_cmds_i == _REGCMD_COUNT_TASK1:
-                patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
-            else:
-                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
-        else:
-            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+    from ._model_setup import _apply_pc_chaining_range
+    _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, 0, len(plan.tasks))
 
 
 @dataclass
@@ -229,7 +199,7 @@ class ExecPlanBuilder:
         """
         from ..backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
-                                     AbstractSigmoidTask, AbstractRsqrtTask,
+                                     AbstractLutExecuteTask,
                                      AbstractCpuTask, AbstractSoftmaxTask)
 
         plan = ExecPlan(base_addr=self.base_addr)
@@ -297,24 +267,18 @@ class ExecPlanBuilder:
         plan.metadata['pool_input_meta'] = pool_input_meta
         plan.metadata['pool_output_meta'] = pool_output_meta
 
-        # Sigmoid output metadata for scatter/gather
+        # LUT execute output metadata for scatter/gather (sigmoid, rsqrt)
         sigmoid_output_meta = {}  # output_name → (C, H, W, C_aligned, M_padded)
-        for task_idx, abstract_task in enumerate(npu_graph.tasks):
-            if isinstance(abstract_task, AbstractSigmoidTask):
+        rsqrt_output_meta = {}
+        for abstract_task in npu_graph.tasks:
+            if isinstance(abstract_task, AbstractLutExecuteTask) and abstract_task.outputs:
                 t = abstract_task
-                if t.outputs:
-                    sigmoid_output_meta[t.outputs[0].name] = (
-                        t.C, t.H, t.W, t.C_aligned, t.M_padded)
+                meta = (t.C, t.H, t.W, t.C_aligned, t.M_padded)
+                if t.activation == 'sigmoid':
+                    sigmoid_output_meta[t.outputs[0].name] = meta
+                else:
+                    rsqrt_output_meta[t.outputs[0].name] = meta
         plan.metadata['sigmoid_output_meta'] = sigmoid_output_meta
-
-        # Rsqrt output metadata for scatter/gather (same layout as sigmoid)
-        rsqrt_output_meta = {}  # output_name → (C, H, W, C_aligned, M_padded)
-        for task_idx, abstract_task in enumerate(npu_graph.tasks):
-            if isinstance(abstract_task, AbstractRsqrtTask):
-                t = abstract_task
-                if t.outputs:
-                    rsqrt_output_meta[t.outputs[0].name] = (
-                        t.C, t.H, t.W, t.C_aligned, t.M_padded)
         plan.metadata['rsqrt_output_meta'] = rsqrt_output_meta
 
         # Residual metadata: same spatial FP16 layout as conv output.
@@ -439,8 +403,8 @@ class ExecPlanBuilder:
         """
         from ..backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                      AbstractConv2DTask, AbstractMaxPoolTask,
-                                     AbstractLutUploadTask, AbstractSigmoidTask,
-                                     AbstractRsqrtTask, AbstractSoftmaxTask)
+                                     AbstractLutUploadTask, AbstractLutExecuteTask,
+                                     AbstractSoftmaxTask)
 
         if isinstance(abstract_task, AbstractMatmulTask):
             result = self._build_matmul_task(abstract_task, npu_graph, regcmd_generator)
@@ -452,10 +416,8 @@ class ExecPlanBuilder:
             result = self._build_elementwise_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractLutUploadTask):
             result = self._build_lut_upload_task(abstract_task, npu_graph, regcmd_generator)
-        elif isinstance(abstract_task, AbstractSigmoidTask):
-            result = self._build_sigmoid_task(abstract_task, npu_graph, regcmd_generator)
-        elif isinstance(abstract_task, AbstractRsqrtTask):
-            result = self._build_rsqrt_task(abstract_task, npu_graph, regcmd_generator)
+        elif isinstance(abstract_task, AbstractLutExecuteTask):
+            result = self._build_lut_execute_task(abstract_task, npu_graph, regcmd_generator)
         elif isinstance(abstract_task, AbstractSoftmaxTask):
             result = self._build_softmax_task(abstract_task, npu_graph, regcmd_generator)
         else:
@@ -625,18 +587,11 @@ class ExecPlanBuilder:
                 break
         return regcmd_generator.generate_lut_upload(abstract_task, dummy_handle)
 
-    def _build_sigmoid_task(self, abstract_task, npu_graph, regcmd_generator):
-        """Build hardware Task for sigmoid (LUT execute)."""
+    def _build_lut_execute_task(self, abstract_task, npu_graph, regcmd_generator):
+        """Build hardware Task for LUT execute (sigmoid, rsqrt, etc.)."""
         input_handle = abstract_task.inputs[0]
         output_handle = abstract_task.outputs[0]
-        return regcmd_generator.generate_sigmoid(
-            abstract_task, input_handle, output_handle)
-
-    def _build_rsqrt_task(self, abstract_task, npu_graph, regcmd_generator):
-        """Build hardware Task for rsqrt (LUT execute)."""
-        input_handle = abstract_task.inputs[0]
-        output_handle = abstract_task.outputs[0]
-        return regcmd_generator.generate_rsqrt(
+        return regcmd_generator.generate_lut_execute(
             abstract_task, input_handle, output_handle)
 
     def _build_softmax_task(self, abstract_task, npu_graph, regcmd_generator):

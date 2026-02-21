@@ -183,7 +183,7 @@ def lower_slice(op: SliceOp, ctx: LoweringContext):
 
 @register(SigmoidOp)
 def lower_sigmoid(op: SigmoidOp, ctx: LoweringContext):
-    from npu.backend.abstract import AbstractLutUploadTask, AbstractSigmoidTask
+    from npu.backend.abstract import AbstractLutUploadTask, AbstractLutExecuteTask
     if len(op.input.shape) == 2:
         M, N = op.input.shape
         H, W, C = M, 1, N
@@ -193,9 +193,9 @@ def lower_sigmoid(op: SigmoidOp, ctx: LoweringContext):
         op_name=f"{op.name}_lut_upload",
         activation='sigmoid',
     )
-    execute = AbstractSigmoidTask(
+    execute = AbstractLutExecuteTask(
         op_name=f"{op.name}_lut_exec",
-        C=C, H=H, W=W,
+        C=C, H=H, W=W, activation='sigmoid',
     )
     return [upload, execute]
 
@@ -206,7 +206,7 @@ def lower_silu(op: SiLUOp, ctx: LoweringContext):
         AbstractCpuTask,
         AbstractElementwiseTask,
         AbstractLutUploadTask,
-        AbstractSigmoidTask,
+        AbstractLutExecuteTask,
     )
 
     if len(op.input.shape) == 3:
@@ -227,9 +227,9 @@ def lower_silu(op: SiLUOp, ctx: LoweringContext):
         op_name=f"{op.name}_lut_upload",
         activation='sigmoid',
     )
-    execute = AbstractSigmoidTask(
+    execute = AbstractLutExecuteTask(
         op_name=f"{op.name}_lut_exec",
-        C=C, H=H, W=W,
+        C=C, H=H, W=W, activation='sigmoid',
     )
     mul_task = AbstractElementwiseTask(
         op_name=f"{op.name}_mul",

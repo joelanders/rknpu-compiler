@@ -780,14 +780,14 @@ class AbstractLutUploadTask(AbstractTask):
 
 
 # =============================================================================
-# Abstract Sigmoid (LUT Execute) Task
+# Abstract LUT Execute Task (sigmoid, rsqrt, etc.)
 # =============================================================================
 
 @dataclass
-class AbstractSigmoidTask(AbstractTask):
-    """Abstract sigmoid task via DPU LUT execute.
+class AbstractLutExecuteTask(AbstractTask):
+    """Abstract LUT execute task (sigmoid, rsqrt, etc.).
 
-    Applies the previously uploaded sigmoid LUT to the input tensor.
+    Applies a previously uploaded LUT to the input tensor.
     Generates 73 register commands (same structure as EW task).
 
     Input/output use spatial [C/8, H, W, 8] FP16 layout.
@@ -797,11 +797,13 @@ class AbstractSigmoidTask(AbstractTask):
         C: Number of channels
         H: Input/output height
         W: Input/output width
+        activation: LUT activation type ('sigmoid' or 'rsqrt')
     """
     op_name: str
     C: int
     H: int
     W: int
+    activation: str = 'sigmoid'
 
     core_mask: int | None = None
     allow_fuse: bool = False  # Cannot fuse — needs LUT upload first
@@ -836,67 +838,12 @@ class AbstractSigmoidTask(AbstractTask):
             _ensure_min_size(tensor, size)
 
     def __repr__(self) -> str:
-        return f"AbstractSigmoidTask({self.op_name}, C={self.C}, {self.H}x{self.W})"
+        return (f"AbstractLutExecuteTask({self.op_name}, "
+                f"activation={self.activation}, C={self.C}, {self.H}x{self.W})")
 
 
-# =============================================================================
-# Abstract Rsqrt (LUT Execute) Task
-# =============================================================================
-
-@dataclass
-class AbstractRsqrtTask(AbstractTask):
-    """Abstract rsqrt task via DPU LUT execute.
-
-    Applies the previously uploaded rsqrt LUT to the input tensor.
-    Generates 73 register commands (same structure as sigmoid LUT execute).
-
-    Input/output use spatial [C/8, H, W, 8] FP16 layout.
-
-    Attributes:
-        op_name: Operation name
-        C: Number of channels
-        H: Input/output height
-        W: Input/output width
-    """
-    op_name: str
-    C: int
-    H: int
-    W: int
-
-    core_mask: int | None = None
-    allow_fuse: bool = False  # Cannot fuse — needs LUT upload first
-    inputs: list['TensorHandle'] = None
-    outputs: list['TensorHandle'] = None
-
-    def __post_init__(self):
-        AbstractTask.__init__(
-            self,
-            op_name=self.op_name,
-            inputs=[],
-            outputs=[],
-            allow_fuse=False,
-        )
-
-    @property
-    def C_aligned(self) -> int:
-        return align_up(self.C, 8)
-
-    @property
-    def M_padded(self) -> int:
-        return pad_m(self.H * self.W)
-
-    def fix_tensor_sizes(self):
-        """Fix tensor sizes for flattened layout [C_al/8, M_pad, 8]."""
-        C_al = self.C_aligned
-        M_pad = self.M_padded
-        size = C_al * M_pad * 2  # FP16
-        for tensor in self.inputs:
-            _ensure_min_size(tensor, size)
-        for tensor in self.outputs:
-            _ensure_min_size(tensor, size)
-
-    def __repr__(self) -> str:
-        return f"AbstractRsqrtTask({self.op_name}, C={self.C}, {self.H}x{self.W})"
+AbstractSigmoidTask = AbstractLutExecuteTask  # compat
+AbstractRsqrtTask = AbstractLutExecuteTask    # compat
 
 
 # =============================================================================
@@ -997,6 +944,7 @@ __all__ = [
     'AbstractLayerNormTask',
     'AbstractCastTask',
     'AbstractLutUploadTask',
+    'AbstractLutExecuteTask',
     'AbstractSigmoidTask',
     'AbstractRsqrtTask',
     'AbstractCpuTask',

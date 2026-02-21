@@ -246,15 +246,15 @@ class TestExecutor:
         assert result.tasks_completed == 0
         assert result.elapsed_ms >= 0
 
-    def test_execute_async(self):
-        """Test asynchronous execution."""
+    def test_execute_async_compat(self):
+        """synchronous= kwarg is accepted but ignored (always sync)."""
         plan = ExecPlan()
 
         executor = Executor(use_real_hardware=False)
         result = executor.execute(plan, synchronous=False)
 
         assert result.success
-        assert result.pending
+        assert not result.pending
         assert result.tasks_completed == 0
 
     def test_execute_with_tasks(self):

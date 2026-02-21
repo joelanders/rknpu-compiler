@@ -95,10 +95,10 @@ class Executor:
             try:
                 # Import from our local Device class (copied from rknpu-py)
                 self.device = Device()
-                print(f"[Executor] Opened NPU device (fd={self.device.fd})")
+                print(f"[executor] opened NPU device (fd={self.device.fd})")
             except Exception as e:
-                print(f"[Executor] WARNING: Failed to open NPU device: {e}")
-                print(f"[Executor] Falling back to mock execution")
+                print(f"[executor] WARNING: failed to open NPU device: {e}")
+                print(f"[executor] falling back to mock execution")
                 self.device = None
 
     def __del__(self):
@@ -106,7 +106,7 @@ class Executor:
         if hasattr(self, 'device') and self.device is not None:
             try:
                 self.device.close()
-            except:
+            except Exception:
                 pass
 
     def _trace(self, tag, msg=''):
@@ -165,20 +165,17 @@ class Executor:
         return result
 
     def execute(self, plan: 'ExecPlan', synchronous: bool = True, inputs: dict[str, np.ndarray] | None = None) -> 'ExecResult':
-        """Execute an ExecPlan.
+        """Execute an ExecPlan synchronously.
 
         Args:
             plan: ExecPlan to execute
-            synchronous: If True, wait for completion; if False, return immediately
+            synchronous: Ignored (kept for backwards compatibility)
             inputs: Dict mapping tensor name to numpy array (for real hardware execution)
 
         Returns:
             ExecResult with execution status
         """
-        if synchronous:
-            return self._execute_sync(plan, inputs)
-        else:
-            return self._execute_async(plan)
+        return self._execute_sync(plan, inputs)
 
     def _execute_sync(self, plan: 'ExecPlan', inputs: dict[str, np.ndarray] | None = None) -> 'ExecResult':
         """Execute plan synchronously on real hardware.
@@ -194,11 +191,11 @@ class Executor:
 
         if self.device is None:
             # Fallback: simulate execution
-            print(f"[Executor] MOCK EXECUTION: {len(plan.tasks)} tasks")
+            self._trace('mock', f'{len(plan.tasks)} tasks')
             self._trace_plan(plan)
             for i, task in enumerate(plan.tasks):
                 task_name = plan.metadata.get(f'task_{i}', f'task_{i}')
-                print(f"[Executor] Task {i}: {task_name} ({len(task.regcmds)} RegCmds)")
+                self._trace('mock', f'task {i}: {task_name} ({len(task.regcmds)} RegCmds)')
             elapsed_ms = int((time.time() - start_time) * 1000)
             return ExecResult(
                 success=True,
@@ -212,7 +209,7 @@ class Executor:
         if inputs is None:
             inputs = {}
 
-        print(f"[Executor] REAL HARDWARE EXECUTION: {len(plan.tasks)} tasks")
+        self._trace('exec', f'{len(plan.tasks)} tasks')
         self._trace_plan(plan)
 
         try:
@@ -321,14 +318,14 @@ class Executor:
 
             if has_ntile and len(plan.tasks) > 1:
                 # N-tiling: submit each task separately (like Rockchip/rknpu-py does)
-                print(f"[Executor] N-TILING detected: using {len(plan.tasks)} separate submissions")
+                self._trace('ntile', f'{len(plan.tasks)} separate submissions')
                 outputs = self._execute_ntiling_separately(
                     plan, buffers, regcmd_buf, task_buf, addr_ranges,
                     op_type, Mp, N_aligned, C2_out
                 )
             elif num_tasks > 1:
                 # Multi-task: single submission with PC chaining
-                print(f"[Executor] MULTI-TASK: {num_tasks} tasks in single submission")
+                self._trace('multi', f'{num_tasks} tasks in single submission')
                 outputs = self._execute_multi_task(
                     plan, buffers, regcmd_buf, task_buf, addr_ranges
                 )
@@ -397,7 +394,7 @@ class Executor:
         # Submit to NPU
         self._trace('SUBMIT', f"tasks 0..{len(plan.tasks)-1}  single submission  core_mask=0x{self.core_mask:x}")
         elapsed = self.device.submit(task_buf, core_mask=self.core_mask, num_tasks=1, task_start=0)
-        print(f"[Executor] Completed in {elapsed}ms")
+        self._trace('done', f'completed in {elapsed}ms')
         self._trace('', f"         elapsed={elapsed}ms")
 
         # Trace intermediates that stayed on NPU
@@ -490,7 +487,7 @@ class Executor:
         self._trace('SUBMIT', f"{num_tasks} tasks  single submission  core_mask=0x{self.core_mask:x}")
         elapsed = self.device.submit(task_buf, core_mask=self.core_mask,
                                      num_tasks=num_tasks, task_start=0)
-        print(f"[Executor] Completed {num_tasks} tasks in {elapsed}ms (single submit)")
+        self._trace('done', f'{num_tasks} tasks in {elapsed}ms (single submit)')
         self._trace('', f"         elapsed={elapsed}ms")
 
         # 6. Gather output data (only graph outputs)
@@ -556,7 +553,7 @@ class Executor:
             m_tile = meta.get('m_tile', M)
             n_tile_aligned = align_up(n_tile, 16)
 
-            print(f"[Executor] N-Tile {task_idx}: n_offset={n_offset}, n_tile={n_tile}, n_tile_aligned={n_tile_aligned}")
+            self._trace('ntile', f'task {task_idx}: n_offset={n_offset}, n_tile={n_tile}, n_tile_aligned={n_tile_aligned}')
 
             # 1. Extract this task's regcmds from the plan buffer
             regcmd_offset = meta.get('regcmd_offset', 0)
@@ -587,7 +584,7 @@ class Executor:
             # 5. Submit this single task
             self._trace('SUBMIT', f"task_{task_idx}  N-tile  n_offset={n_offset}  n_tile={n_tile}  core_mask=0x{self.core_mask:x}")
             elapsed = self.device.submit(task_buf, core_mask=self.core_mask, num_tasks=1, task_start=0)
-            print(f"[Executor] N-Tile {task_idx}: completed in {elapsed}ms")
+            self._trace('done', f'N-tile {task_idx}: completed in {elapsed}ms')
             self._trace('', f"         elapsed={elapsed}ms")
 
             # 6. Read back and gather this tile's output
@@ -605,65 +602,6 @@ class Executor:
                 result[:m_tile, n_offset:n_offset + n_tile] = tile_gathered
 
         return {output_name: result}
-
-    def _execute_async(self, plan: 'ExecPlan') -> 'ExecResult':
-        """Execute plan asynchronously.
-
-        Args:
-            plan: ExecPlan to execute
-
-        Returns:
-            ExecResult (immediately, without waiting)
-        """
-        # TODO: Implement async execution
-        print(f"[Executor] Async execution not yet implemented")
-        return ExecResult(
-            success=True,
-            elapsed_ms=0,
-            tasks_completed=0,
-            error=None,
-            pending=True,
-        )
-
-    def wait_for_completion(self, plan: 'ExecPlan', timeout_ms: int | None = None) -> 'ExecResult':
-        """Wait for async execution to complete.
-
-        Args:
-            plan: ExecPlan to wait for
-            timeout_ms: Override default timeout
-
-        Returns:
-            ExecResult with final status
-        """
-        if timeout_ms is None:
-            timeout_ms = self.timeout_ms
-
-        start_time = time.time()
-        elapsed_ms = 0
-
-        # TODO: Poll NPU driver for completion
-        print(f"[Executor] Waiting for completion (timeout={timeout_ms}ms)")
-
-        while elapsed_ms < timeout_ms:
-            time.sleep(self.poll_interval_ms / 1000.0)
-            elapsed_ms = int((time.time() - start_time) * 1000)
-
-            # For now, just return after first poll
-            print(f"[Executor] Execution completed")
-            return ExecResult(
-                success=True,
-                elapsed_ms=elapsed_ms,
-                tasks_completed=len(plan.tasks),
-                error=None,
-            )
-
-        # Timeout
-        return ExecResult(
-            success=False,
-            elapsed_ms=elapsed_ms,
-            tasks_completed=0,
-            error="Execution timeout",
-        )
 
 
 @dataclass

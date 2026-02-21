@@ -455,6 +455,14 @@ def _gen_lut_execute(ops, cube_w, cube_h, cube_c,
 
 from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask, AbstractMaxPoolTask
 
+_LUT_EXECUTE_PARAMS = {
+    'sigmoid': dict(bn_mul_cfg=0x69120000, ew_cfg=0x300,
+                    lut_le_slope_scale=0x5A43, lut_le_slope_shift=0x16),
+    'rsqrt':   dict(bn_mul_cfg=0x70000000, ew_cfg=0x300,
+                    lut_le_slope_scale=0, lut_le_slope_shift=0,
+                    lut_lo_slope_scale=0, lut_lo_slope_shift=0),
+}
+
 
 @dataclass
 class RegCmdGenerator:
@@ -1064,118 +1072,65 @@ class RegCmdGenerator:
         )
 
     # =================================================================
-    # LUT Execute (Sigmoid)
+    # LUT Execute (sigmoid, rsqrt, etc.)
     # =================================================================
+
+    def generate_lut_execute(self, abstract_task, input_handle, output_handle):
+        """Generate LUT execute task (73 regcmds).
+
+        Applies a previously uploaded LUT to the input tensor.
+        Must be submitted AFTER the corresponding LUT upload task.
+
+        Parameters
+        ----------
+        abstract_task : AbstractLutExecuteTask
+        input_handle, output_handle : TensorHandle
+        """
+        activation = abstract_task.activation
+        params = _LUT_EXECUTE_PARAMS[activation]
+
+        C = abstract_task.C
+        H = abstract_task.H
+        W = abstract_task.W
+        C_al = abstract_task.C_aligned
+        M_pad = pad_m(H * W)
+
+        src_dma = input_handle.dma_addr
+        dst_dma = output_handle.dma_addr
+
+        # Transposed layout when M_pad%8==0 for better DMA throughput.
+        C2 = 8
+        if M_pad % 8 == 0:
+            cube_w = C_al - 1      # buffer channel extent, not C (see EW)
+            cube_h = 0
+            cube_c = M_pad - 1
+            surf_stride = C_al * C2 * 2
+        else:
+            cube_w = 0
+            cube_h = M_pad - 1
+            cube_c = C_al - 1
+            surf_stride = M_pad * C2 * 2
+
+        ops = np.zeros(_REGCMD_COUNT_LUT_EXECUTE, dtype=np.uint64)
+        _gen_lut_execute(
+            ops,
+            cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
+            src_dma=src_dma, dst_dma=dst_dma,
+            surf_stride=surf_stride,
+            **params,
+        )
+        regcmds = _numpy_to_regcmds(ops, _REGCMD_COUNT_LUT_EXECUTE)
+        return Task(
+            regcmds=regcmds,
+            enable_mask=TASK_EW_ENABLE_MASK,
+            int_mask=TASK_EW_INT_MASK,
+            int_clear=TASK_EW_INT_CLEAR,
+        )
 
     def generate_sigmoid(self, abstract_task, input_handle, output_handle):
-        """Generate sigmoid LUT execute task (73 regcmds).
-
-        Applies the previously uploaded sigmoid LUT to the input tensor.
-        Must be submitted AFTER the LUT upload task.
-
-        Parameters
-        ----------
-        abstract_task : AbstractSigmoidTask
-        input_handle, output_handle : TensorHandle
-        """
-        C = abstract_task.C
-        H = abstract_task.H
-        W = abstract_task.W
-        C_al = abstract_task.C_aligned
-        M_pad = pad_m(H * W)
-
-        src_dma = input_handle.dma_addr
-        dst_dma = output_handle.dma_addr
-
-        # Transposed layout when M_pad%8==0 for better DMA throughput.
-        C2 = 8
-        if M_pad % 8 == 0:
-            cube_w = C_al - 1      # buffer channel extent, not C (see EW)
-            cube_h = 0
-            cube_c = M_pad - 1
-            surf_stride = C_al * C2 * 2
-        else:
-            cube_w = 0
-            cube_h = M_pad - 1
-            cube_c = C_al - 1
-            surf_stride = M_pad * C2 * 2
-
-        ops = np.zeros(_REGCMD_COUNT_LUT_EXECUTE, dtype=np.uint64)
-        _gen_lut_execute(
-            ops,
-            cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
-            src_dma=src_dma, dst_dma=dst_dma,
-            surf_stride=surf_stride,
-            bn_mul_cfg=0x69120000,      # sigmoid pre-scale
-            ew_cfg=0x300,               # sigmoid (not 0x302 which is tanh)
-            lut_le_slope_scale=0x5A43,  # sigmoid LE slope
-            lut_le_slope_shift=0x16,    # sigmoid LE slope shift
-        )
-        regcmds = _numpy_to_regcmds(ops, _REGCMD_COUNT_LUT_EXECUTE)
-        return Task(
-            regcmds=regcmds,
-            enable_mask=TASK_EW_ENABLE_MASK,
-            int_mask=TASK_EW_INT_MASK,
-            int_clear=TASK_EW_INT_CLEAR,
-        )
-
-    # =================================================================
-    # LUT Execute (Rsqrt)
-    # =================================================================
+        """Compat wrapper — delegates to generate_lut_execute."""
+        return self.generate_lut_execute(abstract_task, input_handle, output_handle)
 
     def generate_rsqrt(self, abstract_task, input_handle, output_handle):
-        """Generate rsqrt LUT execute task (73 regcmds).
-
-        Applies the previously uploaded rsqrt LUT to the input tensor.
-        Must be submitted AFTER the rsqrt LUT upload task.
-
-        Parameters
-        ----------
-        abstract_task : AbstractRsqrtTask
-        input_handle, output_handle : TensorHandle
-        """
-        C = abstract_task.C
-        H = abstract_task.H
-        W = abstract_task.W
-        C_al = abstract_task.C_aligned
-        M_pad = pad_m(H * W)
-
-        src_dma = input_handle.dma_addr
-        dst_dma = output_handle.dma_addr
-
-        # Transposed layout when M_pad%8==0 for better DMA throughput.
-        C2 = 8
-        if M_pad % 8 == 0:
-            cube_w = C_al - 1      # buffer channel extent, not C (see EW)
-            cube_h = 0
-            cube_c = M_pad - 1
-            surf_stride = C_al * C2 * 2
-        else:
-            cube_w = 0
-            cube_h = M_pad - 1
-            cube_c = C_al - 1
-            surf_stride = M_pad * C2 * 2
-
-        # bn_mul_cfg = 0x70000000 (prescale=8192.0, FP16 0x7000 in upper 16 bits)
-        # ew_cfg = 0x300 (LUT mode, same as sigmoid)
-        # All slope params = 0 (saturate at LUT edges)
-        ops = np.zeros(_REGCMD_COUNT_LUT_EXECUTE, dtype=np.uint64)
-        _gen_lut_execute(
-            ops,
-            cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
-            src_dma=src_dma, dst_dma=dst_dma,
-            surf_stride=surf_stride,
-            bn_mul_cfg=0x70000000,      # rsqrt pre-scale (prescale=8192)
-            ew_cfg=0x300,               # LUT mode
-            lut_le_slope_scale=0,       # saturate at LE edge
-            lut_le_slope_shift=0,
-            lut_lo_slope_scale=0,       # saturate at LO edge
-            lut_lo_slope_shift=0,
-        )
-        regcmds = _numpy_to_regcmds(ops, _REGCMD_COUNT_LUT_EXECUTE)
-        return Task(
-            regcmds=regcmds,
-            enable_mask=TASK_EW_ENABLE_MASK,
-            int_mask=TASK_EW_INT_MASK,
-            int_clear=TASK_EW_INT_CLEAR,
-        )
+        """Compat wrapper — delegates to generate_lut_execute."""
+        return self.generate_lut_execute(abstract_task, input_handle, output_handle)

@@ -340,14 +340,14 @@ def lower_rmsnorm(op: RMSNormOp, ctx: LoweringContext):
         [sq_t, w_pos_mean_t], [var_t]))
 
     # Task 3a: Upload rsqrt LUT tables
-    from npu.backend.abstract import AbstractLutUploadTask, AbstractRsqrtTask
+    from npu.backend.abstract import AbstractLutUploadTask, AbstractLutExecuteTask
     t3a = AbstractLutUploadTask(
         op_name=f"{pfx}_rsqrt_lut_upload", activation='rsqrt')
     tasks.append(t3a)
 
     # Task 3b: Execute rsqrt LUT on var tensor [M, N_reduce=16]
-    t3b = AbstractRsqrtTask(
-        op_name=f"{pfx}_rsqrt_lut_exec", C=N_reduce, H=M, W=1)
+    t3b = AbstractLutExecuteTask(
+        op_name=f"{pfx}_rsqrt_lut_exec", C=N_reduce, H=M, W=1, activation='rsqrt')
     t3b._ir_inputs = [var_t]
     t3b._ir_outputs = [inv_rms_t]
     tasks.append(t3b)
@@ -482,14 +482,14 @@ def lower_skip_rmsnorm(op: SkipRMSNormOp, ctx: LoweringContext):
         [sq_t, w_pos_mean_t], [var_t]))
 
     # Task 3a: Upload rsqrt LUT tables
-    from npu.backend.abstract import AbstractLutUploadTask, AbstractRsqrtTask
+    from npu.backend.abstract import AbstractLutUploadTask, AbstractLutExecuteTask
     t3a = AbstractLutUploadTask(
         op_name=f"{pfx}_rsqrt_lut_upload", activation='rsqrt')
     tasks.append(t3a)
 
     # Task 3b: Execute rsqrt LUT on var tensor [M, N_reduce=16]
-    t3b = AbstractRsqrtTask(
-        op_name=f"{pfx}_rsqrt_lut_exec", C=N_reduce, H=M, W=1)
+    t3b = AbstractLutExecuteTask(
+        op_name=f"{pfx}_rsqrt_lut_exec", C=N_reduce, H=M, W=1, activation='rsqrt')
     t3b._ir_inputs = [var_t]
     t3b._ir_outputs = [inv_rms_t]
     tasks.append(t3b)

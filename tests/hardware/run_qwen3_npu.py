@@ -18,7 +18,10 @@ Usage:
     python3 tests/hardware/run_qwen3_npu.py --max-tokens 100
 """
 import argparse
+import hashlib
+import json
 import os
+import struct
 import sys
 import time
 
@@ -28,17 +31,72 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 
-from npu.utils.safetensors import load_safetensors_tensor as _load_safetensors_tensor
-from npu.utils.safetensors import build_weight_index as _build_weight_index
-from npu.utils.rope import build_rope_cache, apply_rope as _apply_rope
-
 # ── Model path ────────────────────────────────────────────────────────────────
 MODEL_DIR = os.path.expanduser("~/code/Qwen3-4B-Instruct-2507")
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Safetensors loading (no torch dependency)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _load_safetensors_tensor(path, name):
+    """Load a single tensor from a safetensors file."""
+    with open(path, 'rb') as f:
+        header_size = struct.unpack('<Q', f.read(8))[0]
+        header = json.loads(f.read(header_size))
+        data_offset = 8 + header_size
+        info = header[name]
+        dtype_str, shape = info['dtype'], info['shape']
+        start, end = info['data_offsets']
+        dtype_map = {'F16': np.float16, 'F32': np.float32, 'BF16': None}
+        f.seek(data_offset + start)
+        raw = f.read(end - start)
+        if dtype_str == 'BF16':
+            bf16 = np.frombuffer(raw, dtype=np.uint16)
+            return (bf16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+        return np.frombuffer(raw, dtype=dtype_map[dtype_str]).reshape(shape)
+
+
+def _build_weight_index(model_dir):
+    """Map tensor names -> safetensors file paths."""
+    index_path = os.path.join(model_dir, "model.safetensors.index.json")
+    with open(index_path) as f:
+        index = json.load(f)
+    return {name: os.path.join(model_dir, fname)
+            for name, fname in index['weight_map'].items()}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RoPE (Rotary Position Embeddings)
+# ══════════════════════════════════════════════════════════════════════════════
+
 def _build_rope_cache(max_seq_len, head_dim, rope_theta=5000000.0):
-    """Qwen3 RoPE with theta=5000000."""
-    return build_rope_cache(max_seq_len, head_dim, rope_theta=rope_theta)
+    """Pre-compute cos/sin tables for RoPE."""
+    dim = head_dim
+    freqs = 1.0 / (rope_theta ** (np.arange(0, dim, 2, dtype=np.float32) / dim))
+    t = np.arange(max_seq_len, dtype=np.float32)
+    angles = np.outer(t, freqs)  # [max_seq, dim//2]
+    cos = np.cos(angles).astype(np.float32)  # [max_seq, dim//2]
+    sin = np.sin(angles).astype(np.float32)
+    return cos, sin
+
+
+def _apply_rope(x, cos, sin, position):
+    """Apply rotary embeddings to x at given position.
+
+    x: [n_heads, 1, head_dim] or [n_heads, seq_len, head_dim]
+    Returns same shape.
+    """
+    d2 = x.shape[-1] // 2
+    x1 = x[..., :d2]
+    x2 = x[..., d2:]
+    if np.isscalar(position):
+        c = cos[position]  # [dim//2]
+        s = sin[position]
+    else:
+        c = cos[position]  # [seq_len, dim//2]
+        s = sin[position]
+    return np.concatenate([x1 * c - x2 * s, x2 * c + x1 * s], axis=-1)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -63,6 +121,13 @@ def _cpu_head_rmsnorm(x, weight, eps=1e-6):
     w = weight.astype(np.float32)
     var = np.mean(x ** 2, axis=-1, keepdims=True)  # [n_heads, 1, 1]
     return (x / np.sqrt(var + eps)) * w
+
+
+def _cpu_silu_mul(gate_fp16, up_fp16):
+    """SiLU(gate) * up on CPU. Returns FP16."""
+    gate = gate_fp16.astype(np.float32)
+    up = up_fp16.astype(np.float32)
+    return (gate * (1.0 / (1.0 + np.exp(-gate))) * up).astype(np.float16)
 
 
 def _cpu_gqa_attention(q, k_cache, v_cache, n_kv_heads):
@@ -163,58 +228,201 @@ def build_o_proj_graph(q_dim, hidden):
     return g
 
 
-def build_mlp_graph(hidden, mlp_dim):
-    """Graph C: gate/up -> SiLU -> mul -> down -> residual_add.
+NPU_MAX_N = 8192  # Max output channels per NPU matmul submit
 
-    RMSNorm already done on CPU. Takes normalized h2 and residual res2.
 
-    Inputs:  h2 [1, hidden], res2 [1, hidden]
+def build_mlp_gateup_graph(hidden, mlp_dim):
+    """Graph C1: gate_proj + up_proj, manually N-tiled.
+
+    mlp_dim=9728 > NPU_MAX_N=8192, so we split each weight along N:
+      gate = concat(gate_lo[8192], gate_hi[1536])
+      up   = concat(up_lo[8192],   up_hi[1536])
+
+    SiLU+Mul done on CPU afterwards.
+
+    Inputs:  h2 [1, hidden]
+    Outputs: gate_lo [1, N_lo], gate_hi [1, N_hi],
+             up_lo [1, N_lo], up_hi [1, N_hi]
+    """
+    from npu.ir.tensors import Tensor
+    from npu.ir.graph import OpGraph
+    from npu.ir import MatmulOp
+
+    N_lo = min(mlp_dim, NPU_MAX_N)  # 8192
+    N_hi = mlp_dim - N_lo            # 1536
+
+    t = lambda name, shape: Tensor(name, shape, "float16")
+
+    t_h2 = t("h2", (1, hidden))
+
+    t_Wg_lo = t("W_gate_lo", (hidden, N_lo))
+    t_Wg_hi = t("W_gate_hi", (hidden, N_hi))
+    t_Wu_lo = t("W_up_lo",   (hidden, N_lo))
+    t_Wu_hi = t("W_up_hi",   (hidden, N_hi))
+
+    t_g_lo = t("gate_lo", (1, N_lo))
+    t_g_hi = t("gate_hi", (1, N_hi))
+    t_u_lo = t("up_lo",   (1, N_lo))
+    t_u_hi = t("up_hi",   (1, N_hi))
+
+    g = OpGraph()
+    for tensor in [t_h2, t_Wg_lo, t_Wg_hi, t_Wu_lo, t_Wu_hi]:
+        g.add_tensor(tensor)
+
+    g.add_op(MatmulOp(name="gate_lo", A=t_h2, B=t_Wg_lo, C=t_g_lo, precision="float16"))
+    g.add_op(MatmulOp(name="gate_hi", A=t_h2, B=t_Wg_hi, C=t_g_hi, precision="float16"))
+    g.add_op(MatmulOp(name="up_lo",   A=t_h2, B=t_Wu_lo, C=t_u_lo, precision="float16"))
+    g.add_op(MatmulOp(name="up_hi",   A=t_h2, B=t_Wu_hi, C=t_u_hi, precision="float16"))
+
+    g.set_inputs(["h2", "W_gate_lo", "W_gate_hi", "W_up_lo", "W_up_hi"])
+    g.set_outputs(["gate_lo", "gate_hi", "up_lo", "up_hi"])
+    return g
+
+
+def build_mlp_down_graph(mlp_dim, hidden):
+    """Graph C2: down_proj + residual_add.
+
+    Inputs:  h_mlp [1, mlp_dim], res2 [1, hidden]
     Outputs: x_out [1, hidden]
     """
     from npu.ir.tensors import Tensor
     from npu.ir.graph import OpGraph
-    from npu.ir import MatmulOp, SiLUOp, ElementwiseOp
+    from npu.ir import MatmulOp, ElementwiseOp
 
     t = lambda name, shape: Tensor(name, shape, "float16")
 
-    # Inputs (activations from CPU)
-    t_h2   = t("h2",   (1, hidden))
-    t_res2 = t("res2", (1, hidden))
-
-    # Weights
-    t_Wgate = t("W_gate", (hidden, mlp_dim))
-    t_Wup   = t("W_up",   (hidden, mlp_dim))
+    t_h_mlp = t("h_mlp", (1, mlp_dim))
+    t_res2  = t("res2",  (1, hidden))
     t_Wdown = t("W_down", (mlp_dim, hidden))
-
-    # Intermediates
-    t_gate   = t("gate",      (1, mlp_dim))
-    t_up     = t("up",        (1, mlp_dim))
-    t_silu_g = t("silu_gate", (1, mlp_dim))
-    t_h_mlp  = t("h_mlp",    (1, mlp_dim))
-    t_down   = t("down",      (1, hidden))
-
-    # Output
-    t_x_out = t("x_out", (1, hidden))
+    t_down  = t("down",   (1, hidden))
+    t_x_out = t("x_out",  (1, hidden))
 
     g = OpGraph()
-    for tensor in [t_h2, t_res2, t_Wgate, t_Wup, t_Wdown]:
+    for tensor in [t_h_mlp, t_res2, t_Wdown]:
         g.add_tensor(tensor)
 
-    g.add_op(MatmulOp(name="gate_proj", A=t_h2, B=t_Wgate, C=t_gate,
-                       precision="float16"))
-    g.add_op(MatmulOp(name="up_proj", A=t_h2, B=t_Wup, C=t_up,
-                       precision="float16"))
-    g.add_op(SiLUOp(name="silu", input=t_gate, output=t_silu_g))
-    g.add_op(ElementwiseOp(name="mul_gate_up", op_type="Mul",
-                            inputs=[t_silu_g, t_up], output=t_h_mlp))
     g.add_op(MatmulOp(name="down_proj", A=t_h_mlp, B=t_Wdown, C=t_down,
                        precision="float16"))
     g.add_op(ElementwiseOp(name="residual_add", op_type="Add",
                             inputs=[t_down, t_res2], output=t_x_out))
 
-    g.set_inputs(["h2", "res2", "W_gate", "W_up", "W_down"])
+    g.set_inputs(["h_mlp", "res2", "W_down"])
     g.set_outputs(["x_out"])
     return g
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Weight cache — pack once, reload instantly
+# ══════════════════════════════════════════════════════════════════════════════
+
+_CACHE_MAGIC = b"NPUW"
+_CACHE_VERSION = 2  # v2: layer-ordered for streaming write + mmap read
+
+
+def _build_snap_cache(cache_file, models, n_layers, load_fn, N_lo):
+    """Pack all layers' weights and write to cache file.
+
+    Writes one layer at a time so only ~200MB of snapshot data lives in
+    Python heap at any moment.  The cache file can then be mmap'd for
+    zero-copy reads.
+
+    Format: NPUW(4) | ver(4) | n_layers(4) |
+      For each layer:
+        For each of 4 models (qkv, o, gateup, down):
+          lo(4) | blob_size(4) | blob_data(blob_size)
+    """
+    qkv_model, o_model, gateup_model, down_model = models
+    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+
+    with open(cache_file, 'wb') as f:
+        f.write(_CACHE_MAGIC)
+        f.write(struct.pack('<II', _CACHE_VERSION, n_layers))
+
+        for i in range(n_layers):
+            prefix = f"model.layers.{i}"
+
+            if i == 0:
+                # Layer 0 is already packed from compilation
+                for m in models:
+                    snap = m.snapshot_weight_region()
+                    f.write(struct.pack('<II', snap[0], len(snap[1])))
+                    f.write(snap[1])
+            else:
+                # QKV
+                w_q = load_fn(f"{prefix}.self_attn.q_proj.weight").T.copy()
+                w_k = load_fn(f"{prefix}.self_attn.k_proj.weight").T.copy()
+                w_v = load_fn(f"{prefix}.self_attn.v_proj.weight").T.copy()
+                qkv_model.repack_weights(
+                    {'W_q': w_q, 'W_k': w_k, 'W_v': w_v})
+                snap = qkv_model.snapshot_weight_region()
+                f.write(struct.pack('<II', snap[0], len(snap[1])))
+                f.write(snap[1])
+                del w_q, w_k, w_v, snap
+
+                # O
+                w_o = load_fn(f"{prefix}.self_attn.o_proj.weight").T.copy()
+                o_model.repack_weights({'W_o': w_o})
+                snap = o_model.snapshot_weight_region()
+                f.write(struct.pack('<II', snap[0], len(snap[1])))
+                f.write(snap[1])
+                del w_o, snap
+
+                # GateUp (N-tiled)
+                w_gate = load_fn(
+                    f"{prefix}.mlp.gate_proj.weight").T.copy()
+                w_up = load_fn(f"{prefix}.mlp.up_proj.weight").T.copy()
+                gateup_model.repack_weights({
+                    'W_gate_lo': w_gate[:, :N_lo].copy(),
+                    'W_gate_hi': w_gate[:, N_lo:].copy(),
+                    'W_up_lo': w_up[:, :N_lo].copy(),
+                    'W_up_hi': w_up[:, N_lo:].copy(),
+                })
+                snap = gateup_model.snapshot_weight_region()
+                f.write(struct.pack('<II', snap[0], len(snap[1])))
+                f.write(snap[1])
+                del w_gate, w_up, snap
+
+                # Down
+                w_down = load_fn(
+                    f"{prefix}.mlp.down_proj.weight").T.copy()
+                down_model.repack_weights({'W_down': w_down})
+                snap = down_model.snapshot_weight_region()
+                f.write(struct.pack('<II', snap[0], len(snap[1])))
+                f.write(snap[1])
+                del w_down, snap
+
+            if (i + 1) % 6 == 0 or i == n_layers - 1:
+                print(f"    Layer {i+1}/{n_layers}")
+
+
+def _load_snap_cache(cache_file):
+    """Read cache file into memory → 4 lists of (lo, bytes).
+
+    Pre-reads all snapshot data into Python heap (~7GB) so that
+    restore_weight_region never triggers page faults from disk.
+    This avoids the eMMC I/O bottleneck that makes mmap unusable
+    when the page cache can't hold the full file.
+
+    Returns snap_lists (no handles needed — data lives in heap).
+    """
+    with open(cache_file, 'rb') as f:
+        magic = f.read(4)
+        if magic != _CACHE_MAGIC:
+            return None
+        ver, n_layers = struct.unpack('<II', f.read(8))
+        if ver != _CACHE_VERSION:
+            return None
+
+        snaps = [[] for _ in range(4)]  # qkv, o, gateup, down
+        for layer in range(n_layers):
+            for m in range(4):
+                lo, bsz = struct.unpack('<II', f.read(8))
+                blob = f.read(bsz)
+                snaps[m].append((lo, blob))
+            if (layer + 1) % 12 == 0:
+                print(f"      {layer+1}/{n_layers} layers loaded")
+
+    return snaps
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -227,18 +435,23 @@ class Qwen3NPU:
     NPU handles: all 7 matmul projections, SiLU, elementwise ops.
     CPU handles: RMSNorm, QK head norms, GQA attention, RoPE, embedding, lm_head.
 
-    Each layer = 3 NPU submissions:
-      Graph A: Q/K/V matmuls (multi-core)
-      Graph B: O matmul (multi-core)
-      Graph C: gate/up + SiLU + mul + down + residual_add (single-core)
+    Each layer = 4 NPU submissions:
+      Graph A:  Q/K/V matmuls (multi-core)
+      Graph B:  O matmul (multi-core)
+      Graph C1: gate/up matmuls (multi-core)
+      Graph C2: down matmul + residual_add (multi-core)
     """
 
     def __init__(self, model_dir=MODEL_DIR, max_seq_len=512):
         from npu.runtime.compiled import CompiledModel
+        from npu.runtime.device import Device, MEM_DEFAULT
         from pathlib import Path
         from npu.runtime.qwen3_cli import (
             load_qwen_tokenizer, load_qwen_eos_ids,
         )
+
+        # Single shared NPU device fd for all 144 CompiledModels
+        self._device = Device()
 
         # Config
         with open(os.path.join(model_dir, "config.json")) as f:
@@ -269,110 +482,121 @@ class Qwen3NPU:
         self.rope_cos, self.rope_sin = _build_rope_cache(
             max_seq_len, self.head_dim, self.rope_theta)
 
-        # Load weights
-        print(f"  Loading weights from safetensors...")
-        t0 = time.perf_counter()
+        # Build weight index
         weight_index = _build_weight_index(model_dir)
-        self._load_weights(weight_index)
-        print(f"  Weights loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
 
-        # Keep norm weights on CPU (FP32 norms needed for numerical stability)
-        self.norm1_weights = []   # input_layernorm per layer
-        self.norm2_weights = []   # post_attention_layernorm per layer
-        self.q_norm_weights = []  # per-head Q norm per layer
-        self.k_norm_weights = []  # per-head K norm per layer
-
-        # Compile NPU models (3 graphs per layer)
-        print(f"  Compiling {self.n_layers} decoder layers (3 NPU models each)...")
-        t0 = time.perf_counter()
-        self.qkv_models = []    # Graph A: Q/K/V matmuls
-        self.o_models = []      # Graph B: O matmul
-        self.mlp_models = []    # Graph C: MLP + residual
-
-        for i in range(self.n_layers):
-            lw = self.layer_weights[i]
-
-            # Save norm weights for CPU execution
-            self.norm1_weights.append(lw['input_layernorm'])
-            self.norm2_weights.append(lw['post_attention_layernorm'])
-            self.q_norm_weights.append(lw['q_norm'])
-            self.k_norm_weights.append(lw['k_norm'])
-
-            # Graph A: Q/K/V matmuls (multi-core, no LUT)
-            g_a = build_qkv_graph(self.hidden, self.q_dim, self.kv_dim)
-            self.qkv_models.append(CompiledModel(
-                g_a,
-                weights={
-                    'W_q': lw['q_proj'],
-                    'W_k': lw['k_proj'],
-                    'W_v': lw['v_proj'],
-                },
-                core_mask=0x7))
-
-            # Graph B: O matmul (multi-core, no LUT)
-            g_b = build_o_proj_graph(self.q_dim, self.hidden)
-            self.o_models.append(CompiledModel(
-                g_b,
-                weights={'W_o': lw['o_proj']},
-                core_mask=0x7))
-
-            # Graph C: MLP + residual (single-core due to SiLU LUT)
-            g_c = build_mlp_graph(self.hidden, self.mlp_dim)
-            self.mlp_models.append(CompiledModel(
-                g_c,
-                weights={
-                    'W_gate': lw['gate_proj'],
-                    'W_up': lw['up_proj'],
-                    'W_down': lw['down_proj'],
-                },
-                core_mask=0x7))
-
-            # Free numpy weight arrays — data is now in DMA buffers
-            self.layer_weights[i] = None
-
-            if (i + 1) % 6 == 0 or i == self.n_layers - 1:
-                print(f"    Compiled layer {i+1}/{self.n_layers}")
-
-        compile_ms = (time.perf_counter() - t0) * 1000
-        print(f"  Compiled in {compile_ms:.0f}ms "
-              f"({3*self.n_layers} NPU models)")
-
-    def _load_weights(self, weight_index):
-        """Load all weights from safetensors into numpy arrays."""
         def load(name):
             path = weight_index[name]
             w = _load_safetensors_tensor(path, name)
             return w.astype(np.float16) if w.dtype != np.float16 else w
 
-        # Embedding table [vocab_size, hidden]
+        # Embedding table [vocab_size, hidden] — keep in memory
+        print(f"  Loading embeddings...")
         self.embed_weight = load("model.embed_tokens.weight")
+        self.lm_head_weight = self.embed_weight  # tied weights
+        self.final_norm_weight = load("model.norm.weight")
 
-        # LM head — tied to embed_tokens in Qwen3
-        self.lm_head_weight = self.embed_weight
+        # Compile 4 shared NPU models (one per graph type) and load all
+        # layer weights.  The IOMMU only has 4 GB of address space, so we
+        # can't allocate DMA for all 36 layers.  Instead we keep 4 models
+        # and swap weights before each layer via repack_weights().
+        N_lo = min(self.mlp_dim, NPU_MAX_N)
+        print(f"  Compiling 4 shared NPU models...")
+        t0 = time.perf_counter()
 
-        # Per-layer weights
-        self.layer_weights = []
+        # Compile with layer-0 weights (shapes are identical across layers)
+        prefix0 = "model.layers.0"
+        w_q0 = load(f"{prefix0}.self_attn.q_proj.weight").T.copy()
+        w_k0 = load(f"{prefix0}.self_attn.k_proj.weight").T.copy()
+        w_v0 = load(f"{prefix0}.self_attn.v_proj.weight").T.copy()
+        self.qkv_model = CompiledModel(
+            build_qkv_graph(self.hidden, self.q_dim, self.kv_dim),
+            weights={'W_q': w_q0, 'W_k': w_k0, 'W_v': w_v0},
+            core_mask=0x7, device=self._device, mem_flags=MEM_DEFAULT)
+
+        w_o0 = load(f"{prefix0}.self_attn.o_proj.weight").T.copy()
+        self.o_model = CompiledModel(
+            build_o_proj_graph(self.q_dim, self.hidden),
+            weights={'W_o': w_o0},
+            core_mask=0x7, device=self._device, mem_flags=MEM_DEFAULT)
+
+        w_gate0 = load(f"{prefix0}.mlp.gate_proj.weight").T.copy()
+        w_up0 = load(f"{prefix0}.mlp.up_proj.weight").T.copy()
+        self.gateup_model = CompiledModel(
+            build_mlp_gateup_graph(self.hidden, self.mlp_dim),
+            weights={
+                'W_gate_lo': w_gate0[:, :N_lo].copy(),
+                'W_gate_hi': w_gate0[:, N_lo:].copy(),
+                'W_up_lo': w_up0[:, :N_lo].copy(),
+                'W_up_hi': w_up0[:, N_lo:].copy(),
+            },
+            core_mask=0x7, device=self._device, mem_flags=MEM_DEFAULT)
+
+        w_down0 = load(f"{prefix0}.mlp.down_proj.weight").T.copy()
+        self.down_model = CompiledModel(
+            build_mlp_down_graph(self.mlp_dim, self.hidden),
+            weights={'W_down': w_down0},
+            core_mask=0x7, device=self._device, mem_flags=MEM_DEFAULT)
+
+        compile_ms = (time.perf_counter() - t0) * 1000
+        print(f"  Compiled in {compile_ms:.0f}ms (4 shared NPU models)")
+
+        # Free layer-0 raw weights used for compilation
+        del w_q0, w_k0, w_v0, w_o0, w_gate0, w_up0, w_down0
+
+        # ── Load CPU weights (norms) — always from safetensors (tiny) ──
+        self.norm1_weights = []
+        self.norm2_weights = []
+        self.q_norm_weights = []
+        self.k_norm_weights = []
         for i in range(self.n_layers):
             prefix = f"model.layers.{i}"
-            lw = {
-                'input_layernorm': load(f"{prefix}.input_layernorm.weight"),
-                'post_attention_layernorm': load(f"{prefix}.post_attention_layernorm.weight"),
-                # Q/K head norms (Qwen3-specific)
-                'q_norm': load(f"{prefix}.self_attn.q_norm.weight"),
-                'k_norm': load(f"{prefix}.self_attn.k_norm.weight"),
-                # Matmul weights: HF stores [out, in], we need [in, out] = transposed
-                'q_proj': load(f"{prefix}.self_attn.q_proj.weight").T.copy(),
-                'k_proj': load(f"{prefix}.self_attn.k_proj.weight").T.copy(),
-                'v_proj': load(f"{prefix}.self_attn.v_proj.weight").T.copy(),
-                'o_proj': load(f"{prefix}.self_attn.o_proj.weight").T.copy(),
-                'gate_proj': load(f"{prefix}.mlp.gate_proj.weight").T.copy(),
-                'up_proj': load(f"{prefix}.mlp.up_proj.weight").T.copy(),
-                'down_proj': load(f"{prefix}.mlp.down_proj.weight").T.copy(),
-            }
-            self.layer_weights.append(lw)
+            self.norm1_weights.append(load(f"{prefix}.input_layernorm.weight"))
+            self.norm2_weights.append(load(f"{prefix}.post_attention_layernorm.weight"))
+            self.q_norm_weights.append(load(f"{prefix}.self_attn.q_norm.weight"))
+            self.k_norm_weights.append(load(f"{prefix}.self_attn.k_norm.weight"))
 
-        # Final norm
-        self.final_norm_weight = load("model.norm.weight")
+        # ── Pre-packed weight snapshots: mmap from cache or pack fresh ──
+        cache_dir = os.path.join(model_dir, ".npu_cache")
+        cache_file = os.path.join(cache_dir, "packed_weights.bin")
+
+        snap_lists = None
+
+        if os.path.exists(cache_file):
+            print(f"  Loading pre-packed weights from cache...")
+            t0 = time.perf_counter()
+            snap_lists = _load_snap_cache(cache_file)
+            if snap_lists and len(snap_lists) == 4 and all(
+                    len(s) == self.n_layers for s in snap_lists):
+                self._qkv_snaps, self._o_snaps, self._gateup_snaps, \
+                    self._down_snaps = snap_lists
+                load_ms = (time.perf_counter() - t0) * 1000
+                total_mb = sum(len(b) for sl in snap_lists for _, b in sl) / 1e6
+                print(f"  Loaded {self.n_layers} layers from cache "
+                      f"in {load_ms:.0f}ms ({total_mb:.0f} MB in heap)")
+            else:
+                print(f"  Cache invalid, rebuilding...")
+                os.remove(cache_file)
+                snap_lists = None
+
+        if snap_lists is None:
+            print(f"  Pre-packing {self.n_layers} layers' weights "
+                  f"(first run, will cache)...")
+            t0 = time.perf_counter()
+            _build_snap_cache(
+                cache_file,
+                [self.qkv_model, self.o_model,
+                 self.gateup_model, self.down_model],
+                self.n_layers, load, N_lo)
+            pack_ms = (time.perf_counter() - t0) * 1000
+            cache_mb = os.path.getsize(cache_file) / 1e6
+            print(f"  Weights cached in {pack_ms:.0f}ms "
+                  f"({cache_mb:.0f} MB on disk)")
+
+            # Load the cache we just wrote
+            snap_lists = _load_snap_cache(cache_file)
+            self._qkv_snaps, self._o_snaps, self._gateup_snaps, \
+                self._down_snaps = snap_lists
 
     def _embed(self, token_id):
         """Lookup token embedding. Returns [1, hidden] FP16."""
@@ -392,8 +616,9 @@ class Qwen3NPU:
         # ── Step 1: CPU RMSNorm1 ──
         h = _cpu_rmsnorm(x, self.norm1_weights[layer_idx], eps=eps)
 
-        # ── Step 2: NPU Graph A: Q/K/V matmuls ──
-        qkv = self.qkv_models[layer_idx](h=h)
+        # ── Step 2: NPU Graph A: Q/K/V matmuls (swap weights first) ──
+        self.qkv_model.restore_weight_region(self._qkv_snaps[layer_idx])
+        qkv = self.qkv_model(h=h)
         q_flat = qkv["q"]  # [1, q_dim=4096]
         k_flat = qkv["k"]  # [1, kv_dim=1024]
         v_flat = qkv["v"]  # [1, kv_dim=1024]
@@ -427,15 +652,26 @@ class Qwen3NPU:
         attn_out_fp16 = attn_out.astype(np.float16)
 
         # ── Step 7: NPU Graph B: O proj [1, q_dim] -> [1, hidden] ──
-        o_result = self.o_models[layer_idx](attn_out=attn_out_fp16)
+        self.o_model.restore_weight_region(self._o_snaps[layer_idx])
+        o_result = self.o_model(attn_out=attn_out_fp16)
         o = o_result["o"]
 
         # ── Step 8: CPU residual + RMSNorm2 ──
         res2 = (o.astype(np.float32) + x.astype(np.float32)).astype(np.float16)
         h2 = _cpu_rmsnorm(res2, self.norm2_weights[layer_idx], eps=eps)
 
-        # ── Step 9: NPU Graph C: MLP + residual ──
-        result = self.mlp_models[layer_idx](h2=h2, res2=res2)
+        # ── Step 9a: NPU Graph C1: gate/up matmuls (N-tiled, swap weights) ──
+        self.gateup_model.restore_weight_region(self._gateup_snaps[layer_idx])
+        gu = self.gateup_model(h2=h2)
+        gate = np.concatenate([gu["gate_lo"], gu["gate_hi"]], axis=-1)
+        up = np.concatenate([gu["up_lo"], gu["up_hi"]], axis=-1)
+
+        # ── Step 9b: CPU SiLU + Mul (mlp_dim=9728 exceeds NPU elementwise limit) ──
+        h_mlp = _cpu_silu_mul(gate, up)
+
+        # ── Step 9c: NPU Graph C2: down + residual (swap weights) ──
+        self.down_model.restore_weight_region(self._down_snaps[layer_idx])
+        result = self.down_model(h_mlp=h_mlp, res2=res2)
         return result["x_out"]
 
     def generate(self, prompt, max_tokens=50):
@@ -502,12 +738,11 @@ class Qwen3NPU:
 
     def close(self):
         """Release all NPU resources."""
-        for m in self.qkv_models:
-            m.close()
-        for m in self.o_models:
-            m.close()
-        for m in self.mlp_models:
-            m.close()
+        self.qkv_model.close()
+        self.o_model.close()
+        self.gateup_model.close()
+        self.down_model.close()
+        self._device.close()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -517,8 +752,9 @@ class Qwen3NPU:
 def main():
     parser = argparse.ArgumentParser(
         description="Qwen3-4B-Instruct NPU Inference")
-    parser.add_argument("--prompt", default="Hello! What is 2 + 2?")
-    parser.add_argument("--max-tokens", type=int, default=50)
+    parser.add_argument("--prompt",
+                        default="Explain what a transformer is in three sentences.")
+    parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--model-dir", default=MODEL_DIR)
     args = parser.parse_args()
 

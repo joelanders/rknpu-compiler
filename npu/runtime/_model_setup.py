@@ -188,11 +188,17 @@ def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
 def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
                        tensor_np_fn, tensor_buf_view_fn,
                        matmul_weight_precision,
-                       conv2d_weight_meta, conv2d_bias_meta, trace_fn):
+                       conv2d_weight_meta, conv2d_bias_meta, trace_fn,
+                       mem_cacheable=True, mem_mmap=None, tensor_sizes=None):
     """Pack weights into the DMA buffer in-place.
 
     Processes derived weights from LayerNorm/etc decompositions, then
     packs all weight tensors using the appropriate layout.
+
+    When *mem_cacheable* is False (write-combining DMA memory), fancy-indexed
+    numpy writes cause SIGBUS.  In that case *mem_mmap* and *tensor_sizes*
+    must be provided so we can shadow-pack each weight into a temp bytearray
+    and memcpy into the DMA mmap.
     """
     # Process derived weights
     derived_weights = getattr(npu_graph, 'derived_weights', {})
@@ -219,6 +225,11 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
         ):
             feature_weight_names.add(dname)
 
+    # When uncacheable, pack_weight's fancy-indexed numpy writes cause
+    # SIGBUS on WC memory.  Shadow each weight individually: pack into
+    # a temp bytearray, then memcpy into the DMA mmap.
+    _use_shadow = not mem_cacheable
+
     for wname, wdata in weights.items():
         if wname not in tensor_offsets:
             continue
@@ -231,16 +242,28 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
             G_fw = K_al_fw // 8
             buf = tensor_np_fn(wname, np.float16)
             result = scatter_feature_neon(wdata_fp16, M_fw, K_fw, G_fw, Mp_fw)
+            # Feature scatter produces a contiguous result — safe for
+            # sequential writes to uncacheable memory (no fancy indexing).
             np.copyto(buf[:result.size], result)
             trace_fn('PACK', f"'{wname}'  feature weight {M_fw}x{K_fw}")
             continue
 
-        buf_view = tensor_buf_view_fn(wname)
+        if _use_shadow and mem_mmap is not None and tensor_sizes is not None:
+            # Pack into per-weight shadow buffer, then memcpy to mmap
+            sz = tensor_sizes[wname]
+            tmp = bytearray(sz)
+            buf_view = _BufferView(tmp, 0, sz)
+        else:
+            buf_view = tensor_buf_view_fn(wname)
         info = tensor_infos[wname]
         prec = matmul_weight_precision.get(wname, "float16")
         desc = pack_weight(buf_view, wdata, wname,
                            conv2d_weight_meta, conv2d_bias_meta,
                            info.shape, precision=prec)
+        if _use_shadow and mem_mmap is not None and tensor_sizes is not None:
+            off = tensor_offsets[wname]
+            sz = tensor_sizes[wname]
+            mem_mmap[off:off + sz] = tmp
         if desc:
             trace_fn('PACK', f"'{wname}'  {desc}")
 

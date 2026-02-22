@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from .device import Device, MEM_TASK, MEM_DEFAULT, RknpuTask
+from .device import Device, MEM_TASK, MEM_DEFAULT, MEM_CACHEABLE, RknpuTask
 from .exec_plan import ExecPlan, ExecPlanBuilder, TensorInfo, apply_pc_chaining
 from ..lowering.lower import LoweringPass
 from ..backend.allocator import Allocator
@@ -23,7 +23,14 @@ from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
                              scatter_elementwise, gather_conv2d_output,
                              gather_pool_output, gather_elementwise,
                              scatter_feature, gather_feature)
-from .npu_transpose import scatter_feature_neon, gather_conv_output_neon
+
+# NEON-accelerated scatter/gather (preferred) with pure-Python fallback
+try:
+    from .npu_transpose import (scatter_feature_neon, gather_conv_output_neon,
+                                scatter_feature_int8_neon, gather_feature_int32_neon)
+    _HAS_NEON = True
+except (ImportError, OSError):
+    _HAS_NEON = False
 from .cpu_ops import CPU_OPS
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
@@ -58,7 +65,9 @@ class CompiledModel:
 
     def __init__(self, graph, weights=None, precision="float16",
                  core_mask=0x1, trace=False, task_transform=None,
-                 kv_cache_bytes: int = 0, kv_cache_slots: int = 0):
+                 kv_cache_bytes: int = 0, kv_cache_slots: int = 0,
+                 device: 'Device | None' = None,
+                 mem_flags=None):
         """Compile graph and allocate persistent device buffers.
 
         Args:
@@ -71,6 +80,12 @@ class CompiledModel:
                 after lowering but before plan building.
             kv_cache_bytes: Per-slot persistent KV arena bytes (0 disables).
             kv_cache_slots: Number of KV slots reserved in the arena.
+            device: Optional shared Device instance. If None, a new Device
+                is created and owned by this model.
+            mem_flags: DMA memory flags for the tensor buffer. Default
+                MEM_DEFAULT (cacheable). Pass ``MEM_DEFAULT & ~MEM_CACHEABLE``
+                for uncached/write-combining — eliminates cache-flush overhead
+                in :meth:`restore_weights` at the cost of slower CPU reads.
         """
         if weights is None:
             weights = {}
@@ -78,6 +93,10 @@ class CompiledModel:
         self.core_mask = core_mask
         self.trace = trace or os.environ.get('RKNPU_TRACE', '0') == '1'
         self._closed = False
+
+        if mem_flags is None:
+            mem_flags = MEM_DEFAULT
+        self._mem_cacheable = bool(mem_flags & MEM_CACHEABLE)
 
         # ------------------------------------------------------------------
         # 0. Optional persistent KV arena layout
@@ -187,11 +206,17 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 4. Allocate 3 device buffers
         # ------------------------------------------------------------------
-        self.device = Device()
-        self._trace_log('INIT', f"Opened NPU device (fd={self.device.fd})")
+        if device is not None:
+            self.device = device
+            self._owns_device = False
+        else:
+            self.device = Device()
+            self._owns_device = True
+        self._trace_log('INIT', f"NPU device fd={self.device.fd}"
+                        f"{'' if self._owns_device else ' (shared)'}")
 
         # ONE buffer for all tensors
-        self.mem = self.device.alloc(total_size, core_mask=self.core_mask)
+        self.mem = self.device.alloc(total_size, flags=mem_flags, core_mask=self.core_mask)
         self._trace_log('ALLOC', f"tensor_buf  {total_size}B  dma@0x{self.mem.dma_addr:x}")
 
         kv_meta = plan.metadata.get('kv_cache')
@@ -312,11 +337,15 @@ class CompiledModel:
                            self._tensor_buf_view,
                            self._matmul_weight_precision,
                            self._conv2d_weight_meta, self._conv2d_bias_meta,
-                           self._trace_log)
+                           self._trace_log,
+                           mem_cacheable=self._mem_cacheable,
+                           mem_mmap=self.mem._mmap,
+                           tensor_sizes=self.tensor_sizes)
 
         # Upload entire tensor buffer (weights are now in place)
-        self.device.sync_to_device(self.mem)
-        self._trace_log('SYNC', f"tensor_buf synced to device  {total_size}B")
+        if self._mem_cacheable:
+            self.device.sync_to_device(self.mem)
+        self._trace_log('SYNC', f"tensor_buf {'synced to device' if self._mem_cacheable else 'written (uncached DMA)'}  {total_size}B")
 
         # ------------------------------------------------------------------
         # 9. Pre-compute scatter/gather metadata per tensor
@@ -392,7 +421,12 @@ class CompiledModel:
                 data_int8 = data.astype(np.int8) if data.dtype != np.int8 else data
                 _, M, K, K_al, Mp = meta
                 buf_view = self._tensor_np(name, np.int8)
-                scatter_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
+                if _HAS_NEON:
+                    G = K_al // 16
+                    result = scatter_feature_int8_neon(data_int8, M, K, G, Mp)
+                    np.copyto(buf_view[:result.size], result)
+                else:
+                    scatter_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
             else:
                 data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
                 if meta[0] == 'conv2d_residual':
@@ -406,14 +440,18 @@ class CompiledModel:
                 elif meta[0] == 'matmul':
                     _, M, K, K_al, Mp = meta
                     buf_view = self._tensor_np(name, np.float16)
-                    G = K_al // 8
-                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
-                    np.copyto(buf_view[:result.size], result)
+                    if _HAS_NEON:
+                        G = K_al // 8
+                        result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                        np.copyto(buf_view[:result.size], result)
+                    else:
+                        scatter_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
 
         # 2. Sync input regions to device (per-region, inputs are scattered).
         # Weights are synced once at compile time and don't change.
-        for off, sz in self._input_sync_regions:
-            self.device.sync_to_device(self.mem, offset=off, size=sz)
+        if self._mem_cacheable:
+            for off, sz in self._input_sync_regions:
+                self.device.sync_to_device(self.mem, offset=off, size=sz)
 
         # Pick submit groups: first run uploads LUTs, repeats skip them
         if self._lut_loaded:
@@ -442,7 +480,7 @@ class CompiledModel:
                             f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
             # Sync output regions from device (single range-based sync)
-            if self._output_sync_range:
+            if self._mem_cacheable and self._output_sync_range:
                 off, sz = self._output_sync_range
                 self.device.sync_from_device(self.mem, offset=off, size=sz)
 
@@ -465,8 +503,9 @@ class CompiledModel:
                         )
                         total_hw_ns += hw_ns or 0
                     # Sync NPU outputs needed by next CPU task
-                    for off, sz in sync_from:
-                        self.device.sync_from_device(self.mem, offset=off, size=sz)
+                    if self._mem_cacheable:
+                        for off, sz in sync_from:
+                            self.device.sync_from_device(self.mem, offset=off, size=sz)
 
                 elif seg[0] == 'cpu':
                     _, cpu_task, inp_names, out_names, sync_to = seg
@@ -482,16 +521,18 @@ class CompiledModel:
                     self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
 
                     # Sync CPU outputs to device for downstream NPU tasks
-                    for off, sz in sync_to:
-                        self.device.sync_to_device(self.mem, offset=off, size=sz)
+                    if self._mem_cacheable:
+                        for off, sz in sync_to:
+                            self.device.sync_to_device(self.mem, offset=off, size=sz)
 
             self._last_hw_ns = total_hw_ns
             self._trace_log('SUBMIT', f"segmented: {len(self._exec_segments)} segments  "
                             f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
             # Sync final output regions from device
-            for off, sz in self._output_sync_regions:
-                self.device.sync_from_device(self.mem, offset=off, size=sz)
+            if self._mem_cacheable:
+                for off, sz in self._output_sync_regions:
+                    self.device.sync_from_device(self.mem, offset=off, size=sz)
 
             # Gather any remaining outputs not yet gathered
             self._gather_outputs(outputs, _raw_outputs)
@@ -523,7 +564,12 @@ class CompiledModel:
             data_int8 = data.astype(np.int8) if data.dtype != np.int8 else data
             _, M, K, K_al, Mp = meta
             buf_view = self._tensor_np(name, np.int8)
-            scatter_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
+            if _HAS_NEON:
+                G = K_al // 16
+                result = scatter_feature_int8_neon(data_int8, M, K, G, Mp)
+                np.copyto(buf_view[:result.size], result)
+            else:
+                scatter_feature(buf_view, data_int8, M, K, K_al, Mp, 16)
         else:
             data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
             buf_view = self._tensor_np(name, np.float16)
@@ -535,11 +581,16 @@ class CompiledModel:
                 scatter_conv2d_feature(buf_view, data_fp16, C_in, H_in, W_in, C_al)
             elif meta[0] == 'matmul':
                 _, M, K, K_al, Mp = meta
-                G = K_al // 8
-                result = scatter_feature_neon(data_fp16, M, K, G, Mp)
-                np.copyto(buf_view[:result.size], result)
+                if _HAS_NEON:
+                    G = K_al // 8
+                    result = scatter_feature_neon(data_fp16, M, K, G, Mp)
+                    np.copyto(buf_view[:result.size], result)
+                else:
+                    scatter_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
 
         # Sync this input region to device
+        if not self._mem_cacheable:
+            return
         for off, sz in self._input_sync_regions:
             # Check if this region covers our tensor
             t_off = self.tensor_offsets[name]
@@ -559,8 +610,9 @@ class CompiledModel:
             raise RuntimeError("CompiledModel is closed")
 
         # Sync input regions to device (per-region, inputs are scattered)
-        for off, sz in self._input_sync_regions:
-            self.device.sync_to_device(self.mem, offset=off, size=sz)
+        if self._mem_cacheable:
+            for off, sz in self._input_sync_regions:
+                self.device.sync_to_device(self.mem, offset=off, size=sz)
 
         # Pick submit groups: first run uploads LUTs, repeats skip them
         if self._lut_loaded:
@@ -587,18 +639,20 @@ class CompiledModel:
                             self.task_buf, core_mask=g_mask,
                             num_tasks=g_count, task_start=g_start)
                         total_hw_ns += hw_ns or 0
-                    for off, sz in sync_from:
-                        self.device.sync_from_device(self.mem, offset=off, size=sz)
+                    if self._mem_cacheable:
+                        for off, sz in sync_from:
+                            self.device.sync_from_device(self.mem, offset=off, size=sz)
                 elif seg[0] == 'cpu':
                     _, cpu_task, inp_names, out_names, sync_to = seg
                     cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
                     cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
                     self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
-                    for off, sz in sync_to:
-                        self.device.sync_to_device(self.mem, offset=off, size=sz)
+                    if self._mem_cacheable:
+                        for off, sz in sync_to:
+                            self.device.sync_to_device(self.mem, offset=off, size=sz)
 
         # Sync output regions from device (single range-based sync)
-        if self._output_sync_range:
+        if self._mem_cacheable and self._output_sync_range:
             off, sz = self._output_sync_range
             self.device.sync_from_device(self.mem, offset=off, size=sz)
 
@@ -625,11 +679,18 @@ class CompiledModel:
             _, M, N, N_al, Mp, C2 = meta
             if C2 == 4:  # INT32 output from INT8 matmul
                 out = self._tensor_np(name, np.int32)
-                return gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
+                if _HAS_NEON:
+                    G = N_al // 4
+                    return gather_feature_int32_neon(out, G, M, N, Mp).astype(np.float32)
+                else:
+                    return gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
             else:
                 out = self._tensor_np(name, np.float16)
-                G = N_al // 8
-                return gather_conv_output_neon(out, G, M, N, Mp)
+                if _HAS_NEON:
+                    G = N_al // 8
+                    return gather_conv_output_neon(out, G, M, N, Mp)
+                else:
+                    return gather_feature(out, M, N, N_al, Mp, 8)
 
     # ------------------------------------------------------------------
     # Gather / scatter helpers
@@ -672,11 +733,18 @@ class CompiledModel:
                 _, M, N, N_al, Mp, C2 = meta
                 if C2 == 4:  # INT32 output from INT8 matmul
                     out = self._tensor_np(name, np.int32)
-                    outputs[name] = gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
+                    if _HAS_NEON:
+                        G = N_al // 4
+                        outputs[name] = gather_feature_int32_neon(out, G, M, N, Mp).astype(np.float32)
+                    else:
+                        outputs[name] = gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
                 else:
                     out = self._tensor_np(name, np.float16)
-                    G = N_al // 8
-                    outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
+                    if _HAS_NEON:
+                        G = N_al // 8
+                        outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
+                    else:
+                        outputs[name] = gather_feature(out, M, N, N_al, Mp, 8)
 
     def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
         """Gather inputs for a CPU task from DMA buffer or outputs dict."""
@@ -699,9 +767,20 @@ class CompiledModel:
                         arr = gather_pool_output(npu_data, C_p, H_o, W_o, C_a)
                     elif meta[0] == 'matmul':
                         _, M, N, N_al, Mp, C2 = meta
-                        out_data = self._tensor_np(inp_name, np.float16)
-                        G = N_al // 8
-                        arr = gather_conv_output_neon(out_data, G, M, N, Mp)
+                        if C2 == 4:  # INT32 output
+                            out_data = self._tensor_np(inp_name, np.int32)
+                            if _HAS_NEON:
+                                G = N_al // 4
+                                arr = gather_feature_int32_neon(out_data, G, M, N, Mp).astype(np.float32)
+                            else:
+                                arr = gather_feature(out_data, M, N, N_al, Mp, 4).astype(np.float32)
+                        else:
+                            out_data = self._tensor_np(inp_name, np.float16)
+                            if _HAS_NEON:
+                                G = N_al // 8
+                                arr = gather_conv_output_neon(out_data, G, M, N, Mp)
+                            else:
+                                arr = gather_feature(out_data, M, N, N_al, Mp, 8)
                     else:
                         arr = npu_data.astype(np.float32)
                     cpu_inputs.append(arr)
@@ -734,9 +813,12 @@ class CompiledModel:
                     buf = self._tensor_np(out_name, np.float16)
                     if meta[0] == 'matmul':
                         _, M, K, K_al, Mp = meta
-                        G = K_al // 8
-                        result_neon = scatter_feature_neon(result_fp16, M, K, G, Mp)
-                        np.copyto(buf[:result_neon.size], result_neon)
+                        if _HAS_NEON:
+                            G = K_al // 8
+                            result_neon = scatter_feature_neon(result_fp16, M, K, G, Mp)
+                            np.copyto(buf[:result_neon.size], result_neon)
+                        else:
+                            scatter_feature(buf, result_fp16, M, K, K_al, Mp, 8)
                 else:
                     # Fallback: flat FP16 write (for graph outputs or CPU-to-CPU)
                     buf = self._tensor_np(out_name, np.float16)
@@ -799,21 +881,126 @@ class CompiledModel:
         if slot is None:
             arena_size = int(self._kv_cache['arena_size_bytes'])
             self.mem._mmap[arena_off:arena_off + arena_size] = bytes(arena_size)
-            self.device.sync_to_device(self.mem, offset=arena_off, size=arena_size)
+            if self._mem_cacheable:
+                self.device.sync_to_device(self.mem, offset=arena_off, size=arena_size)
             return
 
         if slot < 0 or slot >= num_slots:
             raise IndexError(f"KV slot {slot} out of range [0, {num_slots})")
         off = arena_off + slot * slot_size
         self.mem._mmap[off:off + slot_size] = bytes(slot_size)
-        self.device.sync_to_device(self.mem, offset=off, size=slot_size)
+        if self._mem_cacheable:
+            self.device.sync_to_device(self.mem, offset=off, size=slot_size)
+
+    # ------------------------------------------------------------------
+    # Weight swapping
+    # ------------------------------------------------------------------
+
+    def repack_weights(self, weights):
+        """Re-pack weights into existing DMA buffer and sync to device.
+
+        Used for layer-wise weight swapping: all layers share the same
+        CompiledModel (same graph shape), and weights are swapped before
+        each layer's inference.
+
+        Args:
+            weights: Dict mapping weight tensor name to numpy array.
+        """
+        for wname, wdata in weights.items():
+            if wname not in self.tensor_offsets:
+                continue
+            buf_view = self._tensor_buf_view(wname)
+            info = self.tensor_infos[wname]
+            from .weight_pack import pack_weight
+            prec = self._matmul_weight_precision.get(wname, "float16")
+            pack_weight(buf_view, wdata, wname,
+                        self._conv2d_weight_meta, self._conv2d_bias_meta,
+                        info.shape, precision=prec)
+
+        # Sync weight regions to device
+        if self._mem_cacheable:
+            for wname in weights:
+                if wname in self.tensor_offsets:
+                    off = self.tensor_offsets[wname]
+                    sz = self.tensor_sizes[wname]
+                    self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+    def snapshot_weights(self):
+        """Snapshot current packed weights from DMA buffer.
+
+        Returns a dict {weight_name: bytes} that can be passed to
+        restore_weights() for fast weight swapping (memcpy, no repacking).
+        """
+        snap = {}
+        for wname in self._weight_names:
+            if wname not in self.tensor_offsets:
+                continue
+            off = self.tensor_offsets[wname]
+            sz = self.tensor_sizes[wname]
+            snap[wname] = bytes(self.mem._mmap[off:off + sz])
+        return snap
+
+    def restore_weights(self, snapshot):
+        """Restore pre-packed weights via fast memcpy + sync.
+
+        Args:
+            snapshot: Dict from snapshot_weights().
+        """
+        lo = None
+        hi = None
+        for wname, data in snapshot.items():
+            off = self.tensor_offsets[wname]
+            sz = len(data)
+            self.mem._mmap[off:off + sz] = data
+            if lo is None or off < lo:
+                lo = off
+            end = off + sz
+            if hi is None or end > hi:
+                hi = end
+        # Single contiguous sync for all weight regions
+        if lo is not None and self._mem_cacheable:
+            self.device.sync_to_device(self.mem, offset=lo, size=hi - lo)
+
+    def snapshot_weight_region(self):
+        """Snapshot the contiguous weight region as a single blob.
+
+        More efficient than :meth:`snapshot_weights` — stores one ``bytes``
+        object covering the entire weight region (including any inter-weight
+        gaps) instead of per-weight dicts.
+
+        Returns ``(lo_offset, blob_bytes)`` or ``None`` if no weights.
+        """
+        offsets = []
+        for wname in self._weight_names:
+            if wname in self.tensor_offsets:
+                off = self.tensor_offsets[wname]
+                sz = self.tensor_sizes[wname]
+                offsets.append((off, sz))
+        if not offsets:
+            return None
+        lo = min(o for o, _ in offsets)
+        hi = max(o + s for o, s in offsets)
+        return (lo, bytes(self.mem._mmap[lo:hi]))
+
+    def restore_weight_region(self, region):
+        """Restore a weight region snapshot via single memcpy.
+
+        Args:
+            region: Tuple from :meth:`snapshot_weight_region`.
+        """
+        if region is None:
+            return
+        lo, blob = region
+        self.mem._mmap[lo:lo + len(blob)] = blob
+        if self._mem_cacheable:
+            self.device.sync_to_device(self.mem, offset=lo, size=len(blob))
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def close(self):
-        """Free device buffers and close device."""
+        """Free device buffers and close device (if owned)."""
         if self._closed:
             return
         self._closed = True
@@ -822,9 +1009,12 @@ class CompiledModel:
         for buf in self._lut_regcmd_bufs:
             self.device.free(buf)
         self.device.free(self.task_buf)
-        self.device.close()
         n_bufs = 3 + len(self._lut_regcmd_bufs)
-        self._trace_log('CLOSE', f'freed {n_bufs} buffers, closed device')
+        if self._owns_device:
+            self.device.close()
+            self._trace_log('CLOSE', f'freed {n_bufs} buffers, closed device')
+        else:
+            self._trace_log('CLOSE', f'freed {n_bufs} buffers (shared device kept open)')
 
     def __enter__(self):
         return self

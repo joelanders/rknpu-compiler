@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * NEON-accelerated scatter/gather for RK3588 NPU tiled FP16 layouts.
+ * NEON-accelerated scatter/gather for RK3588 NPU tiled layouts.
  *
- * Four functions exposed via ctypes:
- *   npu_gather_spatial  — [G, H, W, 8] → [H, W, G*8]
- *   npu_scatter_spatial — [H, W, C] → [G, H, W, 8]  (zero-pads partial group)
- *   npu_gather_conv_output — [G, M_pad, 8] → [M, N]  (slice M_pad→M, G*8→N)
- *   npu_scatter_feature — [M, K] → [G, Mp, 8]  (zero-pads K→G*8 and M→Mp)
+ * Six functions exposed via ctypes:
+ *   npu_gather_spatial  — [G, H, W, 8] → [H, W, G*8]          (FP16)
+ *   npu_scatter_spatial — [H, W, C] → [G, H, W, 8]            (FP16)
+ *   npu_scatter_feature — [M, K] → [G, Mp, 8]                 (FP16)
+ *   npu_gather_conv_output — [G, M_pad, 8] → [M, N]           (FP16)
+ *   npu_scatter_feature_int8 — [M, K] → [G, Mp, 16]           (INT8, C2=16)
+ *   npu_gather_feature_int32 — [G, Mp, 4] → [M, N]            (INT32, C2=4)
  *
- * Compile:  gcc -O2 -march=armv8-a+fp16 -shared -fPIC -o npu_transpose.so npu_transpose.c
+ * Compile:  gcc -O2 -march=armv8-a+fp16 -shared -fPIC -o libnpu_transpose.so npu_transpose.c
  */
 
 #include <stdint.h>
@@ -95,6 +97,65 @@ void npu_scatter_feature(const uint16_t *src, uint16_t *dst,
             }
             /* else: padding group, already zeroed by memset */
             k += 8;
+        }
+    }
+}
+
+/* Scatter feature INT8: CPU [M, K] int8 → NPU [G, Mp, 16] int8
+ *
+ * Same structure as npu_scatter_feature but for int8 with C2=16.
+ * Each NEON load/store handles 16 bytes (128 bits = 16 × int8).
+ */
+void npu_scatter_feature_int8(const int8_t *src, int8_t *dst,
+                               int M, int K, int G, int Mp)
+{
+    const int Mp16 = Mp * 16;
+    memset(dst, 0, (size_t)G * Mp16 * sizeof(int8_t));
+    for (int m = 0; m < M; m++) {
+        const int8_t *row = src + m * K;
+        int k = 0;
+        for (int g = 0; g < G; g++) {
+            int8_t *out = dst + g * Mp16 + m * 16;
+            int remaining = K - k;
+            if (remaining >= 16) {
+                vst1q_s8(out, vld1q_s8(row + k));
+            } else if (remaining > 0) {
+                int8_t tmp[16] = {0};
+                memcpy(tmp, row + k, remaining * sizeof(int8_t));
+                vst1q_s8(out, vld1q_s8(tmp));
+            }
+            /* else: padding group, already zeroed by memset */
+            k += 16;
+        }
+    }
+}
+
+/* Gather feature INT32: NPU [G, Mp, 4] int32 → CPU [M, N] int32
+ *
+ * Each NEON load/store handles 4 int32 (128 bits = 4 × 32-bit).
+ * G = N_al / 4.
+ */
+void npu_gather_feature_int32(const int32_t *src, int32_t *dst,
+                               int M, int N, int N_al, int Mp)
+{
+    const int G = N_al / 4;
+    const int Mp4 = Mp * 4;
+
+    for (int m = 0; m < M; m++) {
+        int32_t *out = dst + m * N;
+        int n_remaining = N;
+        for (int g = 0; g < G && n_remaining > 0; g++) {
+            const int32_t *in = src + g * Mp4 + m * 4;
+            if (n_remaining >= 4) {
+                vst1q_s32(out + g * 4, vld1q_s32(in));
+                n_remaining -= 4;
+            } else {
+                /* Partial last group: copy only N mod 4 elements */
+                int32_t tmp[4];
+                vst1q_s32(tmp, vld1q_s32(in));
+                memcpy(out + g * 4, tmp, n_remaining * sizeof(int32_t));
+                n_remaining = 0;
+            }
         }
     }
 }

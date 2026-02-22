@@ -19,6 +19,8 @@ _build_shared_lib(os.path.join(os.path.dirname(__file__), 'npu_transpose.c'),
 _lib = ctypes.CDLL(_so_path)
 
 _u16p = ctypes.POINTER(ctypes.c_uint16)
+_s8p = ctypes.POINTER(ctypes.c_int8)
+_s32p = ctypes.POINTER(ctypes.c_int32)
 
 _lib.npu_gather_spatial.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.npu_gather_spatial.restype = None
@@ -31,6 +33,12 @@ _lib.npu_scatter_feature.restype = None
 
 _lib.npu_gather_conv_output.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.npu_gather_conv_output.restype = None
+
+_lib.npu_scatter_feature_int8.argtypes = [_s8p, _s8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.npu_scatter_feature_int8.restype = None
+
+_lib.npu_gather_feature_int32.argtypes = [_s32p, _s32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.npu_gather_feature_int32.restype = None
 
 
 def _as_u16p(arr):
@@ -67,3 +75,28 @@ def gather_conv_output_neon(npu_data, G, M, N, M_pad):
     dst = np.empty(M * N, dtype=np.uint16)
     _lib.npu_gather_conv_output(_as_u16p(src), _as_u16p(dst), G, M, N, M_pad)
     return dst.view(np.float16).reshape(M, N)
+
+
+def _as_s8p(arr):
+    return arr.ctypes.data_as(_s8p)
+
+
+def _as_s32p(arr):
+    return arr.ctypes.data_as(_s32p)
+
+
+def scatter_feature_int8_neon(data_int8, M, K, G, Mp):
+    """[M, K] int8 → [G, Mp, 16] int8 flat."""
+    src = np.ascontiguousarray(data_int8.ravel())
+    dst = np.empty(G * Mp * 16, dtype=np.int8)
+    _lib.npu_scatter_feature_int8(_as_s8p(src), _as_s8p(dst), M, K, G, Mp)
+    return dst
+
+
+def gather_feature_int32_neon(npu_data, G, M, N, Mp):
+    """[G, Mp, 4] int32 → [M, N] int32."""
+    src = np.ascontiguousarray(npu_data[:G * Mp * 4])
+    dst = np.empty(M * N, dtype=np.int32)
+    N_al = G * 4
+    _lib.npu_gather_feature_int32(_as_s32p(src), _as_s32p(dst), M, N, N_al, Mp)
+    return dst.reshape(M, N)

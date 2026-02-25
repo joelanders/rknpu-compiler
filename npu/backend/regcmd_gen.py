@@ -1033,6 +1033,9 @@ class RegCmdGenerator:
         elif activation == 'rsqrt':
             from .lut_tables import RSQRT_LE_TABLE, RSQRT_LO_TABLE
             le_table, lo_table = RSQRT_LE_TABLE, RSQRT_LO_TABLE
+        elif activation == 'exp':
+            from .lut_tables import EXP_LE_TABLE, EXP_LO_TABLE
+            le_table, lo_table = EXP_LE_TABLE, EXP_LO_TABLE
         else:
             raise ValueError(f"Unknown LUT activation: {activation}")
 

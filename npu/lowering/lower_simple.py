@@ -97,18 +97,26 @@ def lower_elementwise(op: ElementwiseOp, ctx: LoweringContext):
 
 @register(SoftmaxOp)
 def lower_softmax(op: SoftmaxOp, ctx: LoweringContext):
-    from npu.backend.abstract import AbstractCpuTask, AbstractSoftmaxTask
+    from npu.backend.abstract import AbstractCpuTask, AbstractLutUploadTask, AbstractLutExecuteTask
 
     enable_softmax_hw = False
     if isinstance(ctx.config, dict):
         enable_softmax_hw = bool(ctx.config.get('enable_softmax_hw', False))
 
     if enable_softmax_hw:
-        return AbstractSoftmaxTask(
-            op_name=op.name,
-            shape=op.input.shape,
-            axis=op.axis,
-        )
+        # Use proven 2-task LUT pattern: upload tables then execute
+        shape = op.input.shape
+        if len(shape) == 2:
+            H, C = shape
+        else:
+            import numpy as _np
+            C = shape[-1]
+            H = int(_np.prod(shape[:-1]))
+        upload = AbstractLutUploadTask(
+            op_name=f"{op.name}_lut_upload", activation='exp')
+        execute = AbstractLutExecuteTask(
+            op_name=f"{op.name}_lut_exec", C=C, H=H, W=1, activation='exp')
+        return [upload, execute]
     return AbstractCpuTask(
         op_name=op.name,
         cpu_op='softmax',

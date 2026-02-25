@@ -168,10 +168,10 @@ class CompiledModel:
         self._pool_input_meta = plan.metadata.get('pool_input_meta', {})
         self._pool_output_meta = plan.metadata.get('pool_output_meta', {})
 
-        # Sigmoid output metadata
+        # LUT output metadata (sigmoid, rsqrt, exp — same spatial layout)
         self._sigmoid_output_meta = plan.metadata.get('sigmoid_output_meta', {})
-        # Rsqrt output metadata (same spatial layout as sigmoid)
         self._rsqrt_output_meta = plan.metadata.get('rsqrt_output_meta', {})
+        self._exp_output_meta = plan.metadata.get('exp_output_meta', {})
         self._kv_cache = None
 
         # INT8 matmul metadata
@@ -356,7 +356,8 @@ class CompiledModel:
             self._pool_input_meta, self._pool_output_meta,
             self._sigmoid_output_meta, self._rsqrt_output_meta,
             self._conv2d_output_meta, self._matmul_outputs,
-            self._int8_matmul_inputs)
+            self._int8_matmul_inputs,
+            self._exp_output_meta)
 
         # ------------------------------------------------------------------
         # 10. Build CPU scatter/gather metadata and detect CPU tasks

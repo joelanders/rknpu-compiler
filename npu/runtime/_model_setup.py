@@ -284,7 +284,8 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
                       pool_input_meta, pool_output_meta,
                       sigmoid_meta, rsqrt_meta,
                       conv2d_output_meta, matmul_outputs,
-                      int8_matmul_inputs):
+                      int8_matmul_inputs,
+                      exp_meta=None):
     """Build scatter/gather metadata and sync regions.
 
     Returns (scatter_meta, gather_meta, input_sync_regions, output_sync_regions,
@@ -326,6 +327,9 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
         elif name in rsqrt_meta:
             C_rs, H_out, W_out, C_al, M_pad = rsqrt_meta[name]
             gather_meta[name] = ('conv2d', C_rs, H_out, W_out, C_al, M_pad)
+        elif exp_meta and name in exp_meta:
+            C_exp, H_out, W_out, C_al, M_pad = exp_meta[name]
+            gather_meta[name] = ('conv2d', C_exp, H_out, W_out, C_al, M_pad)
         elif name in pool_output_meta:
             C_pool, H_out, W_out, C_al = pool_output_meta[name]
             gather_meta[name] = ('pool', C_pool, H_out, W_out, C_al)
@@ -380,7 +384,7 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
     """
     from npu.backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
                                       AbstractConv2DTask, AbstractCpuTask,
-                                      AbstractSoftmaxTask)
+                                      AbstractSoftmaxTask, AbstractLutExecuteTask)
 
     cpu_scatter_meta = {}
     for abstract_task in npu_graph.tasks:
@@ -404,7 +408,7 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                 C_al = _align_up(C, 16)
                 Mp = _pad_m(H)
                 cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
-            elif isinstance(abstract_task, AbstractSoftmaxTask) and len(shape) == 2:
+            elif isinstance(abstract_task, (AbstractSoftmaxTask, AbstractLutExecuteTask)) and len(shape) == 2:
                 H, C = shape
                 C_al = _align_up(C, 8)
                 Mp = _pad_m(H)
@@ -439,7 +443,7 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                 C_al_g = _align_up(C_g, 16)
                 Mp_g = _pad_m(H_g)
                 cpu_gather_meta[name] = ('matmul', H_g, C_g, C_al_g, Mp_g, 8)
-            elif isinstance(abstract_task, AbstractSoftmaxTask) and len(shape) == 2:
+            elif isinstance(abstract_task, (AbstractSoftmaxTask, AbstractLutExecuteTask)) and len(shape) == 2:
                 H_g, C_g = shape
                 C_al_g = _align_up(C_g, 8)
                 Mp_g = _pad_m(H_g)

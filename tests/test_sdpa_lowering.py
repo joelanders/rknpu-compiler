@@ -6,7 +6,7 @@ import numpy as np
 
 from npu.runtime.cpu_ops import CPU_OPS
 from npu.backend.abstract import (AbstractCpuTask, AbstractMatmulTask,
-                                  AbstractSoftmaxTask)
+                                  AbstractLutUploadTask, AbstractLutExecuteTask)
 from npu.ir import Tensor, OpGraph, GroupQueryAttentionOp
 from npu.lowering import LoweringPass
 
@@ -59,16 +59,22 @@ class TestSdpaLowering:
         # With kv_H=2, at least 4 matmul tasks (possibly more if M-tiled)
         assert len(matmul_tasks) >= 4
 
-    def test_gqa_sdpa_npu_produces_softmax_tasks(self):
-        """With enable_sdpa_npu, GQA produces AbstractSoftmaxTask (exp LUT) instances."""
+    def test_gqa_sdpa_npu_produces_lut_tasks(self):
+        """With enable_sdpa_npu, GQA produces LUT upload + execute tasks for exp()."""
         graph = self._make_gqa_graph()
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
-        softmax_tasks = [t for t in npu_graph.tasks
-                         if isinstance(t, AbstractSoftmaxTask)]
-        # One exp() LUT per KV head group
-        assert len(softmax_tasks) == 2, (
-            f"Expected 2 softmax tasks (kv_H=2), got {len(softmax_tasks)}")
-        for t in softmax_tasks:
+        upload_tasks = [t for t in npu_graph.tasks
+                        if isinstance(t, AbstractLutUploadTask)]
+        execute_tasks = [t for t in npu_graph.tasks
+                         if isinstance(t, AbstractLutExecuteTask)]
+        # One LUT upload shared across all groups
+        assert len(upload_tasks) == 1, (
+            f"Expected 1 LUT upload task, got {len(upload_tasks)}")
+        assert upload_tasks[0].activation == 'exp'
+        # One LUT execute per KV head group
+        assert len(execute_tasks) == 2, (
+            f"Expected 2 LUT execute tasks (kv_H=2), got {len(execute_tasks)}")
+        for t in execute_tasks:
             assert t.activation == 'exp'
 
     def test_gqa_sdpa_npu_fallback_with_kv_cache(self):
@@ -97,15 +103,16 @@ class TestSdpaLowering:
         assert npu_graph.tasks[0].cpu_op == 'group_query_attention'
 
     def test_sdpa_task_count(self):
-        """kv_H=8 produces 8*8 + 1 = 65 tasks (3-phase, no M-tiling).
+        """kv_H=8 produces 8*8 + 1 + 1 = 66 tasks (3-phase, no M-tiling).
 
-        Per group: slice_q, pack_k, pack_v (CPU) + qk_matmul, exp_lut, av_matmul, rowsum_matmul (NPU) + normalize (CPU) = 8
+        1 shared LUT upload +
+        Per group: slice_q, pack_k, pack_v (CPU) + qk_matmul, lut_exec, av_matmul, rowsum_matmul (NPU) + normalize (CPU) = 8
         Plus 1 gather_output.
-        Total = 8 * 8 + 1 = 65
+        Total = 1 + 8 * 8 + 1 = 66
         """
         graph = self._make_gqa_graph(S=2, H=32, kv_H=8, D=64)
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
-        assert len(npu_graph.tasks) == 65
+        assert len(npu_graph.tasks) == 66
 
     def test_sdpa_phase_ordering(self):
         """Tasks are emitted in 3 phases: all NPU tasks in ONE contiguous block."""
@@ -115,16 +122,17 @@ class TestSdpaLowering:
         # Collect task types in order
         types = []
         for t in npu_graph.tasks:
-            if isinstance(t, (AbstractMatmulTask, AbstractSoftmaxTask)):
+            if isinstance(t, (AbstractMatmulTask, AbstractLutUploadTask,
+                              AbstractLutExecuteTask)):
                 types.append('npu')
             elif isinstance(t, AbstractCpuTask):
                 types.append('cpu')
 
         # With kv_H=2: expect CPU prep, then all NPU, then CPU post
         npu_indices = [i for i, tt in enumerate(types) if tt == 'npu']
-        # 2 QK matmuls + 2 exp LUTs + 2 AV matmuls + 2 rowsum matmuls = 8 NPU tasks
-        assert len(npu_indices) >= 8, (
-            f"Expected at least 8 NPU tasks, got {len(npu_indices)}")
+        # 1 LUT upload + 2 QK matmuls + 2 LUT execs + 2 AV matmuls + 2 rowsum matmuls = 9 NPU tasks
+        assert len(npu_indices) >= 9, (
+            f"Expected at least 9 NPU tasks, got {len(npu_indices)}")
 
         # NPU tasks should form exactly 1 contiguous block (1-submit)
         npu_blocks = 1

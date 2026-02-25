@@ -55,18 +55,19 @@ def _can_decompose_sdpa(op: GroupQueryAttentionOp) -> bool:
 
 
 def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
-    """Decompose GQA into 1-submit NPU path: matmul + exp() LUT + matmul.
+    """Decompose GQA into NPU path: matmul + exp() LUT + matmul.
 
-    Returns a list of AbstractMatmulTask + AbstractSoftmaxTask + AbstractCpuTask
+    Returns a list of AbstractMatmulTask + LUT upload/execute + AbstractCpuTask
     wired with _ir_inputs/_ir_outputs for the lowering pass.
 
     Tasks are ordered in 3 phases:
       Phase 1 (CPU): all data preparation (slice_q, pack_k, pack_v)
-      Phase 2 (NPU): all compute PC-chained (QK matmul, exp LUT, AV matmul)
+      Phase 2 (NPU): LUT upload + per-group QK matmul, exp LUT exec, AV matmul, row_sum matmul
       Phase 3 (CPU): post-processing (normalize, gather_output)
     """
     from npu.backend.abstract import (AbstractMatmulTask, AbstractCpuTask,
-                                      AbstractSoftmaxTask)
+                                      AbstractLutUploadTask,
+                                      AbstractLutExecuteTask)
     from .lower_norms import _make_matmul_tiles
 
     # --- Extract dimensions ---
@@ -148,6 +149,11 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     ones_t = Tensor(f"{pfx}_ones", (S_k, 1), "float16")
     ctx.npu_graph.derived_weights[ones_t.name] = np.ones((S_k, 1), dtype=np.float16)
 
+    # --- Exp LUT upload (once, at start of Phase 2) ---
+    t_lut_upload = AbstractLutUploadTask(
+        op_name=f"{pfx}_exp_lut_upload", activation='exp')
+    phase2_npu.append(t_lut_upload)
+
     # --- Per KV head group: create all intermediates and tasks by phase ---
     row_sums_g_list = []     # row_sums for Phase 3 normalize
     unnorm_out_g_list = []   # unnormalized attn@V for Phase 3 normalize
@@ -215,12 +221,11 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             f"{pfx}_qk{g_sfx}", S * rep, D, S_k,
             [q_g, k_packed_g], [scores_g]))
 
-        # exp(scores * scale) via combined LUT upload+execute
+        # exp(scores * scale) via LUT execute (tables already uploaded above)
         exp_scores_g = Tensor(f"{pfx}_exp{g_sfx}", (S * rep, S_k), "float16")
-        t_exp = AbstractSoftmaxTask(
-            op_name=f"{pfx}_exp{g_sfx}",
-            shape=(S * rep, S_k),
-            activation='exp',
+        t_exp = AbstractLutExecuteTask(
+            op_name=f"{pfx}_exp_lut_exec{g_sfx}",
+            C=S_k, H=S * rep, W=1, activation='exp',
         )
         t_exp._ir_inputs = [scores_g]
         t_exp._ir_outputs = [exp_scores_g]

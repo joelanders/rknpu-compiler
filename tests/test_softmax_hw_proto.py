@@ -5,7 +5,8 @@ import pytest
 
 from npu.ir import Tensor, OpGraph, SoftmaxOp
 from npu.lowering import LoweringPass
-from npu.backend import Allocator, RegCmdGenerator, AbstractCpuTask, AbstractSoftmaxTask
+from npu.backend import Allocator, RegCmdGenerator, AbstractCpuTask
+from npu.backend.abstract import AbstractLutUploadTask, AbstractLutExecuteTask
 from npu.runtime.exec_plan import ExecPlanBuilder
 
 
@@ -29,25 +30,28 @@ def test_softmax_default_cpu_path():
     assert npu_graph.tasks[0].cpu_op == "softmax"
 
 
-def test_softmax_hw_gate_lowers_to_prototype_task():
+def test_softmax_hw_gate_lowers_to_lut_tasks():
+    """With enable_softmax_hw, softmax lowers to LUT upload + execute (2 tasks)."""
     graph = _softmax_graph()
     npu_graph = LoweringPass().run(graph, config={"enable_softmax_hw": True})
-    assert len(npu_graph.tasks) == 1
-    assert isinstance(npu_graph.tasks[0], AbstractSoftmaxTask)
+    assert len(npu_graph.tasks) == 2
+    assert isinstance(npu_graph.tasks[0], AbstractLutUploadTask)
+    assert npu_graph.tasks[0].activation == 'exp'
+    assert isinstance(npu_graph.tasks[1], AbstractLutExecuteTask)
+    assert npu_graph.tasks[1].activation == 'exp'
 
 
-def test_softmax_hw_proto_plan_builds_combined_lut():
-    """generate_softmax_prototype() produces a valid exec plan with 1101 regcmds."""
-    from npu.hardware import REGCMD_COUNT_COMBINED_LUT
-
+def test_softmax_hw_proto_plan_builds_lut_tasks():
+    """LUT upload (1101 regcmds) + LUT execute (73 regcmds) produces a valid exec plan."""
     graph = _softmax_graph()
     npu_graph = LoweringPass().run(graph, config={"enable_softmax_hw": True})
     Allocator().allocate(npu_graph)
 
     plan = ExecPlanBuilder().build(npu_graph, RegCmdGenerator())
-    # Should have at least one NPU task (the combined LUT)
+    # Should have 2 NPU tasks: LUT upload + LUT execute
     npu_tasks = [t for t in plan.tasks if hasattr(t, 'regcmds')]
-    assert len(npu_tasks) >= 1
-    # The combined LUT task should have exactly 1101 regcmds
-    lut_task = npu_tasks[0]
-    assert len(lut_task.regcmds) == REGCMD_COUNT_COMBINED_LUT
+    assert len(npu_tasks) == 2
+    # LUT upload: 1101 regcmds
+    assert len(npu_tasks[0].regcmds) == 1101
+    # LUT execute: 73 regcmds
+    assert len(npu_tasks[1].regcmds) == 73

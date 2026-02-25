@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test standalone NPU exp() LUT against numpy reference.
 
-Validates that the DPU piecewise-linear exp() lookup (AbstractSoftmaxTask)
+Validates that the DPU piecewise-linear exp() lookup (LUT upload + execute)
 produces results matching np.exp() within FP16 tolerance, isolated from SDPA.
 
 Tests:

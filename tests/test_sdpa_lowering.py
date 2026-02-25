@@ -92,6 +92,34 @@ class TestSdpaLowering:
         # Total = 6 * 8 + 1 = 49
         assert len(npu_graph.tasks) == 49
 
+    def test_sdpa_phase_ordering(self):
+        """Tasks are emitted in batched phases for PC-chaining."""
+        graph = self._make_gqa_graph(S=2, H=4, kv_H=2, D=8)
+        npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
+
+        # Collect task types in order
+        types = []
+        for t in npu_graph.tasks:
+            if isinstance(t, AbstractMatmulTask):
+                types.append('npu')
+            elif isinstance(t, AbstractCpuTask):
+                types.append('cpu')
+
+        # All NPU tasks must be contiguous (no CPU interleaving within a batch)
+        # With kv_H=2: expect CPU, CPU, ... NPU, NPU, CPU, CPU, ... NPU, NPU, CPU
+        npu_indices = [i for i, tt in enumerate(types) if tt == 'npu']
+        assert len(npu_indices) >= 4  # at least 2 qk + 2 av matmuls
+
+        # NPU tasks should form exactly 2 contiguous blocks
+        npu_blocks = 1
+        for i in range(1, len(npu_indices)):
+            if npu_indices[i] != npu_indices[i - 1] + 1:
+                npu_blocks += 1
+        assert npu_blocks == 2, (
+            f"Expected 2 contiguous NPU blocks (QK batch + AV batch), "
+            f"got {npu_blocks}. NPU indices: {npu_indices}"
+        )
+
 
 # =============================================================================
 # CPU op numerical correctness tests

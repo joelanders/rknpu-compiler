@@ -444,6 +444,13 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
         cpu_positions = plan.metadata.get('cpu_task_positions', {})
         sg_idx = 0
 
+        # Pre-group CPU tasks by hw_pos so we can collect sync regions
+        # from ALL CPU tasks that follow a given NPU segment.
+        from collections import defaultdict
+        _cpu_by_hwpos = defaultdict(list)
+        for idx, pos in cpu_positions.items():
+            _cpu_by_hwpos[pos].append(idx)
+
         for npu_idx, hw_pos in sorted(cpu_positions.items()):
             npu_groups = []
             while sg_idx < len(submit_groups):
@@ -455,12 +462,17 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                     break
 
             if npu_groups:
-                cpu_task = cpu_tasks[npu_idx]
+                # Sync from ALL CPU tasks at this hw_pos, not just the first.
+                # Multiple CPU tasks may read different NPU outputs produced
+                # by the same submit group (e.g. batched SDPA matmuls).
                 sync_from = []
-                for h in cpu_task.inputs:
-                    if h.name in tensor_offsets:
-                        sync_from.append((tensor_offsets[h.name],
-                                          tensor_sizes[h.name]))
+                seen_sync = set()
+                for cpu_idx in _cpu_by_hwpos[hw_pos]:
+                    for h in cpu_tasks[cpu_idx].inputs:
+                        if h.name in tensor_offsets and h.name not in seen_sync:
+                            sync_from.append((tensor_offsets[h.name],
+                                              tensor_sizes[h.name]))
+                            seen_sync.add(h.name)
                 exec_segments.append(('npu', npu_groups, sync_from))
 
             cpu_task = cpu_tasks[npu_idx]

@@ -6,6 +6,16 @@ Pattern follows lower_norms.py: creates intermediate Tensor objects and returns
 a mixed list of AbstractMatmulTask + AbstractCpuTask, wired with
 _ir_inputs/_ir_outputs.
 
+Tasks are emitted in **batched phases** so that all Q@K^T matmuls form one
+contiguous NPU submit group (PC-chained) and all attn@V matmuls form another:
+
+  Phase 0 (CPU): rotary embeddings (if present)
+  Phase 1 (CPU): all slice_q + pack_k for every KV head group
+  Phase 2 (NPU): all Q@K^T matmuls — PC-chained in ONE submit
+  Phase 3 (CPU): all scale+softmax + pack_v for every group
+  Phase 4 (NPU): all attn@V matmuls — PC-chained in ONE submit
+  Phase 5 (CPU): gather_output
+
 Math (per KV head group g, rep = num_heads / kv_num_heads):
   Q_g = Q[:, g*rep*D : (g+1)*rep*D]  reshaped to [S*rep, D]
   K_g = K[:, g*D : (g+1)*D]          shape [S_k, D]
@@ -44,6 +54,11 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
 
     Returns a list of AbstractMatmulTask + AbstractCpuTask wired with
     _ir_inputs/_ir_outputs for the lowering pass.
+
+    Tasks are ordered in batched phases so that all Q@K^T matmuls are
+    contiguous (enabling PC-chaining into one NPU submit) and all attn@V
+    matmuls are contiguous (another single NPU submit).  This gives 2 NPU
+    submissions instead of 2*kv_num_heads.
     """
     from npu.backend.abstract import AbstractMatmulTask, AbstractCpuTask
     from .lower_norms import _make_matmul_tiles
@@ -79,7 +94,13 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         for t in (op.rotary_position_ids, op.rotary_cos_cache, op.rotary_sin_cache)
     )
 
-    tasks = []
+    # Collect tasks in separate phase lists, then concatenate at the end
+    phase0_rotary = []      # CPU: rotary embeddings
+    phase1_prep_qk = []     # CPU: slice_q + pack_k for all groups
+    phase2_qk_matmuls = []  # NPU: all Q@K^T matmuls (PC-chained)
+    phase3_softmax_pv = []  # CPU: softmax + pack_v for all groups
+    phase4_av_matmuls = []  # NPU: all attn@V matmuls (PC-chained)
+    phase5_gather = []      # CPU: gather_output
 
     # Current Q and K references (may be replaced by rotary output tensors)
     q_ref = op.query
@@ -101,7 +122,7 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         t_rot_q._ir_inputs = [op.query, op.rotary_position_ids,
                               op.rotary_cos_cache, op.rotary_sin_cache]
         t_rot_q._ir_outputs = [q_rot_out]
-        tasks.append(t_rot_q)
+        phase0_rotary.append(t_rot_q)
 
         t_rot_k = AbstractCpuTask(
             op_name=f"{pfx}_rotary_k",
@@ -114,18 +135,21 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         t_rot_k._ir_inputs = [op.key, op.rotary_position_ids,
                               op.rotary_cos_cache, op.rotary_sin_cache]
         t_rot_k._ir_outputs = [k_rot_out]
-        tasks.append(t_rot_k)
+        phase0_rotary.append(t_rot_k)
 
         q_ref = q_rot_out
         k_ref = k_rot_out
 
-    # --- Per KV head group decomposition ---
-    out_g_tensors = []
+    # --- Per KV head group: create all intermediates and tasks by phase ---
+    scores_g_list = []  # scores tensors for phase 3 softmax inputs
+    attn_g_list = []    # attn tensors for phase 4 matmul inputs
+    v_packed_g_list = []  # packed V tensors for phase 4 matmul inputs
+    out_g_tensors = []  # output tensors for final gather
 
     for g in range(kv_num_heads):
         g_sfx = f"_g{g}"
 
-        # 1. CPU: Slice+reshape Q_g  [S, H*D] → [S*rep, D]
+        # Phase 1: CPU slice_q + pack_k
         q_g = Tensor(f"{pfx}_q{g_sfx}", (S * rep, D), "float16")
         t_slice_q = AbstractCpuTask(
             op_name=f"{pfx}_slice_q{g_sfx}",
@@ -139,10 +163,8 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         )
         t_slice_q._ir_inputs = [q_ref]
         t_slice_q._ir_outputs = [q_g]
-        tasks.append(t_slice_q)
+        phase1_prep_qk.append(t_slice_q)
 
-        # 2. CPU: Slice K_g, transpose for weight layout  [S_k, kv_H*D] → [D, S_k]
-        #    pack_weights_fp16 expects src in [K_matmul, N_matmul] = [D, S_k]
         k_packed_g = Tensor(f"{pfx}_k_packed{g_sfx}", (D, S_k), "float16")
         t_pack_k = AbstractCpuTask(
             op_name=f"{pfx}_pack_k{g_sfx}",
@@ -158,16 +180,33 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         )
         t_pack_k._ir_inputs = [k_ref]
         t_pack_k._ir_outputs = [k_packed_g]
-        tasks.append(t_pack_k)
+        phase1_prep_qk.append(t_pack_k)
 
-        # 3. NPU: Q_g @ K_g^T  → [S*rep, S_k]
+        # Phase 2: NPU Q_g @ K_g^T → [S*rep, S_k]
         scores_g = Tensor(f"{pfx}_scores{g_sfx}", (S * rep, S_k), "float16")
-        tasks.extend(_make_matmul_tiles(
+        phase2_qk_matmuls.extend(_make_matmul_tiles(
             f"{pfx}_qk{g_sfx}", S * rep, D, S_k,
             [q_g, k_packed_g], [scores_g]))
+        scores_g_list.append(scores_g)
 
-        # 4. CPU: scale + softmax  [S*rep, S_k] → [S*rep, S_k]
+        # Phase 3: CPU scale+softmax + pack_v (created after loop below)
         attn_g = Tensor(f"{pfx}_attn{g_sfx}", (S * rep, S_k), "float16")
+        attn_g_list.append(attn_g)
+
+        v_packed_g = Tensor(f"{pfx}_v_packed{g_sfx}", (S_k, D), "float16")
+        v_packed_g_list.append(v_packed_g)
+
+        # Phase 4: NPU attn_g @ V_g → [S*rep, D]
+        out_g = Tensor(f"{pfx}_out{g_sfx}", (S * rep, D), "float16")
+        phase4_av_matmuls.extend(_make_matmul_tiles(
+            f"{pfx}_av{g_sfx}", S * rep, S_k, D,
+            [attn_g, v_packed_g], [out_g]))
+        out_g_tensors.append(out_g)
+
+    # Phase 3: CPU softmax + pack_v tasks (must come after phase 2 NPU matmuls)
+    for g in range(kv_num_heads):
+        g_sfx = f"_g{g}"
+
         t_softmax = AbstractCpuTask(
             op_name=f"{pfx}_softmax{g_sfx}",
             cpu_op='sdpa_scale_softmax',
@@ -175,13 +214,10 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             input_shapes=[(S * rep, S_k)],
             output_shapes=[(S * rep, S_k)],
         )
-        t_softmax._ir_inputs = [scores_g]
-        t_softmax._ir_outputs = [attn_g]
-        tasks.append(t_softmax)
+        t_softmax._ir_inputs = [scores_g_list[g]]
+        t_softmax._ir_outputs = [attn_g_list[g]]
+        phase3_softmax_pv.append(t_softmax)
 
-        # 5. CPU: Slice V_g, keep as [S_k, D] for weight pack
-        #    pack_weights_fp16 expects src in [K_matmul, N_matmul] = [S_k, D]
-        v_packed_g = Tensor(f"{pfx}_v_packed{g_sfx}", (S_k, D), "float16")
         t_pack_v = AbstractCpuTask(
             op_name=f"{pfx}_pack_v{g_sfx}",
             cpu_op='sdpa_pack_kv',
@@ -195,21 +231,12 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             output_shapes=[(S_k, D)],
         )
         t_pack_v._ir_inputs = [op.value]
-        t_pack_v._ir_outputs = [v_packed_g]
-        tasks.append(t_pack_v)
+        t_pack_v._ir_outputs = [v_packed_g_list[g]]
+        phase3_softmax_pv.append(t_pack_v)
 
-        # 6. NPU: attn_g @ V_g  → [S*rep, D]
-        out_g = Tensor(f"{pfx}_out{g_sfx}", (S * rep, D), "float16")
-        tasks.extend(_make_matmul_tiles(
-            f"{pfx}_av{g_sfx}", S * rep, S_k, D,
-            [attn_g, v_packed_g], [out_g]))
-
-        out_g_tensors.append(out_g)
-
-    # 7. CPU: Concat+reshape all group outputs → [S, H*D]
+    # Phase 5: CPU gather_output
     out_shape = op.output.shape
     if len(out_shape) == 3:
-        # [B, S, H*D] — use the 2D inner shape for the gather, final reshape later
         gather_shape = (out_shape[1], out_shape[2])
     else:
         gather_shape = out_shape
@@ -225,6 +252,14 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     )
     t_gather._ir_inputs = out_g_tensors
     t_gather._ir_outputs = [op.output]
-    tasks.append(t_gather)
+    phase5_gather.append(t_gather)
+
+    # Concatenate phases: CPU → NPU → CPU → NPU → CPU
+    tasks = (phase0_rotary
+             + phase1_prep_qk
+             + phase2_qk_matmuls
+             + phase3_softmax_pv
+             + phase4_av_matmuls
+             + phase5_gather)
 
     return tasks

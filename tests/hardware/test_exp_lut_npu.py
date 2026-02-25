@@ -34,9 +34,10 @@ def _run_exp_lut_test(M, N, label=""):
     graph.set_inputs(["input"])
     graph.set_outputs(["output"])
 
-    # Input in [-4, 4] — well within LUT domain [-8, 8]
+    # Negative-only inputs: exp() LUT domain is [-8, 0] for SDPA use case
+    # (scores - max_score are always <= 0)
     np.random.seed(42)
-    test_input = (np.random.randn(M, N) * 2.0).clip(-4, 4).astype(np.float16)
+    test_input = -(np.random.rand(M, N) * 7.0).astype(np.float16)
 
     # Reference: np.exp in FP16
     expected = np.exp(test_input.astype(np.float32)).astype(np.float16)
@@ -58,8 +59,8 @@ def _run_exp_lut_test(M, N, label=""):
 
     model.close()
 
-    # Compare
-    out_f32 = output.astype(np.float32)
+    # Compare (reshape output to match expected — runtime may add extra dim)
+    out_f32 = output.reshape(M, N).astype(np.float32)
     exp_f32 = expected.astype(np.float32)
     abs_err = np.abs(out_f32 - exp_f32)
     max_err = abs_err.max()

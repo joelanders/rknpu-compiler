@@ -239,22 +239,23 @@ SIGMOID_LO_TABLE = [
     0x7FC4,
 ]
 # ---------------------------------------------------------------------------
-# Exp() LUT tables (513 entries each, uint16 — FP16 encoded)
+# Exp() LUT tables (513 entries each, uint16 — DPU integer format)
 # ---------------------------------------------------------------------------
 # LE covers negative domain: exp(x) for x in [-8, 0], 513 entries.
 # LO covers positive domain: exp(x) for x in [0, 8], 513 entries.
 # BN prescale = 2048.0 maps input range [-8, 8] → LUT index range [-16384, 16384].
-# Values are FP16-encoded exp() results stored as uint16.
+# Values are round(exp(x) * 32768) clamped to [0, 65535].
+# The OUT_CVT with minus_exp=15 converts back: output ≈ table_value / 32768.
 
 EXP_LE_TABLE = []
 for _i in range(513):
     _x = -8.0 + (_i / 512.0) * 8.0
-    EXP_LE_TABLE.append(int(np.float16(np.exp(_x)).view(np.uint16)))
+    EXP_LE_TABLE.append(min(65535, int(round(np.exp(_x) * 32768))))
 
 EXP_LO_TABLE = []
 for _i in range(513):
     _x = (_i / 512.0) * 8.0
-    EXP_LO_TABLE.append(int(np.float16(np.exp(_x)).view(np.uint16)))
+    EXP_LO_TABLE.append(min(65535, int(round(np.exp(_x) * 32768))))
 
-assert EXP_LE_TABLE[512] == 0x3C00  # exp(0) = 1.0
-assert EXP_LO_TABLE[0] == 0x3C00    # exp(0) = 1.0
+assert EXP_LE_TABLE[512] == 32768   # exp(0) = 1.0 → 1.0 * 32768
+assert EXP_LO_TABLE[0] == 32768     # exp(0) = 1.0 → 1.0 * 32768

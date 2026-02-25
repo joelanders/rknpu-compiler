@@ -462,7 +462,6 @@ _LUT_EXECUTE_PARAMS = {
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
     'exp':     dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,
-                    out_cvt_offset=0, out_cvt_scale=0x00010001, out_cvt_shift=0,
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
 }

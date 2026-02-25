@@ -461,6 +461,10 @@ _LUT_EXECUTE_PARAMS = {
     'rsqrt':   dict(bn_mul_cfg=0x70000000, ew_cfg=0x300,
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
+    'exp':     dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,
+                    out_cvt_offset=0, out_cvt_scale=0x00010001, out_cvt_shift=0,
+                    lut_le_slope_scale=0, lut_le_slope_shift=0,
+                    lut_lo_slope_scale=0, lut_lo_slope_shift=0),
 }
 
 
@@ -772,13 +776,91 @@ class RegCmdGenerator:
         input_handle: 'TensorHandle',
         output_handle: 'TensorHandle',
     ) -> Task:
-        """Prototype entrypoint for future hardware softmax generation.
+        """Generate combined LUT upload+execute task for exp() activation.
 
-        This method intentionally raises until register templates are validated.
+        Produces 1101 regcmds: 69 DPU/RDMA config (real cube dims and data
+        addresses) + 1028 LUT data writes (exp LE+LO tables) + 4 PC tail.
+        Enable mask 0x0018 (DPU + DPU_RDMA).
+
+        This is the merged equivalent of a separate LUT upload followed by
+        LUT execute, allowing exp() to be PC-chained between matmuls in
+        a single NPU submit for SDPA.
         """
-        raise NotImplementedError(
-            "Hardware softmax prototype is enabled but regcmd generation is not "
-            f"implemented yet (op={task.op_name}, shape={task.shape}, axis={task.axis})."
+        from .lut_tables import EXP_LE_TABLE, EXP_LO_TABLE
+        from ..hardware import REGCMD_COUNT_COMBINED_LUT, REGCFG_AMOUNT_COMBINED_LUT
+
+        activation = getattr(task, 'activation', 'exp')
+        if activation == 'exp':
+            le_table, lo_table = EXP_LE_TABLE, EXP_LO_TABLE
+        else:
+            raise ValueError(f"Unsupported softmax activation: {activation}")
+
+        params = _LUT_EXECUTE_PARAMS[activation]
+
+        # Derive cube dimensions from task shape
+        C = task.shape[-1]
+        H = task.shape[0] if len(task.shape) == 2 else int(np.prod(task.shape[:-1]))
+        W = 1
+        C_al = align_up(C, 8)
+        M_pad = pad_m(H * W)
+
+        src_dma = input_handle.dma_addr
+        dst_dma = output_handle.dma_addr
+
+        # Transposed layout when M_pad%8==0 for better DMA throughput
+        C2 = 8
+        if M_pad % 8 == 0:
+            cube_w = C_al - 1      # buffer channel extent, not C (see EW)
+            cube_h = 0
+            cube_c = M_pad - 1
+            surf_stride = C_al * C2 * 2
+        else:
+            cube_w = 0
+            cube_h = M_pad - 1
+            cube_c = C_al - 1
+            surf_stride = M_pad * C2 * 2
+
+        ops = np.zeros(REGCMD_COUNT_COMBINED_LUT, dtype=np.uint64)
+
+        # [0-68]: DPU/RDMA config — reuse _gen_lut_execute for first 69 commands
+        temp_ops = np.zeros(_REGCMD_COUNT_LUT_EXECUTE, dtype=np.uint64)
+        _gen_lut_execute(
+            temp_ops,
+            cube_w=cube_w, cube_h=cube_h, cube_c=cube_c,
+            src_dma=src_dma, dst_dma=dst_dma,
+            surf_stride=surf_stride,
+            **params,
+        )
+        ops[:69] = temp_ops[:69]
+
+        # [69-1096]: LUT data upload (1028 commands)
+        i = 69
+        # LE table (1 access_cfg + 513 data entries)
+        ops[i] = npuop(OP_REG_DPU, 0x00020000, DPU_LUT_ACCESS_CFG); i += 1
+        for entry in le_table:
+            ops[i] = npuop(OP_REG_DPU, int(entry) & 0xFFFFFFFF, DPU_LUT_ACCESS_DATA); i += 1
+        # LO table (1 access_cfg + 513 data entries)
+        ops[i] = npuop(OP_REG_DPU, 0x00030000, DPU_LUT_ACCESS_CFG); i += 1
+        for entry in lo_table:
+            ops[i] = npuop(OP_REG_DPU, int(entry) & 0xFFFFFFFF, DPU_LUT_ACCESS_DATA); i += 1
+
+        assert i == 1097, f"Expected 1097 data commands, wrote {i}"
+
+        # [1097-1100]: PC control tail
+        ops[i] = npuop(OP_REG_PC, 0, PC_BASE_ADDRESS); i += 1
+        ops[i] = npuop(OP_REG_PC, REGCFG_AMOUNT_COMBINED_LUT, PC_REGISTER_AMOUNTS); i += 1
+        ops[i] = npuop(OP_40, 0, 0); i += 1
+        ops[i] = npuop(OP_ENABLE, TASK_EW_ENABLE_MASK, PC_OPERATION_ENABLE); i += 1
+
+        assert i == REGCMD_COUNT_COMBINED_LUT, \
+            f"Expected {REGCMD_COUNT_COMBINED_LUT} commands, wrote {i}"
+
+        regcmds = _numpy_to_regcmds(ops, REGCMD_COUNT_COMBINED_LUT)
+        return Task(
+            regcmds=regcmds,
+            enable_mask=TASK_EW_ENABLE_MASK,
+            int_mask=TASK_EW_INT_MASK,
+            int_clear=TASK_EW_INT_CLEAR,
         )
 
     def generate_conv2d(

@@ -902,14 +902,18 @@ class AbstractCpuTask(AbstractTask):
 
 @dataclass
 class AbstractSoftmaxTask(AbstractTask):
-    """Abstract softmax task (hardware prototype path).
+    """Abstract softmax task — combined LUT upload+execute for NPU exp().
 
-    This task exists to plumb a future NPU softmax backend end-to-end.
-    RegCmd generation is intentionally prototype-only for now.
+    Generates a single 1101-regcmd task that configures the DPU pipeline
+    for real data, writes exp() LUT tables inline, and chains via PC tail.
+    Used by SDPA to compute exp(scores) on NPU without CPU softmax.
+
+    Input/output use the same [C_al/8, Mp, 1, 8] FP16 layout as LUT execute.
     """
     op_name: str
     shape: tuple[int, ...]
     axis: int = -1
+    activation: str = 'exp'
 
     core_mask: int | None = None
     allow_fuse: bool = False
@@ -925,8 +929,44 @@ class AbstractSoftmaxTask(AbstractTask):
             allow_fuse=False,
         )
 
+    @property
+    def C(self) -> int:
+        """Channel dimension (last axis of shape)."""
+        return self.shape[-1]
+
+    @property
+    def H(self) -> int:
+        """Height dimension (product of all but last axis)."""
+        if len(self.shape) == 2:
+            return self.shape[0]
+        import numpy as _np
+        return int(_np.prod(self.shape[:-1]))
+
+    @property
+    def W(self) -> int:
+        return 1
+
+    @property
+    def C_aligned(self) -> int:
+        return align_up(self.C, 8)
+
+    @property
+    def M_padded(self) -> int:
+        return pad_m(self.H * self.W)
+
+    def fix_tensor_sizes(self):
+        """Fix tensor sizes for flattened layout [C_al/8, M_pad, 8]."""
+        C_al = self.C_aligned
+        M_pad = self.M_padded
+        size = C_al * M_pad * 2  # FP16
+        for tensor in self.inputs:
+            _ensure_min_size(tensor, size)
+        for tensor in self.outputs:
+            _ensure_min_size(tensor, size)
+
     def __repr__(self) -> str:
-        return f"AbstractSoftmaxTask({self.op_name}, shape={self.shape}, axis={self.axis})"
+        return (f"AbstractSoftmaxTask({self.op_name}, shape={self.shape}, "
+                f"activation={self.activation})")
 
 
 # =============================================================================

@@ -281,6 +281,15 @@ class ExecPlanBuilder:
         plan.metadata['sigmoid_output_meta'] = sigmoid_output_meta
         plan.metadata['rsqrt_output_meta'] = rsqrt_output_meta
 
+        # Softmax (exp LUT) output metadata for scatter/gather
+        softmax_output_meta = {}  # output_name → (C, H, W, C_aligned, M_padded)
+        for abstract_task in npu_graph.tasks:
+            if isinstance(abstract_task, AbstractSoftmaxTask) and abstract_task.outputs:
+                t = abstract_task
+                softmax_output_meta[t.outputs[0].name] = (
+                    t.C, t.H, t.W, t.C_aligned, t.M_padded)
+        plan.metadata['softmax_output_meta'] = softmax_output_meta
+
         # Residual metadata: same spatial FP16 layout as conv output.
         conv2d_residual_meta = {}  # residual_name → (N, H_out, W_out, N_aligned, M_padded)
         software_residual_map = {}  # output_name → residual_input_name (for graph-level inputs)

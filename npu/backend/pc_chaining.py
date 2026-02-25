@@ -10,6 +10,7 @@ import numpy as np
 from ._dpu_regcfg import npuop, OP_REG_PC
 from ..hardware import (
     REGCMD_COUNT, REGCMD_COUNT_MODE6, REGCMD_COUNT_PPU,
+    REGCMD_COUNT_COMBINED_LUT,
     PC_BASE_ADDRESS, PC_REGISTER_AMOUNTS,
 )
 
@@ -69,3 +70,13 @@ def patch_pc_chain_ew(ops: np.ndarray, next_dma_addr: int, next_n_cmds: int = RE
     """
     ops[70] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
     ops[71] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)
+
+
+def patch_pc_chain_combined_lut(ops: np.ndarray, next_dma_addr: int,
+                                next_n_cmds: int = REGCMD_COUNT) -> None:
+    """Patch PC tail of a combined LUT upload+execute task to chain to the next task.
+
+    Combined LUT tasks have 1101 regcmds with PC tail at ops[1097..1100].
+    """
+    ops[1097] = npuop(OP_REG_PC, next_dma_addr & 0xFFFFFFFF, PC_BASE_ADDRESS)
+    ops[1098] = npuop(OP_REG_PC, next_n_cmds // 2 - 1, PC_REGISTER_AMOUNTS)

@@ -205,6 +205,11 @@ TASK_ENABLE_MASK_MODE6 = 0x001D  # CNA + DPU + DPU_RDMA
 TASK_INT_MASK_MODE6   = 0x0300 # DPU interrupt
 TASK_INT_CLEAR_MODE6  = 0x1FFFF # Clear all interrupts
 
+# Combined LUT upload+execute task (DPU + DPU_RDMA)
+# Merges LUT upload (1028 data cmds) with LUT execute (69 config cmds) + 4 PC tail
+REGCMD_COUNT_COMBINED_LUT = 1101  # 69 DPU/RDMA config + 1028 LUT data + 4 PC tail
+REGCFG_AMOUNT_COMBINED_LUT = 1097  # Data commands for combined LUT
+
 
 # =============================================================================
 # Hardware Limits
@@ -434,6 +439,9 @@ __all__ = [
     'TASK_ENABLE_MASK_MODE6',
     'TASK_INT_MASK_MODE6',
     'TASK_INT_CLEAR_MODE6',
+
+    'REGCMD_COUNT_COMBINED_LUT',
+    'REGCFG_AMOUNT_COMBINED_LUT',
 
     # Hardware limits
     'NPU_MAX_N_PER_SUBMIT',

@@ -56,10 +56,11 @@ def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
     """PC-chain tasks within a range [start, start+count), leaving other tasks untouched."""
     from ..backend.pc_chaining import (patch_pc_chain, patch_pc_chain_mode6,
                                       patch_pc_chain_task1, patch_pc_chain_ppu,
-                                      patch_pc_chain_ew)
+                                      patch_pc_chain_ew,
+                                      patch_pc_chain_combined_lut)
     from ..backend.regcmd_gen import _REGCMD_COUNT_TASK1
     from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
-                            TASK_EW_ENABLE_MASK)
+                            TASK_EW_ENABLE_MASK, REGCMD_COUNT_COMBINED_LUT)
 
     for i in range(start, start + count - 1):
         meta_i = plan.metadata.get(f'task_{i}', {})
@@ -77,7 +78,10 @@ def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
         if task.enable_mask == TASK_PPU_ENABLE_MASK:
             patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
         elif task.enable_mask == TASK_EW_ENABLE_MASK:
-            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
+            if n_cmds_i == REGCMD_COUNT_COMBINED_LUT:
+                patch_pc_chain_combined_lut(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
         elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
             if n_cmds_i == _REGCMD_COUNT_TASK1:
                 patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
@@ -140,10 +144,6 @@ def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
             if i > group_start:
                 raw_groups.append((group_start, i - group_start))
             group_start = i
-        elif i > group_start:
-            if plan.tasks[i].enable_mask != plan.tasks[i - 1].enable_mask:
-                raw_groups.append((group_start, i - group_start))
-                group_start = i
     if group_start < num_tasks:
         raw_groups.append((group_start, num_tasks - group_start))
 
@@ -379,7 +379,8 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
              cpu_tasks, cpu_task_details).
     """
     from npu.backend.abstract import (AbstractMatmulTask, AbstractElementwiseTask,
-                                      AbstractConv2DTask, AbstractCpuTask)
+                                      AbstractConv2DTask, AbstractCpuTask,
+                                      AbstractSoftmaxTask)
 
     cpu_scatter_meta = {}
     for abstract_task in npu_graph.tasks:
@@ -401,6 +402,11 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
             elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
                 H, C = shape
                 C_al = _align_up(C, 16)
+                Mp = _pad_m(H)
+                cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
+            elif isinstance(abstract_task, AbstractSoftmaxTask) and len(shape) == 2:
+                H, C = shape
+                C_al = _align_up(C, 8)
                 Mp = _pad_m(H)
                 cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
 
@@ -431,6 +437,11 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
             elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
                 H_g, C_g = shape
                 C_al_g = _align_up(C_g, 16)
+                Mp_g = _pad_m(H_g)
+                cpu_gather_meta[name] = ('matmul', H_g, C_g, C_al_g, Mp_g, 8)
+            elif isinstance(abstract_task, AbstractSoftmaxTask) and len(shape) == 2:
+                H_g, C_g = shape
+                C_al_g = _align_up(C_g, 8)
                 Mp_g = _pad_m(H_g)
                 cpu_gather_meta[name] = ('matmul', H_g, C_g, C_al_g, Mp_g, 8)
 

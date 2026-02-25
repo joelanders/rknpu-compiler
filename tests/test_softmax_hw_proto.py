@@ -36,10 +36,18 @@ def test_softmax_hw_gate_lowers_to_prototype_task():
     assert isinstance(npu_graph.tasks[0], AbstractSoftmaxTask)
 
 
-def test_softmax_hw_proto_plan_build_not_implemented():
+def test_softmax_hw_proto_plan_builds_combined_lut():
+    """generate_softmax_prototype() produces a valid exec plan with 1101 regcmds."""
+    from npu.hardware import REGCMD_COUNT_COMBINED_LUT
+
     graph = _softmax_graph()
     npu_graph = LoweringPass().run(graph, config={"enable_softmax_hw": True})
     Allocator().allocate(npu_graph)
 
-    with pytest.raises(NotImplementedError, match="Hardware softmax prototype"):
-        ExecPlanBuilder().build(npu_graph, RegCmdGenerator())
+    plan = ExecPlanBuilder().build(npu_graph, RegCmdGenerator())
+    # Should have at least one NPU task (the combined LUT)
+    npu_tasks = [t for t in plan.tasks if hasattr(t, 'regcmds')]
+    assert len(npu_tasks) >= 1
+    # The combined LUT task should have exactly 1101 regcmds
+    lut_task = npu_tasks[0]
+    assert len(lut_task.regcmds) == REGCMD_COUNT_COMBINED_LUT

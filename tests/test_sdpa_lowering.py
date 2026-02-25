@@ -5,7 +5,8 @@ import pytest
 import numpy as np
 
 from npu.runtime.cpu_ops import CPU_OPS
-from npu.backend.abstract import AbstractCpuTask, AbstractMatmulTask
+from npu.backend.abstract import (AbstractCpuTask, AbstractMatmulTask,
+                                  AbstractSoftmaxTask)
 from npu.ir import Tensor, OpGraph, GroupQueryAttentionOp
 from npu.lowering import LoweringPass
 
@@ -58,6 +59,18 @@ class TestSdpaLowering:
         # With kv_H=2, at least 4 matmul tasks (possibly more if M-tiled)
         assert len(matmul_tasks) >= 4
 
+    def test_gqa_sdpa_npu_produces_softmax_tasks(self):
+        """With enable_sdpa_npu, GQA produces AbstractSoftmaxTask (exp LUT) instances."""
+        graph = self._make_gqa_graph()
+        npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
+        softmax_tasks = [t for t in npu_graph.tasks
+                         if isinstance(t, AbstractSoftmaxTask)]
+        # One exp() LUT per KV head group
+        assert len(softmax_tasks) == 2, (
+            f"Expected 2 softmax tasks (kv_H=2), got {len(softmax_tasks)}")
+        for t in softmax_tasks:
+            assert t.activation == 'exp'
+
     def test_gqa_sdpa_npu_fallback_with_kv_cache(self):
         """With past_key present, SDPA falls back to CPU even if flag is set."""
         graph = OpGraph()
@@ -84,39 +97,42 @@ class TestSdpaLowering:
         assert npu_graph.tasks[0].cpu_op == 'group_query_attention'
 
     def test_sdpa_task_count(self):
-        """kv_H=8 produces 6*8 + 1 = 49 tasks (no M-tiling for small dims)."""
+        """kv_H=8 produces 7*8 + 1 = 57 tasks (3-phase, no M-tiling).
+
+        Per group: slice_q, pack_k, pack_v (CPU) + qk_matmul, exp_lut, av_matmul (NPU) + normalize (CPU) = 7
+        Plus 1 gather_output.
+        Total = 7 * 8 + 1 = 57
+        """
         graph = self._make_gqa_graph(S=2, H=32, kv_H=8, D=64)
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
-        # Per group: slice_q, pack_k, qk_matmul, softmax, pack_v, av_matmul = 6
-        # Plus 1 gather_output
-        # Total = 6 * 8 + 1 = 49
-        assert len(npu_graph.tasks) == 49
+        assert len(npu_graph.tasks) == 57
 
     def test_sdpa_phase_ordering(self):
-        """Tasks are emitted in batched phases for PC-chaining."""
+        """Tasks are emitted in 3 phases: all NPU tasks in ONE contiguous block."""
         graph = self._make_gqa_graph(S=2, H=4, kv_H=2, D=8)
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
 
         # Collect task types in order
         types = []
         for t in npu_graph.tasks:
-            if isinstance(t, AbstractMatmulTask):
+            if isinstance(t, (AbstractMatmulTask, AbstractSoftmaxTask)):
                 types.append('npu')
             elif isinstance(t, AbstractCpuTask):
                 types.append('cpu')
 
-        # All NPU tasks must be contiguous (no CPU interleaving within a batch)
-        # With kv_H=2: expect CPU, CPU, ... NPU, NPU, CPU, CPU, ... NPU, NPU, CPU
+        # With kv_H=2: expect CPU prep, then all NPU, then CPU post
         npu_indices = [i for i, tt in enumerate(types) if tt == 'npu']
-        assert len(npu_indices) >= 4  # at least 2 qk + 2 av matmuls
+        # 2 QK matmuls + 2 exp LUTs + 2 AV matmuls = 6 NPU tasks
+        assert len(npu_indices) >= 6, (
+            f"Expected at least 6 NPU tasks, got {len(npu_indices)}")
 
-        # NPU tasks should form exactly 2 contiguous blocks
+        # NPU tasks should form exactly 1 contiguous block (1-submit)
         npu_blocks = 1
         for i in range(1, len(npu_indices)):
             if npu_indices[i] != npu_indices[i - 1] + 1:
                 npu_blocks += 1
-        assert npu_blocks == 2, (
-            f"Expected 2 contiguous NPU blocks (QK batch + AV batch), "
+        assert npu_blocks == 1, (
+            f"Expected 1 contiguous NPU block (1-submit), "
             f"got {npu_blocks}. NPU indices: {npu_indices}"
         )
 
@@ -184,6 +200,22 @@ class TestSdpaCpuOps:
             result.astype(np.float32).sum(axis=-1),
             np.ones(M), rtol=1e-3, atol=1e-3)
 
+    def test_sdpa_normalize(self):
+        """sdpa_normalize divides unnorm_out by row_sums of exp_scores."""
+        M, S_k, D = 4, 8, 16
+        rng = np.random.default_rng(42)
+        # Simulate exp() output (all positive)
+        exp_scores = np.abs(rng.standard_normal((M, S_k))).astype(np.float32) + 0.1
+        unnorm_out = rng.standard_normal((M, D)).astype(np.float32)
+
+        [result] = CPU_OPS['sdpa_normalize']([exp_scores, unnorm_out], {})
+
+        # Reference
+        row_sums = np.sum(exp_scores, axis=-1, keepdims=True)
+        expected = unnorm_out / row_sums
+        np.testing.assert_allclose(
+            result.astype(np.float32), expected, rtol=1e-3, atol=1e-3)
+
     def test_sdpa_gather_output(self):
         """sdpa_gather_output concats per-group results correctly."""
         S, rep, D, kv_H = 3, 2, 8, 4
@@ -218,7 +250,7 @@ class TestSdpaCpuOps:
             {'num_heads': H, 'kv_num_heads': kv_H, 'scale': scale,
              'output_count': 1})
 
-        # Manual SDPA decomposition using CPU ops
+        # Manual SDPA decomposition using CPU ops (OLD 2-submit path)
         q_2d = q.reshape(S, H * D)
         k_2d = k.reshape(S_k, kv_H * D)
         v_2d = v.reshape(S_k, kv_H * D)
@@ -250,3 +282,61 @@ class TestSdpaCpuOps:
             decomposed_out.astype(np.float32), ref_2d,
             rtol=0.05, atol=0.05,
             err_msg="SDPA decomposition should match CPU GQA reference")
+
+    def test_sdpa_post_normalize_numerical(self):
+        """1-submit path (exp + normalize) matches reference GQA implementation."""
+        rng = np.random.default_rng(42)
+        B, S, S_k = 1, 2, 3
+        H, kv_H, D = 4, 2, 8
+        rep = H // kv_H
+        scale = 1.0 / np.sqrt(D)
+
+        q = rng.standard_normal((B, S, H * D)).astype(np.float32)
+        k = rng.standard_normal((B, S_k, kv_H * D)).astype(np.float32)
+        v = rng.standard_normal((B, S_k, kv_H * D)).astype(np.float32)
+
+        # Reference
+        [ref_out] = CPU_OPS['group_query_attention'](
+            [q, k, v],
+            {'num_heads': H, 'kv_num_heads': kv_H, 'scale': scale,
+             'output_count': 1})
+
+        # Post-normalization path: exp(scores*scale) → unnorm_out → normalize
+        q_2d = q.reshape(S, H * D)
+        k_2d = k.reshape(S_k, kv_H * D)
+        v_2d = v.reshape(S_k, kv_H * D)
+
+        out_groups = []
+        for g in range(kv_H):
+            [q_g] = CPU_OPS['sdpa_slice_q'](
+                [q_2d], {'group': g, 'rep': rep, 'D': D, 'S': S, 'num_heads': H})
+            [k_g] = CPU_OPS['sdpa_pack_kv'](
+                [k_2d], {'group': g, 'D': D, 'kv_num_heads': kv_H,
+                         'is_transpose': False})
+            [v_g] = CPU_OPS['sdpa_pack_kv'](
+                [v_2d], {'group': g, 'D': D, 'kv_num_heads': kv_H,
+                         'is_transpose': False})
+
+            # Q_g @ K_g^T → scores
+            scores = q_g.astype(np.float32) @ k_g.astype(np.float32).T
+
+            # exp(scores * scale) — simulates NPU exp() LUT
+            exp_scores = np.exp(scores * scale).astype(np.float16)
+
+            # exp_scores @ V_g → unnorm_out (V_g NOT transposed for matmul)
+            unnorm_out = exp_scores.astype(np.float32) @ v_g.astype(np.float32)
+
+            # Post-normalize
+            [out_g] = CPU_OPS['sdpa_normalize'](
+                [exp_scores, unnorm_out.astype(np.float16)], {})
+            out_groups.append(out_g.astype(np.float32))
+
+        [decomposed_out] = CPU_OPS['sdpa_gather_output'](
+            out_groups,
+            {'rep': rep, 'D': D, 'S': S, 'kv_num_heads': kv_H})
+
+        ref_2d = ref_out.reshape(S, H * D)
+        np.testing.assert_allclose(
+            decomposed_out.astype(np.float32), ref_2d,
+            rtol=0.05, atol=0.05,
+            err_msg="Post-normalize SDPA path should match CPU GQA reference")

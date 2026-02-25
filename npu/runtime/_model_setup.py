@@ -91,6 +91,45 @@ def _apply_pc_chaining_range(plan, regcmd_array, regcmd_buf_dma, start, count):
             patch_pc_chain(task_ops, next_dma, next_n_cmds)
 
 
+def _apply_pc_chaining_separate(plan, regcmd_bufs, task_dma_addrs, start, count):
+    """PC-chain tasks that live in separate DMA buffers.
+
+    Like _apply_pc_chaining_range, but each task's regcmds are in their own
+    DMA buffer (regcmd_bufs[i]).  The PC tail of task i is patched to point
+    to regcmd_bufs[i+1].dma_addr.
+    """
+    from ..backend.pc_chaining import (patch_pc_chain, patch_pc_chain_mode6,
+                                      patch_pc_chain_task1, patch_pc_chain_ppu,
+                                      patch_pc_chain_ew,
+                                      patch_pc_chain_combined_lut)
+    from ..backend.regcmd_gen import _REGCMD_COUNT_TASK1
+    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
+                            TASK_EW_ENABLE_MASK, REGCMD_COUNT_COMBINED_LUT)
+
+    for i in range(start, start + count - 1):
+        n_cmds_i = len(plan.tasks[i].regcmds)
+        task_ops = regcmd_bufs[i].as_np(np.uint64, count=n_cmds_i)
+
+        next_dma = task_dma_addrs[i + 1]
+        next_n_cmds = len(plan.tasks[i + 1].regcmds)
+
+        task = plan.tasks[i]
+        if task.enable_mask == TASK_PPU_ENABLE_MASK:
+            patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_EW_ENABLE_MASK:
+            if n_cmds_i == REGCMD_COUNT_COMBINED_LUT:
+                patch_pc_chain_combined_lut(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
+        elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
+            if n_cmds_i == _REGCMD_COUNT_TASK1:
+                patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
+            else:
+                patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+        else:
+            patch_pc_chain(task_ops, next_dma, next_n_cmds)
+
+
 class _BufferView:
     """Lightweight view into a sub-region of a Buffer's mmap.
 
@@ -317,6 +356,9 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
                     K_al = _align_up(K, 32)
                 Mp = _pad_m(M)
                 scatter_meta[name] = ('matmul', M, K, K_al, Mp)
+        else:
+            # Flat input (e.g. 3D SDPA inputs processed by CPU tasks)
+            scatter_meta[name] = ('flat', info.shape)
 
     gather_meta = {}
     for name in output_names:
@@ -348,6 +390,9 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
                 C_al = _align_up(C, 16)
                 Mp = _pad_m(H)
                 gather_meta[name] = ('matmul', H, C, C_al, Mp, 8)
+        else:
+            # Flat output (e.g. SDPA outputs written by CPU tasks)
+            gather_meta[name] = ('flat', info.shape)
 
     input_sync_regions = []
     for name in activation_names:

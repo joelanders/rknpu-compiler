@@ -104,7 +104,9 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     # Collect tasks in separate phase lists, then concatenate at the end
     phase0_rotary = []      # CPU: rotary embeddings
     phase1_prep = []        # CPU: slice_q + pack_k + pack_v for all groups
-    phase2_npu = []         # NPU: QK matmul + exp LUT + AV matmul (PC-chained)
+    phase2a_npu = []        # NPU: LUT upload + all QK matmuls
+    phase2b_cpu = []        # CPU: max-subtract scores for numerical stability
+    phase2c_npu = []        # NPU: exp LUT + AV matmul + row_sum for all groups
     phase3_post = []        # CPU: normalize + gather_output
 
     # Current Q and K references (may be replaced by rotary output tensors)
@@ -149,10 +151,10 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     ones_t = Tensor(f"{pfx}_ones", (S_k, 1), "float16")
     ctx.npu_graph.derived_weights[ones_t.name] = np.ones((S_k, 1), dtype=np.float16)
 
-    # --- Exp LUT upload (once, at start of Phase 2) ---
+    # --- Exp LUT upload (once, at start of Phase 2a) ---
     t_lut_upload = AbstractLutUploadTask(
-        op_name=f"{pfx}_exp_lut_upload", activation='exp')
-    phase2_npu.append(t_lut_upload)
+        op_name=f"{pfx}_exp_lut_upload", activation='exp_neg')
+    phase2a_npu.append(t_lut_upload)
 
     # --- Per KV head group: create all intermediates and tasks by phase ---
     row_sums_g_list = []     # row_sums for Phase 3 normalize
@@ -187,6 +189,7 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
                 'is_transpose': True,
                 'output_layout': 'weight_pack',
                 'K_wp': D, 'N_wp': S_k,
+                'scale': scale,  # bake attention scale into K weights
             },
             input_shapes=[k_ref.shape],
             output_shapes=[(D, S_k)],
@@ -213,34 +216,51 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         t_pack_v._ir_outputs = [v_packed_g]
         phase1_prep.append(t_pack_v)
 
-        # === Phase 2: NPU Q@K^T → exp() → attn@V (all PC-chained) ===
+        # === Phase 2a: NPU Q@K^T → scores ===
 
-        # Q_g @ K_g^T → scores [S*rep, S_k]
+        # Q_g @ K_g^T → scores [S*rep, S_k]  (scale baked into K weights)
         scores_g = Tensor(f"{pfx}_scores{g_sfx}", (S * rep, S_k), "float16")
-        phase2_npu.extend(_make_matmul_tiles(
+        phase2a_npu.extend(_make_matmul_tiles(
             f"{pfx}_qk{g_sfx}", S * rep, D, S_k,
             [q_g, k_packed_g], [scores_g]))
 
-        # exp(scores * scale) via LUT execute (tables already uploaded above)
+        # === Phase 2b: CPU max-subtract for numerical stability ===
+        # scores_shifted = scores - max(scores)  → all values <= 0
+        scores_shifted_g = Tensor(f"{pfx}_scores_shifted{g_sfx}",
+                                  (S * rep, S_k), "float16")
+        t_maxsub = AbstractCpuTask(
+            op_name=f"{pfx}_max_subtract{g_sfx}",
+            cpu_op='sdpa_max_subtract',
+            op_params={},
+            input_shapes=[(S * rep, S_k)],
+            output_shapes=[(S * rep, S_k)],
+        )
+        t_maxsub._ir_inputs = [scores_g]
+        t_maxsub._ir_outputs = [scores_shifted_g]
+        phase2b_cpu.append(t_maxsub)
+
+        # === Phase 2c: NPU exp() → attn@V + row_sum ===
+
+        # exp(scores_shifted) via LUT execute
         exp_scores_g = Tensor(f"{pfx}_exp{g_sfx}", (S * rep, S_k), "float16")
         t_exp = AbstractLutExecuteTask(
             op_name=f"{pfx}_exp_lut_exec{g_sfx}",
-            C=S_k, H=S * rep, W=1, activation='exp',
+            C=S_k, H=S * rep, W=1, activation='exp_neg',   # inputs are max-subtracted
         )
-        t_exp._ir_inputs = [scores_g]
+        t_exp._ir_inputs = [scores_shifted_g]
         t_exp._ir_outputs = [exp_scores_g]
-        phase2_npu.append(t_exp)
+        phase2c_npu.append(t_exp)
 
         # exp_scores @ V_g → unnorm_out [S*rep, D]
         unnorm_out_g = Tensor(f"{pfx}_unnorm{g_sfx}", (S * rep, D), "float16")
-        phase2_npu.extend(_make_matmul_tiles(
+        phase2c_npu.extend(_make_matmul_tiles(
             f"{pfx}_av{g_sfx}", S * rep, S_k, D,
             [exp_scores_g, v_packed_g], [unnorm_out_g]))
         unnorm_out_g_list.append(unnorm_out_g)
 
         # exp_scores @ ones → row_sums [S*rep, 1] (avoids syncing large exp_scores)
         row_sums_g = Tensor(f"{pfx}_rowsum{g_sfx}", (S * rep, 1), "float16")
-        phase2_npu.extend(_make_matmul_tiles(
+        phase2c_npu.extend(_make_matmul_tiles(
             f"{pfx}_rowsum{g_sfx}", S * rep, S_k, 1,
             [exp_scores_g, ones_t], [row_sums_g]))
         row_sums_g_list.append(row_sums_g)
@@ -282,10 +302,15 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     t_gather._ir_outputs = [op.output]
     phase3_post.append(t_gather)
 
-    # Concatenate phases: CPU → NPU → CPU (3-phase, 1 NPU submit)
+    # Concatenate phases: CPU → NPU → CPU → NPU → CPU
+    # Phase 2a (NPU): LUT upload + QK matmuls
+    # Phase 2b (CPU): max-subtract for numerical stability
+    # Phase 2c (NPU): exp LUT + AV matmul + row_sum
     tasks = (phase0_rotary
              + phase1_prep
-             + phase2_npu
+             + phase2a_npu
+             + phase2b_cpu
+             + phase2c_npu
              + phase3_post)
 
     return tasks

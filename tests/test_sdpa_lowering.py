@@ -70,12 +70,12 @@ class TestSdpaLowering:
         # One LUT upload shared across all groups
         assert len(upload_tasks) == 1, (
             f"Expected 1 LUT upload task, got {len(upload_tasks)}")
-        assert upload_tasks[0].activation == 'exp'
+        assert upload_tasks[0].activation == 'exp_neg'
         # One LUT execute per KV head group
         assert len(execute_tasks) == 2, (
             f"Expected 2 LUT execute tasks (kv_H=2), got {len(execute_tasks)}")
         for t in execute_tasks:
-            assert t.activation == 'exp'
+            assert t.activation == 'exp_neg'
 
     def test_gqa_sdpa_npu_fallback_with_kv_cache(self):
         """With past_key present, SDPA falls back to CPU even if flag is set."""
@@ -103,19 +103,21 @@ class TestSdpaLowering:
         assert npu_graph.tasks[0].cpu_op == 'group_query_attention'
 
     def test_sdpa_task_count(self):
-        """kv_H=8 produces 8*8 + 1 + 1 = 66 tasks (3-phase, no M-tiling).
+        """kv_H=8 produces 74 tasks (5-phase with max-subtract).
 
-        1 shared LUT upload +
-        Per group: slice_q, pack_k, pack_v (CPU) + qk_matmul, lut_exec, av_matmul, rowsum_matmul (NPU) + normalize (CPU) = 8
-        Plus 1 gather_output.
-        Total = 1 + 8 * 8 + 1 = 66
+        Phase 1 (CPU): 8 * (slice_q + pack_k + pack_v) = 24
+        Phase 2a (NPU): 1 LUT upload + 8 QK matmuls = 9
+        Phase 2b (CPU): 8 max_subtract = 8
+        Phase 2c (NPU): 8 * (lut_exec + av_matmul + rowsum_matmul) = 24
+        Phase 3 (CPU): 8 normalize + 1 gather = 9
+        Total = 24 + 9 + 8 + 24 + 9 = 74
         """
         graph = self._make_gqa_graph(S=2, H=32, kv_H=8, D=64)
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
-        assert len(npu_graph.tasks) == 66
+        assert len(npu_graph.tasks) == 74
 
     def test_sdpa_phase_ordering(self):
-        """Tasks are emitted in 3 phases: all NPU tasks in ONE contiguous block."""
+        """Tasks are emitted in 5 phases: 2 NPU blocks split by CPU max-subtract."""
         graph = self._make_gqa_graph(S=2, H=4, kv_H=2, D=8)
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
 
@@ -128,19 +130,19 @@ class TestSdpaLowering:
             elif isinstance(t, AbstractCpuTask):
                 types.append('cpu')
 
-        # With kv_H=2: expect CPU prep, then all NPU, then CPU post
         npu_indices = [i for i, tt in enumerate(types) if tt == 'npu']
         # 1 LUT upload + 2 QK matmuls + 2 LUT execs + 2 AV matmuls + 2 rowsum matmuls = 9 NPU tasks
         assert len(npu_indices) >= 9, (
             f"Expected at least 9 NPU tasks, got {len(npu_indices)}")
 
-        # NPU tasks should form exactly 1 contiguous block (1-submit)
+        # NPU tasks should form exactly 2 contiguous blocks
+        # (QK matmuls block, then exp+AV+rowsum block, split by CPU max-subtract)
         npu_blocks = 1
         for i in range(1, len(npu_indices)):
             if npu_indices[i] != npu_indices[i - 1] + 1:
                 npu_blocks += 1
-        assert npu_blocks == 1, (
-            f"Expected 1 contiguous NPU block (1-submit), "
+        assert npu_blocks == 2, (
+            f"Expected 2 contiguous NPU blocks (split by CPU max-subtract), "
             f"got {npu_blocks}. NPU indices: {npu_indices}"
         )
 

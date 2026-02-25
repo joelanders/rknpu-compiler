@@ -244,18 +244,37 @@ SIGMOID_LO_TABLE = [
 # LE covers negative domain: exp(x) for x in [-8, 0], 513 entries.
 # LO covers positive domain: exp(x) for x in [0, 8], 513 entries.
 # BN prescale = 2048.0 maps input range [-8, 8] → LUT index range [-16384, 16384].
-# Values are round(exp(x) * 32768) clamped to [0, 65535].
-# The OUT_CVT with minus_exp=15 converts back: output ≈ table_value / 32768.
+#
+# Hardware treats LUT entries as signed int16: values >= 0x8000 wrap negative
+# and get clipped to 0.  Use scale 4096 so all entries stay in [0, 0x7FFF]
+# while maximizing the representable exp range (up to ~8.0, covering inputs
+# up to ~2.08).  OUT_CVT minus_exp=12 compensates: output ≈ table_value / 4096.
+# Precision loss only affects exp(x) for x < -7.9 where contributions to
+# softmax are negligible (< 0.04%).
+_EXP_LUT_SCALE = 4096
 
 EXP_LE_TABLE = []
 for _i in range(513):
     _x = -8.0 + (_i / 512.0) * 8.0
-    EXP_LE_TABLE.append(min(65535, int(round(np.exp(_x) * 32768))))
+    EXP_LE_TABLE.append(min(0x7FFF, int(round(np.exp(_x) * _EXP_LUT_SCALE))))
 
 EXP_LO_TABLE = []
 for _i in range(513):
     _x = (_i / 512.0) * 8.0
-    EXP_LO_TABLE.append(min(65535, int(round(np.exp(_x) * 32768))))
+    EXP_LO_TABLE.append(min(0x7FFF, int(round(np.exp(_x) * _EXP_LUT_SCALE))))
 
-assert EXP_LE_TABLE[512] == 32768   # exp(0) = 1.0 → 1.0 * 32768
-assert EXP_LO_TABLE[0] == 32768     # exp(0) = 1.0 → 1.0 * 32768
+assert EXP_LE_TABLE[512] == 4096    # exp(0) = 1.0 → 1.0 * 4096
+assert EXP_LO_TABLE[0] == 4096      # exp(0) = 1.0 → 1.0 * 4096
+
+# exp() for inputs <= 0 only (SDPA, after max-subtract), at scale 2^15.
+# The DPU's LUT output never goes below one table unit, so at scale 4096
+# every exp() of a very negative score would come out as 1/4096 instead of
+# ~0; over S_k = 1500 keys that adds ~0.36 to every softmax row sum and pulls
+# attention towards a uniform average.  At 2^15 the floor is 1/32768.  The
+# LO half (x > 0) saturates and must not be used.
+EXP_NEG_LUT_SHIFT = 15
+_EXP_NEG_SCALE = 1 << EXP_NEG_LUT_SHIFT
+EXP_NEG_LE_TABLE = [min(0x7FFF, int(round(np.exp(-8.0 + (i / 512.0) * 8.0)
+                                          * _EXP_NEG_SCALE))) for i in range(513)]
+EXP_NEG_LO_TABLE = [min(0x7FFF, int(round(np.exp((i / 512.0) * 8.0) * _EXP_NEG_SCALE)))
+                    for i in range(513)]

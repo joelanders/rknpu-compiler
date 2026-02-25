@@ -277,7 +277,7 @@ class ExecPlanBuilder:
                 meta = (t.C, t.H, t.W, t.C_aligned, t.M_padded)
                 if t.activation == 'sigmoid':
                     sigmoid_output_meta[t.outputs[0].name] = meta
-                elif t.activation == 'exp':
+                elif t.activation in ('exp', 'exp_neg'):
                     exp_output_meta[t.outputs[0].name] = meta
                 else:
                     rsqrt_output_meta[t.outputs[0].name] = meta

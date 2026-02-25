@@ -454,6 +454,7 @@ def _gen_lut_execute(ops, cube_w, cube_h, cube_c,
 # =============================================================================
 
 from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask, AbstractMaxPoolTask
+from .lut_tables import EXP_NEG_LUT_SHIFT as _EXP_NEG_SHIFT
 
 _LUT_EXECUTE_PARAMS = {
     'sigmoid': dict(bn_mul_cfg=0x69120000, ew_cfg=0x300,
@@ -462,6 +463,11 @@ _LUT_EXECUTE_PARAMS = {
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
     'exp':     dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,
+                    out_cvt_shift=0x0000C000,  # minus_exp=12 (table scale=4096)
+                    lut_le_slope_scale=0, lut_le_slope_shift=0,
+                    lut_lo_slope_scale=0, lut_lo_slope_shift=0),
+    'exp_neg': dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,  # as 'exp', inputs <= 0 only
+                    out_cvt_shift=_EXP_NEG_SHIFT << 12,  # table scale 2^15
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
 }
@@ -791,6 +797,9 @@ class RegCmdGenerator:
         activation = getattr(task, 'activation', 'exp')
         if activation == 'exp':
             le_table, lo_table = EXP_LE_TABLE, EXP_LO_TABLE
+        elif activation == 'exp_neg':
+            from .lut_tables import EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
+            le_table, lo_table = EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
         else:
             raise ValueError(f"Unsupported softmax activation: {activation}")
 
@@ -1035,6 +1044,9 @@ class RegCmdGenerator:
         elif activation == 'exp':
             from .lut_tables import EXP_LE_TABLE, EXP_LO_TABLE
             le_table, lo_table = EXP_LE_TABLE, EXP_LO_TABLE
+        elif activation == 'exp_neg':
+            from .lut_tables import EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
+            le_table, lo_table = EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
         else:
             raise ValueError(f"Unknown LUT activation: {activation}")
 

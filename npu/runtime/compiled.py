@@ -35,7 +35,8 @@ from .cpu_ops import CPU_OPS
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
 from ._model_setup import (
-    _compute_kv_arena_layout, _apply_pc_chaining_range, _BufferView,
+    _compute_kv_arena_layout, _apply_pc_chaining_range,
+    _apply_pc_chaining_separate, _BufferView,
     build_submit_groups, pack_model_weights, build_io_metadata,
     build_exec_segments,
 )
@@ -262,28 +263,28 @@ class CompiledModel:
         self._trace_log('PATCH', f"{plan.total_regcmds} regcmds patched (base-offset)")
 
         # ------------------------------------------------------------------
-        # 5b. Separate regcmd buffers for LUT tasks
+        # 5b. Separate regcmd buffers for each task
         # ------------------------------------------------------------------
-        # The NPU hardware requires LUT execute regcmds at offset 0 of
-        # their DMA buffer — they time out at any non-zero offset within
-        # a shared buffer.  Allocate separate small DMA buffers for each
-        # LUT task and copy the already-patched regcmds into them.
-        self._lut_regcmd_bufs = []
-        self._lut_task_regcmd_addrs = {}  # task_index → dma_addr
+        # The NPU hardware cannot reliably read regcmds from non-zero
+        # offsets within a shared DMA buffer.  Allocate a separate small
+        # DMA buffer for each task so every task's regcmds start at
+        # offset 0 of their own buffer.
+        self._lut_regcmd_bufs = []  # kept for cleanup
+        self._lut_task_regcmd_addrs = {}  # task_index → dma_addr (all tasks)
         for i in range(num_tasks):
             meta = plan.metadata.get(f'task_{i}', {})
+            regcmd_offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
+            n_cmds = len(plan.tasks[i].regcmds)
+            task_buf_i = self.device.alloc(n_cmds * 8, core_mask=self.core_mask)
+            task_arr = task_buf_i.as_np(np.uint64, count=n_cmds)
+            task_arr[:] = regcmd_array[regcmd_offset:regcmd_offset + n_cmds]
+            self.device.sync_to_device(task_buf_i)
+            self._lut_regcmd_bufs.append(task_buf_i)
+            self._lut_task_regcmd_addrs[i] = task_buf_i.dma_addr
             name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
-            if 'lut_upload' in name or 'lut_exec' in name:
-                regcmd_offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
-                n_cmds = len(plan.tasks[i].regcmds)
-                lut_buf = self.device.alloc(n_cmds * 8, core_mask=self.core_mask)
-                lut_arr = lut_buf.as_np(np.uint64, count=n_cmds)
-                lut_arr[:] = regcmd_array[regcmd_offset:regcmd_offset + n_cmds]
-                self.device.sync_to_device(lut_buf)
-                self._lut_regcmd_bufs.append(lut_buf)
-                self._lut_task_regcmd_addrs[i] = lut_buf.dma_addr
+            if 'lut' in name:
                 self._trace_log('LUT', f"task_{i} ({name}): separate regcmd buf "
-                                f"{n_cmds}×8B dma@0x{lut_buf.dma_addr:x}")
+                                f"{n_cmds}×8B dma@0x{task_buf_i.dma_addr:x}")
 
         # ------------------------------------------------------------------
         # 6. PC-chain consecutive tasks and build submit groups
@@ -294,16 +295,25 @@ class CompiledModel:
                                 self._lut_task_regcmd_addrs, self._trace_log)
         self._lut_loaded = False
 
-        # Upload regcmds
+        # Re-apply PC chaining on the separate buffers using their real
+        # DMA addresses (the shared-buffer chaining used wrong addresses).
+        for g_start, g_count, _ in self._submit_groups:
+            if g_count > 1:
+                _apply_pc_chaining_separate(
+                    plan, self._lut_regcmd_bufs, self._lut_task_regcmd_addrs,
+                    g_start, g_count)
+
+        # Sync separate buffers (PC tail may have been updated)
+        for buf in self._lut_regcmd_bufs:
+            self.device.sync_to_device(buf)
+
+        # Upload shared regcmds (still used as source-of-truth for debugging)
         self.device.sync_to_device(self.regcmd_buf)
 
         # ------------------------------------------------------------------
         # 7. Build task structs
         # ------------------------------------------------------------------
         for i, hw_task in enumerate(plan.tasks):
-            meta = plan.metadata.get(f'task_{i}', {})
-            regcmd_offset = meta.get('regcmd_offset', 0) if isinstance(meta, dict) else 0
-
             ts = RknpuTask()
             ts.flags = 0
             ts.op_idx = 0
@@ -312,10 +322,7 @@ class CompiledModel:
             ts.int_clear = hw_task.int_clear
             ts.int_status = 0
             ts.regcfg_amount = len(hw_task.regcmds) - 4  # minus PC tail
-            if i in self._lut_task_regcmd_addrs:
-                ts.regcmd_addr = self._lut_task_regcmd_addrs[i]
-            else:
-                ts.regcmd_addr = self.regcmd_buf.dma_addr + regcmd_offset * 8
+            ts.regcmd_addr = self._lut_task_regcmd_addrs[i]
 
             self.task_buf.write_bytes(bytes(ts), offset=i * task_struct_size)
             self._trace_log('TASK', f"task_{i}  enable=0x{hw_task.enable_mask:04x}  "
@@ -448,6 +455,11 @@ class CompiledModel:
                         np.copyto(buf_view[:result.size], result)
                     else:
                         scatter_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+                elif meta[0] == 'flat':
+                    # e.g. 3-D SDPA inputs read by CPU tasks.
+                    self._tensor_np(name, np.float16)[:data_fp16.size] = data_fp16.ravel()
+                else:
+                    raise ValueError(f"input '{name}': unknown scatter layout {meta[0]!r}")
 
         # 2. Sync input regions to device (per-region, inputs are scattered).
         # Weights are synced once at compile time and don't change.
@@ -589,6 +601,8 @@ class CompiledModel:
                     np.copyto(buf_view[:result.size], result)
                 else:
                     scatter_feature(buf_view, data_fp16, M, K, K_al, Mp, 8)
+            elif meta[0] == 'flat':
+                buf_view[:data_fp16.size] = data_fp16.ravel()
 
         # Sync this input region to device
         if not self._mem_cacheable:
@@ -685,6 +699,13 @@ class CompiledModel:
                 return gather_conv_output_neon(out, G, M, N, Mp)
             else:
                 return gather_feature(out, M, N, N_al, Mp, C2)
+        elif meta[0] == 'flat':
+            _, shape = meta
+            total = 1
+            for d in shape:
+                total *= d
+            raw = self._tensor_np(name, np.float16)
+            return raw[:total].reshape(shape)
 
     # ------------------------------------------------------------------
     # Gather / scatter helpers
@@ -731,6 +752,13 @@ class CompiledModel:
                     outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
                 else:
                     outputs[name] = gather_feature(out, M, N, N_al, Mp, C2)
+            elif meta[0] == 'flat':
+                _, shape = meta
+                total = 1
+                for d in shape:
+                    total *= d
+                raw = self._tensor_np(name, np.float16)
+                outputs[name] = raw[:total].reshape(shape)
 
     def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
         """Gather inputs for a CPU task from DMA buffer or outputs dict."""

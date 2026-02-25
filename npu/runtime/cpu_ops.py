@@ -414,7 +414,8 @@ def _cpu_sdpa_pack_kv(inputs, params):
 
     Input is [S_k, kv_H*D] (or [B,S_k,kv_H*D] squeezed).
     Extract channels [g*D : (g+1)*D] → [S_k, D].
-    If is_transpose=True, transpose to [D, S_k] (for V).
+    If is_transpose=True, transpose to [D, S_k] (for K weight matrix).
+    If scale is provided, multiply by scale (bakes attention scale into K).
     Returns contiguous array; scatter path handles weight packing.
     """
     x = inputs[0].astype(np.float32, copy=False)
@@ -425,6 +426,9 @@ def _cpu_sdpa_pack_kv(inputs, params):
     start = g * D
     end = (g + 1) * D
     x_g = x[:, start:end]  # [S_k, D]
+    scale = params.get('scale')
+    if scale is not None:
+        x_g = x_g * float(scale)
     if params.get('is_transpose', False):
         x_g = x_g.T  # [D, S_k]
     return [np.ascontiguousarray(x_g).astype(np.float16)]
@@ -460,6 +464,18 @@ def _cpu_sdpa_gather_output(inputs, params):
         # [S*rep, D] → [S, rep*D]
         chunks.append(arr.reshape(S, rep * D))
     return [np.concatenate(chunks, axis=-1).astype(np.float16)]
+
+
+def _cpu_sdpa_max_subtract(inputs, params):
+    """Subtract per-row max from scores for numerically stable softmax.
+
+    inputs[0]: scores [S*rep, S_k]
+    Returns scores - max(scores, axis=-1, keepdims=True).
+    All output values are <= 0, staying in the exp LUT's accurate range.
+    """
+    scores = inputs[0].astype(np.float32, copy=False)
+    row_max = np.max(scores, axis=-1, keepdims=True)
+    return [(scores - row_max).astype(np.float16)]
 
 
 def _cpu_sdpa_normalize(inputs, params):
@@ -509,4 +525,5 @@ CPU_OPS = {
     'sdpa_scale_softmax': _cpu_sdpa_scale_softmax,
     'sdpa_gather_output': _cpu_sdpa_gather_output,
     'sdpa_normalize': _cpu_sdpa_normalize,
+    'sdpa_max_subtract': _cpu_sdpa_max_subtract,
 }

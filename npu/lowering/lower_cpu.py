@@ -113,6 +113,11 @@ def lower_rotary_embedding(op: RotaryEmbeddingOp, ctx: LoweringContext):
 
 @register(GroupQueryAttentionOp)
 def lower_gqa(op: GroupQueryAttentionOp, ctx: LoweringContext):
+    enable = isinstance(ctx.config, dict) and ctx.config.get('enable_sdpa_npu', False)
+    if enable:
+        from .lower_sdpa import _can_decompose_sdpa, _lower_gqa_sdpa_npu
+        if _can_decompose_sdpa(op):
+            return _lower_gqa_sdpa_npu(op, ctx)
     from npu.backend.abstract import AbstractCpuTask
     return AbstractCpuTask(
         op_name=op.name,

@@ -27,7 +27,7 @@ from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
 # NEON-accelerated scatter/gather (preferred) with pure-Python fallback
 try:
     from .npu_transpose import (scatter_feature_neon, gather_conv_output_neon,
-                                scatter_feature_int8_neon, gather_feature_int32_neon)
+                                scatter_feature_int8_neon)
     _HAS_NEON = True
 except (ImportError, OSError):
     _HAS_NEON = False
@@ -67,7 +67,7 @@ class CompiledModel:
                  core_mask=0x1, trace=False, task_transform=None,
                  kv_cache_bytes: int = 0, kv_cache_slots: int = 0,
                  device: 'Device | None' = None,
-                 mem_flags=None):
+                 mem_flags=None, config: dict | None = None):
         """Compile graph and allocate persistent device buffers.
 
         Args:
@@ -106,7 +106,7 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 1. Compile graph → ExecPlan
         # ------------------------------------------------------------------
-        npu_graph = LoweringPass(default_precision=precision).run(graph)
+        npu_graph = LoweringPass(default_precision=precision).run(graph, config=config)
         if task_transform is not None:
             for task in npu_graph.tasks:
                 task_transform(task)
@@ -177,17 +177,13 @@ class CompiledModel:
         # INT8 matmul metadata
         self._matmul_weight_precision = plan.metadata.get('matmul_weight_precision', {})
 
-        # Build sets of INT8 matmul input/output tensor names for scatter/gather
+        # Build set of INT8 matmul input tensor names for scatter
         self._int8_matmul_inputs = set()   # inputs that need INT8 scatter (C2=16, K_al=64)
-        self._int8_matmul_outputs = set()  # outputs that are INT32 (output_fp16=False only)
         from npu.backend.abstract import AbstractMatmulTask as _AMT
         for abstract_task in npu_graph.tasks:
             if isinstance(abstract_task, _AMT) and abstract_task.precision == "int8":
                 if len(abstract_task.inputs) >= 1:
                     self._int8_matmul_inputs.add(abstract_task.inputs[0].name)
-                # Only flag as INT32 output when DPU doesn't convert to FP16
-                if abstract_task.outputs and not abstract_task.output_fp16:
-                    self._int8_matmul_outputs.add(abstract_task.outputs[0].name)
 
         # ------------------------------------------------------------------
         # 3. Check for N-tiling (not supported in compiled path)
@@ -360,7 +356,7 @@ class CompiledModel:
             self._pool_input_meta, self._pool_output_meta,
             self._sigmoid_output_meta, self._rsqrt_output_meta,
             self._conv2d_output_meta, self._matmul_outputs,
-            self._int8_matmul_inputs, self._int8_matmul_outputs)
+            self._int8_matmul_inputs)
 
         # ------------------------------------------------------------------
         # 10. Build CPU scatter/gather metadata and detect CPU tasks
@@ -371,7 +367,7 @@ class CompiledModel:
             plan, npu_graph, self._submit_groups,
             self.tensor_offsets, self.tensor_sizes,
             self._gather_meta, self._int8_matmul_inputs,
-            self._int8_matmul_outputs, self._trace_log)
+            self._trace_log)
 
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
@@ -414,6 +410,11 @@ class CompiledModel:
 
             meta = self._scatter_meta.get(name)
             if meta is None:
+                # No NPU scatter layout — flat FP16 copy for CPU task consumption
+                data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
+                buf_view = self._tensor_np(name, np.float16)
+                flat = data_fp16.ravel()
+                buf_view[:flat.size] = flat
                 continue
 
             if name in self._int8_matmul_inputs:
@@ -677,20 +678,12 @@ class CompiledModel:
             return gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
         elif meta[0] == 'matmul':
             _, M, N, N_al, Mp, C2 = meta
-            if C2 == 4:  # INT32 output from INT8 matmul
-                out = self._tensor_np(name, np.int32)
-                if _HAS_NEON:
-                    G = N_al // 4
-                    return gather_feature_int32_neon(out, G, M, N, Mp).astype(np.float32)
-                else:
-                    return gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
+            out = self._tensor_np(name, np.float16)
+            if _HAS_NEON:
+                G = N_al // 8
+                return gather_conv_output_neon(out, G, M, N, Mp)
             else:
-                out = self._tensor_np(name, np.float16)
-                if _HAS_NEON:
-                    G = N_al // 8
-                    return gather_conv_output_neon(out, G, M, N, Mp)
-                else:
-                    return gather_feature(out, M, N, N_al, Mp, 8)
+                return gather_feature(out, M, N, N_al, Mp, C2)
 
     # ------------------------------------------------------------------
     # Gather / scatter helpers
@@ -731,20 +724,12 @@ class CompiledModel:
                 outputs[name] = gather_conv2d_output(npu_data, N_conv, H_out, W_out, N_al, M_pad)
             elif meta[0] == 'matmul':
                 _, M, N, N_al, Mp, C2 = meta
-                if C2 == 4:  # INT32 output from INT8 matmul
-                    out = self._tensor_np(name, np.int32)
-                    if _HAS_NEON:
-                        G = N_al // 4
-                        outputs[name] = gather_feature_int32_neon(out, G, M, N, Mp).astype(np.float32)
-                    else:
-                        outputs[name] = gather_feature(out, M, N, N_al, Mp, 4).astype(np.float32)
+                out = self._tensor_np(name, np.float16)
+                if _HAS_NEON:
+                    G = N_al // 8
+                    outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
                 else:
-                    out = self._tensor_np(name, np.float16)
-                    if _HAS_NEON:
-                        G = N_al // 8
-                        outputs[name] = gather_conv_output_neon(out, G, M, N, Mp)
-                    else:
-                        outputs[name] = gather_feature(out, M, N, N_al, Mp, 8)
+                    outputs[name] = gather_feature(out, M, N, N_al, Mp, C2)
 
     def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
         """Gather inputs for a CPU task from DMA buffer or outputs dict."""
@@ -767,20 +752,12 @@ class CompiledModel:
                         arr = gather_pool_output(npu_data, C_p, H_o, W_o, C_a)
                     elif meta[0] == 'matmul':
                         _, M, N, N_al, Mp, C2 = meta
-                        if C2 == 4:  # INT32 output
-                            out_data = self._tensor_np(inp_name, np.int32)
-                            if _HAS_NEON:
-                                G = N_al // 4
-                                arr = gather_feature_int32_neon(out_data, G, M, N, Mp).astype(np.float32)
-                            else:
-                                arr = gather_feature(out_data, M, N, N_al, Mp, 4).astype(np.float32)
+                        out_data = self._tensor_np(inp_name, np.float16)
+                        if _HAS_NEON:
+                            G = N_al // 8
+                            arr = gather_conv_output_neon(out_data, G, M, N, Mp)
                         else:
-                            out_data = self._tensor_np(inp_name, np.float16)
-                            if _HAS_NEON:
-                                G = N_al // 8
-                                arr = gather_conv_output_neon(out_data, G, M, N, Mp)
-                            else:
-                                arr = gather_feature(out_data, M, N, N_al, Mp, 8)
+                            arr = gather_feature(out_data, M, N, N_al, Mp, C2)
                     else:
                         arr = npu_data.astype(np.float32)
                     cpu_inputs.append(arr)
@@ -810,8 +787,13 @@ class CompiledModel:
                 result_fp16 = result.astype(np.float16) if result.dtype != np.float16 else result
                 meta = self._cpu_scatter_meta.get(out_name)
                 if meta is not None:
-                    buf = self._tensor_np(out_name, np.float16)
-                    if meta[0] == 'matmul':
+                    if meta[0] == 'weight_pack':
+                        _, K_wp, N_wp = meta
+                        from .weight_pack import pack_weights_fp16
+                        pack_weights_fp16(self._tensor_buf_view(out_name),
+                                          result_fp16, K_wp, N_wp)
+                    elif meta[0] == 'matmul':
+                        buf = self._tensor_np(out_name, np.float16)
                         _, M, K, K_al, Mp = meta
                         if _HAS_NEON:
                             G = K_al // 8

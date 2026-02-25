@@ -386,6 +386,82 @@ def _cpu_sigmoid(inputs, params):
     return [(1.0 / (1.0 + np.exp(-x))).astype(np.float16)]
 
 
+# ---------------------------------------------------------------------------
+# SDPA decomposition ops (used by lower_sdpa.py)
+# ---------------------------------------------------------------------------
+
+def _cpu_sdpa_slice_q(inputs, params):
+    """Slice Q for a KV head group and reshape to [S*rep, D].
+
+    Q is [S, H*D] (or [B,S,H*D] squeezed to [S,H*D]).
+    Extract channels [g*rep*D : (g+1)*rep*D], reshape to [S*rep, D].
+    """
+    q = inputs[0].astype(np.float32, copy=False)
+    if q.ndim == 3:
+        q = q.reshape(q.shape[-2], q.shape[-1])
+    g = int(params['group'])
+    rep = int(params['rep'])
+    D = int(params['D'])
+    S = q.shape[0]
+    start = g * rep * D
+    end = (g + 1) * rep * D
+    q_g = q[:, start:end]  # [S, rep*D]
+    return [q_g.reshape(S * rep, D).astype(np.float16)]
+
+
+def _cpu_sdpa_pack_kv(inputs, params):
+    """Slice K or V for a KV head group.
+
+    Input is [S_k, kv_H*D] (or [B,S_k,kv_H*D] squeezed).
+    Extract channels [g*D : (g+1)*D] → [S_k, D].
+    If is_transpose=True, transpose to [D, S_k] (for V).
+    Returns contiguous array; scatter path handles weight packing.
+    """
+    x = inputs[0].astype(np.float32, copy=False)
+    if x.ndim == 3:
+        x = x.reshape(x.shape[-2], x.shape[-1])
+    g = int(params['group'])
+    D = int(params['D'])
+    start = g * D
+    end = (g + 1) * D
+    x_g = x[:, start:end]  # [S_k, D]
+    if params.get('is_transpose', False):
+        x_g = x_g.T  # [D, S_k]
+    return [np.ascontiguousarray(x_g).astype(np.float16)]
+
+
+def _cpu_sdpa_scale_softmax(inputs, params):
+    """Scale scores and apply numerically-stable softmax.
+
+    scores: [S*rep, S_k], scale: float.
+    FP32 internal for numerical stability.
+    """
+    scores = inputs[0].astype(np.float32, copy=False)
+    scale = float(params.get('scale', 1.0))
+    scores = scores * scale
+    scores -= np.max(scores, axis=-1, keepdims=True)
+    e = np.exp(scores)
+    attn = e / np.sum(e, axis=-1, keepdims=True)
+    return [attn.astype(np.float16)]
+
+
+def _cpu_sdpa_gather_output(inputs, params):
+    """Gather per-group outputs and concat to [S, H*D].
+
+    Each input is [S*rep, D]. Reshape each to [S, rep*D],
+    concat along axis=-1 → [S, H*D].
+    """
+    rep = int(params['rep'])
+    D = int(params['D'])
+    S = int(params['S'])
+    chunks = []
+    for inp in inputs:
+        arr = inp.astype(np.float32, copy=False)
+        # [S*rep, D] → [S, rep*D]
+        chunks.append(arr.reshape(S, rep * D))
+    return [np.concatenate(chunks, axis=-1).astype(np.float16)]
+
+
 CPU_OPS = {
     'softmax': _cpu_softmax,
     'silu': _cpu_silu,
@@ -415,4 +491,8 @@ CPU_OPS = {
     'tile_channel_broadcast': _cpu_tile_channel_broadcast,
     'rsqrt_tile': _cpu_rsqrt_tile,
     'rsqrt': _cpu_rsqrt,
+    'sdpa_slice_q': _cpu_sdpa_slice_q,
+    'sdpa_pack_kv': _cpu_sdpa_pack_kv,
+    'sdpa_scale_softmax': _cpu_sdpa_scale_softmax,
+    'sdpa_gather_output': _cpu_sdpa_gather_output,
 }

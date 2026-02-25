@@ -224,6 +224,16 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
             spec.get('op') == 'row_broadcast' or spec.get('feature_layout')
         ):
             feature_weight_names.add(dname)
+    # Also detect direct EW inputs that are weights (not derived).
+    from npu.backend.abstract import AbstractElementwiseTask as _AEW
+    _ew_input_names = set()
+    for _t in npu_graph.tasks:
+        if isinstance(_t, _AEW):
+            for _ih in _t.inputs:
+                _ew_input_names.add(_ih.name)
+    for wname in weights:
+        if wname in _ew_input_names and wname in tensor_offsets:
+            feature_weight_names.add(wname)
 
     # When uncacheable, pack_weight's fancy-indexed numpy writes cause
     # SIGBUS on WC memory.  Shadow each weight individually: pack into
@@ -274,7 +284,7 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
                       pool_input_meta, pool_output_meta,
                       sigmoid_meta, rsqrt_meta,
                       conv2d_output_meta, matmul_outputs,
-                      int8_matmul_inputs, int8_matmul_outputs):
+                      int8_matmul_inputs):
     """Build scatter/gather metadata and sync regions.
 
     Returns (scatter_meta, gather_meta, input_sync_regions, output_sync_regions,
@@ -327,12 +337,8 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
             if name in matmul_outputs:
                 M, N = info.shape
                 Mp = _pad_m(M)
-                if name in int8_matmul_outputs:
-                    N_al = _align_up(N, 32)
-                    gather_meta[name] = ('matmul', M, N, N_al, Mp, 4)
-                else:
-                    N_al = _align_up(N, 16)
-                    gather_meta[name] = ('matmul', M, N, N_al, Mp, 8)
+                N_al = _align_up(N, 16)
+                gather_meta[name] = ('matmul', M, N, N_al, Mp, 8)
             else:
                 H, C = info.shape
                 C_al = _align_up(C, 16)
@@ -366,7 +372,7 @@ def build_io_metadata(plan, activation_names, output_names, input_infos,
 
 def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                         tensor_sizes, gather_meta, int8_matmul_inputs,
-                        int8_matmul_outputs, trace_fn):
+                        trace_fn):
     """Build CPU scatter/gather metadata and execution segments.
 
     Returns (exec_segments, has_cpu_tasks, cpu_scatter_meta, cpu_gather_meta,
@@ -398,6 +404,16 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                 Mp = _pad_m(H)
                 cpu_scatter_meta[name] = ('matmul', H, C, C_al, Mp)
 
+    # Override scatter meta for CPU outputs that need weight-tiled layout
+    for abstract_task in npu_graph.tasks:
+        if not isinstance(abstract_task, AbstractCpuTask):
+            continue
+        if abstract_task.op_params.get('output_layout') == 'weight_pack':
+            for out_handle in abstract_task.outputs:
+                K_wp = abstract_task.op_params.get('K_wp', 0)
+                N_wp = abstract_task.op_params.get('N_wp', 0)
+                cpu_scatter_meta[out_handle.name] = ('weight_pack', K_wp, N_wp)
+
     cpu_gather_meta = {}
     for abstract_task in npu_graph.tasks:
         if isinstance(abstract_task, AbstractCpuTask):
@@ -409,14 +425,9 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
             shape = out_handle.shape
             if isinstance(abstract_task, AbstractMatmulTask) and len(shape) == 2:
                 M_g, N_g = shape
-                if name in int8_matmul_outputs:
-                    N_al = _align_up(N_g, 32)
-                    Mp_g = _pad_m(M_g)
-                    cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 4)
-                else:
-                    N_al = _align_up(N_g, 16)
-                    Mp_g = _pad_m(M_g)
-                    cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
+                N_al = _align_up(N_g, 16)
+                Mp_g = _pad_m(M_g)
+                cpu_gather_meta[name] = ('matmul', M_g, N_g, N_al, Mp_g, 8)
             elif isinstance(abstract_task, AbstractElementwiseTask) and len(shape) == 2:
                 H_g, C_g = shape
                 C_al_g = _align_up(C_g, 16)

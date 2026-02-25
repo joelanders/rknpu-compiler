@@ -42,9 +42,10 @@ def lower_matmul(op: MatmulOp, ctx: LoweringContext):
     # Always use the minimum of register limit and CBUF limit
     MAX_M = min(MAX_M, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M
 
-    # INT8 matmul output is always INT32 — hardware does not support
-    # INT32→FP16 DPU conversion (causes NPU timeout).
-    use_output_fp16 = op.precision != "int8"
+    # DPU converts accumulator to FP16 output for all precisions.
+    # INT8 matmul accumulates in INT32; the DPU's fp32tofp16_en flag
+    # handles the conversion correctly (verified on hardware 2026-02-22).
+    use_output_fp16 = True
 
     if needs_m_tiling:
         # M-tiling: split along M dimension

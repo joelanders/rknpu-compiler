@@ -82,6 +82,13 @@ def _run_sdpa_test(S, S_k, num_heads, kv_num_heads, D, label=""):
     print(f"  {n_tasks} HW tasks, {'segmented' if has_cpu else 'fast'} path"
           f" ({n_segments} segments)")
 
+    # Verify 1-submit: all NPU compute in a single NPU segment
+    if has_cpu:
+        n_npu_segments = sum(1 for seg in model._exec_segments if seg[0] == 'npu')
+        print(f"  NPU segments: {n_npu_segments}")
+        assert n_npu_segments == 1, (
+            f"Expected 1 NPU submit, got {n_npu_segments}")
+
     # Run inference
     print("  Running inference...")
     result = model(q=q_data, k=k_data, v=v_data)

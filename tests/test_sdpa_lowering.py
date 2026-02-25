@@ -97,15 +97,15 @@ class TestSdpaLowering:
         assert npu_graph.tasks[0].cpu_op == 'group_query_attention'
 
     def test_sdpa_task_count(self):
-        """kv_H=8 produces 7*8 + 1 = 57 tasks (3-phase, no M-tiling).
+        """kv_H=8 produces 8*8 + 1 = 65 tasks (3-phase, no M-tiling).
 
-        Per group: slice_q, pack_k, pack_v (CPU) + qk_matmul, exp_lut, av_matmul (NPU) + normalize (CPU) = 7
+        Per group: slice_q, pack_k, pack_v (CPU) + qk_matmul, exp_lut, av_matmul, rowsum_matmul (NPU) + normalize (CPU) = 8
         Plus 1 gather_output.
-        Total = 7 * 8 + 1 = 57
+        Total = 8 * 8 + 1 = 65
         """
         graph = self._make_gqa_graph(S=2, H=32, kv_H=8, D=64)
         npu_graph = LoweringPass().run(graph, config={'enable_sdpa_npu': True})
-        assert len(npu_graph.tasks) == 57
+        assert len(npu_graph.tasks) == 65
 
     def test_sdpa_phase_ordering(self):
         """Tasks are emitted in 3 phases: all NPU tasks in ONE contiguous block."""
@@ -122,9 +122,9 @@ class TestSdpaLowering:
 
         # With kv_H=2: expect CPU prep, then all NPU, then CPU post
         npu_indices = [i for i, tt in enumerate(types) if tt == 'npu']
-        # 2 QK matmuls + 2 exp LUTs + 2 AV matmuls = 6 NPU tasks
-        assert len(npu_indices) >= 6, (
-            f"Expected at least 6 NPU tasks, got {len(npu_indices)}")
+        # 2 QK matmuls + 2 exp LUTs + 2 AV matmuls + 2 rowsum matmuls = 8 NPU tasks
+        assert len(npu_indices) >= 8, (
+            f"Expected at least 8 NPU tasks, got {len(npu_indices)}")
 
         # NPU tasks should form exactly 1 contiguous block (1-submit)
         npu_blocks = 1
@@ -201,17 +201,14 @@ class TestSdpaCpuOps:
             np.ones(M), rtol=1e-3, atol=1e-3)
 
     def test_sdpa_normalize(self):
-        """sdpa_normalize divides unnorm_out by row_sums of exp_scores."""
-        M, S_k, D = 4, 8, 16
+        """sdpa_normalize divides unnorm_out by pre-computed row_sums."""
+        M, D = 4, 16
         rng = np.random.default_rng(42)
-        # Simulate exp() output (all positive)
-        exp_scores = np.abs(rng.standard_normal((M, S_k))).astype(np.float32) + 0.1
+        row_sums = np.abs(rng.standard_normal((M, 1))).astype(np.float32) + 0.1
         unnorm_out = rng.standard_normal((M, D)).astype(np.float32)
 
-        [result] = CPU_OPS['sdpa_normalize']([exp_scores, unnorm_out], {})
+        [result] = CPU_OPS['sdpa_normalize']([row_sums, unnorm_out], {})
 
-        # Reference
-        row_sums = np.sum(exp_scores, axis=-1, keepdims=True)
         expected = unnorm_out / row_sums
         np.testing.assert_allclose(
             result.astype(np.float32), expected, rtol=1e-3, atol=1e-3)
@@ -326,9 +323,12 @@ class TestSdpaCpuOps:
             # exp_scores @ V_g → unnorm_out (V_g NOT transposed for matmul)
             unnorm_out = exp_scores.astype(np.float32) @ v_g.astype(np.float32)
 
-            # Post-normalize
+            # row_sums = exp_scores @ ones — simulates NPU row_sum matmul
+            row_sums = np.sum(exp_scores.astype(np.float32), axis=-1, keepdims=True).astype(np.float16)
+
+            # Post-normalize using pre-computed row_sums
             [out_g] = CPU_OPS['sdpa_normalize'](
-                [exp_scores, unnorm_out.astype(np.float16)], {})
+                [row_sums, unnorm_out.astype(np.float16)], {})
             out_groups.append(out_g.astype(np.float32))
 
         [decomposed_out] = CPU_OPS['sdpa_gather_output'](

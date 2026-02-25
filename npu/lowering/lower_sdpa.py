@@ -8,9 +8,9 @@ Tasks are emitted in **3 phases** so that all NPU compute is contiguous:
 
   Phase 0 (CPU): rotary embeddings (if present)
   Phase 1 (CPU): all slice_q + pack_k + pack_v for every KV head group
-  Phase 2 (NPU): per group: Q@K^T matmul → exp() LUT → attn@V matmul
-                  All PC-chained in ONE submit (3 × kv_num_heads tasks)
-  Phase 3 (CPU): per group: normalize(exp_scores, unnorm_out) + gather_output
+  Phase 2 (NPU): per group: Q@K^T matmul → exp() LUT → attn@V matmul → row_sum matmul
+                  All PC-chained in ONE submit (4 × kv_num_heads tasks)
+  Phase 3 (CPU): per group: normalize(row_sums, unnorm_out) + gather_output
 
 Math (per KV head group g, rep = num_heads / kv_num_heads):
   Q_g = Q[:, g*rep*D : (g+1)*rep*D]  reshaped to [S*rep, D]
@@ -20,7 +20,8 @@ Math (per KV head group g, rep = num_heads / kv_num_heads):
   scores     = Q_g @ K_g^T              NPU matmul [S*rep, S_k]
   exp_scores = exp(scores * scale)       NPU DPU LUT (combined upload+execute)
   unnorm_out = exp_scores @ V_g          NPU matmul [S*rep, D]
-  out_g      = unnorm_out / Σ(exp_scores)  CPU post-normalization
+  row_sums   = exp_scores @ ones         NPU matmul [S*rep, 1]
+  out_g      = unnorm_out / row_sums     CPU post-normalization
 
   Reshape [S*rep, D] → [S, rep*D], concat across groups → [S, H*D]
 
@@ -33,6 +34,8 @@ Post-normalization insight:
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import GroupQueryAttentionOp
@@ -141,8 +144,12 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         q_ref = q_rot_out
         k_ref = k_rot_out
 
+    # --- Shared ones weight for row-sum matmul (exp_scores @ ones → row_sums) ---
+    ones_t = Tensor(f"{pfx}_ones", (S_k, 1), "float16")
+    ctx.npu_graph.derived_weights[ones_t.name] = np.ones((S_k, 1), dtype=np.float16)
+
     # --- Per KV head group: create all intermediates and tasks by phase ---
-    exp_scores_g_list = []   # exp(scores) for Phase 3 normalize
+    row_sums_g_list = []     # row_sums for Phase 3 normalize
     unnorm_out_g_list = []   # unnormalized attn@V for Phase 3 normalize
     out_g_tensors = []       # normalized outputs for final gather
 
@@ -218,7 +225,6 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         t_exp._ir_inputs = [scores_g]
         t_exp._ir_outputs = [exp_scores_g]
         phase2_npu.append(t_exp)
-        exp_scores_g_list.append(exp_scores_g)
 
         # exp_scores @ V_g → unnorm_out [S*rep, D]
         unnorm_out_g = Tensor(f"{pfx}_unnorm{g_sfx}", (S * rep, D), "float16")
@@ -226,6 +232,13 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             f"{pfx}_av{g_sfx}", S * rep, S_k, D,
             [exp_scores_g, v_packed_g], [unnorm_out_g]))
         unnorm_out_g_list.append(unnorm_out_g)
+
+        # exp_scores @ ones → row_sums [S*rep, 1] (avoids syncing large exp_scores)
+        row_sums_g = Tensor(f"{pfx}_rowsum{g_sfx}", (S * rep, 1), "float16")
+        phase2_npu.extend(_make_matmul_tiles(
+            f"{pfx}_rowsum{g_sfx}", S * rep, S_k, 1,
+            [exp_scores_g, ones_t], [row_sums_g]))
+        row_sums_g_list.append(row_sums_g)
 
     # === Phase 3: CPU normalize + gather ===
     for g in range(kv_num_heads):
@@ -236,10 +249,10 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             op_name=f"{pfx}_normalize{g_sfx}",
             cpu_op='sdpa_normalize',
             op_params={},
-            input_shapes=[(S * rep, S_k), (S * rep, D)],
+            input_shapes=[(S * rep, 1), (S * rep, D)],
             output_shapes=[(S * rep, D)],
         )
-        t_normalize._ir_inputs = [exp_scores_g_list[g], unnorm_out_g_list[g]]
+        t_normalize._ir_inputs = [row_sums_g_list[g], unnorm_out_g_list[g]]
         t_normalize._ir_outputs = [out_g]
         phase3_post.append(t_normalize)
         out_g_tensors.append(out_g)

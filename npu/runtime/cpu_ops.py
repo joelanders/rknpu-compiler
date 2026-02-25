@@ -463,18 +463,16 @@ def _cpu_sdpa_gather_output(inputs, params):
 
 
 def _cpu_sdpa_normalize(inputs, params):
-    """Post-normalize unnormalized attention output using exp(scores) row sums.
+    """Post-normalize unnormalized attention output using pre-computed row sums.
 
-    inputs[0]: exp_scores [S*rep, S_k] — raw exp() output from NPU LUT
+    inputs[0]: row_sums [S*rep, 1] — pre-computed on NPU via exp_scores @ ones
     inputs[1]: unnorm_out [S*rep, D] — unnormalized attn @ V from NPU matmul
 
-    result = unnorm_out / sum(exp_scores, axis=-1, keepdims=True)
-    """
-    exp_scores = inputs[0].astype(np.float32, copy=False)
-    unnorm_out = inputs[1].astype(np.float32, copy=False)
-    row_sums = np.sum(exp_scores, axis=-1, keepdims=True)
     result = unnorm_out / row_sums
-    return [result.astype(np.float16)]
+    """
+    row_sums = inputs[0].astype(np.float32, copy=False)
+    unnorm_out = inputs[1].astype(np.float32, copy=False)
+    return [(unnorm_out / row_sums).astype(np.float16)]
 
 
 CPU_OPS = {

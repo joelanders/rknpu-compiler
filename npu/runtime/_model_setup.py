@@ -525,25 +525,39 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                 # Sync from ALL CPU tasks at this hw_pos, not just the first.
                 # Multiple CPU tasks may read different NPU outputs produced
                 # by the same submit group (e.g. batched SDPA matmuls).
-                sync_from = []
+                sync_from_regions = []
                 seen_sync = set()
                 for cpu_idx in _cpu_by_hwpos[hw_pos]:
                     for h in cpu_tasks[cpu_idx].inputs:
                         if h.name in tensor_offsets and h.name not in seen_sync:
-                            sync_from.append((tensor_offsets[h.name],
+                            sync_from_regions.append((tensor_offsets[h.name],
                                               tensor_sizes[h.name]))
                             seen_sync.add(h.name)
-                exec_segments.append(('npu', npu_groups, sync_from))
+                # Merge into a single range sync
+                if sync_from_regions:
+                    lo = min(o for o, _ in sync_from_regions)
+                    hi = max(o + s for o, s in sync_from_regions)
+                    sync_from_range = (lo, hi - lo)
+                else:
+                    sync_from_range = None
+                exec_segments.append(('npu', npu_groups, sync_from_range))
 
             cpu_task = cpu_tasks[npu_idx]
             inp_names = [h.name for h in cpu_task.inputs]
             out_names = [h.name for h in cpu_task.outputs]
-            sync_to = []
+            sync_to_regions = []
             for h in cpu_task.outputs:
                 if h.name in tensor_offsets:
-                    sync_to.append((tensor_offsets[h.name],
+                    sync_to_regions.append((tensor_offsets[h.name],
                                     tensor_sizes[h.name]))
-            exec_segments.append(('cpu', cpu_task, inp_names, out_names, sync_to))
+            # Merge into a single range sync
+            if sync_to_regions:
+                lo = min(o for o, _ in sync_to_regions)
+                hi = max(o + s for o, s in sync_to_regions)
+                sync_to_range = (lo, hi - lo)
+            else:
+                sync_to_range = None
+            exec_segments.append(('cpu', cpu_task, inp_names, out_names, sync_to_range))
 
         trailing_groups = submit_groups[sg_idx:]
         if trailing_groups:

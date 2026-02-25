@@ -14,6 +14,13 @@ import numpy as np
 
 from ..backend.alignment import align_up
 
+# NEON-accelerated weight packing (preferred) with pure-numpy fallback
+try:
+    from .npu_transpose import pack_weights_fp16_neon as _pack_neon
+    _HAS_NEON_PACK = True
+except (ImportError, OSError):
+    _HAS_NEON_PACK = False
+
 
 # ---------------------------------------------------------------------------
 # Weight index / tiling — local reimplementations
@@ -28,13 +35,17 @@ def pack_weights_fp16(buf, src_fp16, K, N):
     K_al = align_up(K, 32)
     N_al = align_up(N, 16)
     dst = buf.as_np(np.float16, count=K_al * N_al)
-    dst[:] = 0
 
-    padded = np.zeros((K_al, N_al), dtype=np.float16)
-    padded[:K, :N] = src_fp16.reshape(K, N)
-    # [K_al/32, 32, N_al/16, 16] → transpose(2,0,3,1) → [N_al/16, K_al/32, 16, 32]
-    tiled = padded.reshape(K_al // 32, 32, N_al // 16, 16).transpose(2, 0, 3, 1)
-    dst[:tiled.size] = tiled.ravel()
+    if _HAS_NEON_PACK:
+        result = _pack_neon(src_fp16, K, N, K_al, N_al)
+        np.copyto(dst[:result.size], result)
+    else:
+        dst[:] = 0
+        padded = np.zeros((K_al, N_al), dtype=np.float16)
+        padded[:K, :N] = src_fp16.reshape(K, N)
+        # [K_al/32, 32, N_al/16, 16] → transpose(2,0,3,1) → [N_al/16, K_al/32, 16, 32]
+        tiled = padded.reshape(K_al // 32, 32, N_al // 16, 16).transpose(2, 0, 3, 1)
+        dst[:tiled.size] = tiled.ravel()
 
 
 def pack_weights_int8(buf, src_int8, K, N):

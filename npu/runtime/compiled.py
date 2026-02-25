@@ -377,6 +377,10 @@ class CompiledModel:
             self._gather_meta, self._int8_matmul_inputs,
             self._trace_log)
 
+        # Caching flags for split API (write_input / execute)
+        self._cpu_cache_valid = False   # True when CPU task results are still valid
+        self._inputs_synced = False     # True when write_input() already synced inputs
+
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
                         f"{len(self._output_names)} outputs"
@@ -516,10 +520,10 @@ class CompiledModel:
                             task_start=g_start,
                         )
                         total_hw_ns += hw_ns or 0
-                    # Sync NPU outputs needed by next CPU task
-                    if self._mem_cacheable:
-                        for off, sz in sync_from:
-                            self.device.sync_from_device(self.mem, offset=off, size=sz)
+                    # Sync NPU outputs needed by next CPU task (range-based)
+                    if self._mem_cacheable and sync_from:
+                        off, sz = sync_from
+                        self.device.sync_from_device(self.mem, offset=off, size=sz)
 
                 elif seg[0] == 'cpu':
                     _, cpu_task, inp_names, out_names, sync_to = seg
@@ -534,19 +538,19 @@ class CompiledModel:
                     # Scatter results back to DMA buffer and/or outputs dict
                     self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
 
-                    # Sync CPU outputs to device for downstream NPU tasks
-                    if self._mem_cacheable:
-                        for off, sz in sync_to:
-                            self.device.sync_to_device(self.mem, offset=off, size=sz)
+                    # Sync CPU outputs to device for downstream NPU tasks (range-based)
+                    if self._mem_cacheable and sync_to:
+                        off, sz = sync_to
+                        self.device.sync_to_device(self.mem, offset=off, size=sz)
 
             self._last_hw_ns = total_hw_ns
             self._trace_log('SUBMIT', f"segmented: {len(self._exec_segments)} segments  "
                             f"hw_elapsed={self._last_hw_ns/1e6:.3f}ms")
 
-            # Sync final output regions from device
-            if self._mem_cacheable:
-                for off, sz in self._output_sync_regions:
-                    self.device.sync_from_device(self.mem, offset=off, size=sz)
+            # Sync final output regions from device (range-based)
+            if self._mem_cacheable and self._output_sync_range:
+                off, sz = self._output_sync_range
+                self.device.sync_from_device(self.mem, offset=off, size=sz)
 
             # Gather any remaining outputs not yet gathered
             self._gather_outputs(outputs, _raw_outputs)
@@ -605,15 +609,17 @@ class CompiledModel:
                 buf_view[:data_fp16.size] = data_fp16.ravel()
 
         # Sync this input region to device
-        if not self._mem_cacheable:
-            return
-        for off, sz in self._input_sync_regions:
-            # Check if this region covers our tensor
-            t_off = self.tensor_offsets[name]
-            t_sz = self.tensor_sizes[name]
-            if off <= t_off < off + sz:
-                self.device.sync_to_device(self.mem, offset=off, size=sz)
-                break
+        if self._mem_cacheable:
+            for off, sz in self._input_sync_regions:
+                # Check if this region covers our tensor
+                t_off = self.tensor_offsets[name]
+                t_sz = self.tensor_sizes[name]
+                if off <= t_off < off + sz:
+                    self.device.sync_to_device(self.mem, offset=off, size=sz)
+                    break
+
+        self._cpu_cache_valid = False   # inputs changed, must re-run CPU tasks
+        self._inputs_synced = True      # we just synced this input to device
 
     def execute(self):
         """Run NPU inference without scatter/gather.
@@ -625,10 +631,11 @@ class CompiledModel:
         if self._closed:
             raise RuntimeError("CompiledModel is closed")
 
-        # Sync input regions to device (per-region, inputs are scattered)
-        if self._mem_cacheable:
+        # Sync input regions to device — skip if write_input() already did it
+        if self._mem_cacheable and not self._inputs_synced:
             for off, sz in self._input_sync_regions:
                 self.device.sync_to_device(self.mem, offset=off, size=sz)
+        self._inputs_synced = False  # reset for next call
 
         # Pick submit groups: first run uploads LUTs, repeats skip them
         if self._lut_loaded:
@@ -647,6 +654,7 @@ class CompiledModel:
                 total_hw_ns += hw_ns or 0
         else:
             outputs = {}
+            cache_hit = self._cpu_cache_valid
             for seg in self._exec_segments:
                 if seg[0] == 'npu':
                     _, seg_groups, sync_from = seg
@@ -655,17 +663,21 @@ class CompiledModel:
                             self.task_buf, core_mask=g_mask,
                             num_tasks=g_count, task_start=g_start)
                         total_hw_ns += hw_ns or 0
-                    if self._mem_cacheable:
-                        for off, sz in sync_from:
-                            self.device.sync_from_device(self.mem, offset=off, size=sz)
+                    # Sync NPU outputs needed by CPU tasks — skip if cached
+                    if self._mem_cacheable and sync_from and not cache_hit:
+                        off, sz = sync_from
+                        self.device.sync_from_device(self.mem, offset=off, size=sz)
                 elif seg[0] == 'cpu':
+                    if cache_hit:
+                        continue  # DMA buffer still has valid CPU results
                     _, cpu_task, inp_names, out_names, sync_to = seg
                     cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
                     cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
                     self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
-                    if self._mem_cacheable:
-                        for off, sz in sync_to:
-                            self.device.sync_to_device(self.mem, offset=off, size=sz)
+                    if self._mem_cacheable and sync_to:
+                        off, sz = sync_to
+                        self.device.sync_to_device(self.mem, offset=off, size=sz)
+            self._cpu_cache_valid = True
 
         # Sync output regions from device (single range-based sync)
         if self._mem_cacheable and self._output_sync_range:
@@ -935,6 +947,7 @@ class CompiledModel:
                     off = self.tensor_offsets[wname]
                     sz = self.tensor_sizes[wname]
                     self.device.sync_to_device(self.mem, offset=off, size=sz)
+        self._cpu_cache_valid = False
 
     def snapshot_weights(self):
         """Snapshot current packed weights from DMA buffer.

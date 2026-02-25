@@ -6,6 +6,7 @@
  *   npu_scatter_spatial — [H, W, C] → [G, H, W, 8]            (FP16)
  *   npu_scatter_feature — [M, K] → [G, Mp, 8]                 (FP16)
  *   npu_gather_conv_output — [G, M_pad, 8] → [M, N]           (FP16)
+ *   npu_pack_weights_fp16  — [K, N] → tiled [N_al/16, K_al/32, 16, 32] (FP16)
  *   npu_scatter_feature_int8 — [M, K] → [G, Mp, 16]           (INT8, C2=16)
  *   npu_gather_feature_int32 — [G, Mp, 4] → [M, N]            (INT32, C2=4)
  *
@@ -155,6 +156,73 @@ void npu_gather_feature_int32(const int32_t *src, int32_t *dst,
                 vst1q_s32(tmp, vld1q_s32(in));
                 memcpy(out + g * 4, tmp, n_remaining * sizeof(int32_t));
                 n_remaining = 0;
+            }
+        }
+    }
+}
+
+/* Pack FP16 weights: [K, N] → tiled [N_al/16, K_al/32, 16, 32]
+ *
+ * Transposes each 32×16 source sub-tile to 16×32 output tile using
+ * NEON 4×4 sub-block transposes.  K_al = align_up(K,32), N_al = align_up(N,16).
+ */
+void npu_pack_weights_fp16(const uint16_t *src, uint16_t *dst,
+                            int K, int N, int K_al, int N_al)
+{
+    const int KB = K_al / 32;
+    const int NB = N_al / 16;
+
+    memset(dst, 0, (size_t)K_al * N_al * sizeof(uint16_t));
+
+    for (int nb = 0; nb < NB; nb++) {
+        for (int kb = 0; kb < KB; kb++) {
+            /* Load 32×16 sub-tile from source into L1-resident local buffer */
+            uint16_t buf[32 * 16];
+            memset(buf, 0, sizeof(buf));
+
+            int k_start = kb * 32;
+            int k_lim = k_start + 32;
+            if (k_lim > K) k_lim = K;
+            int n_start = nb * 16;
+            int n_lim = n_start + 16;
+            if (n_lim > N) n_lim = N;
+            int n_cnt = n_lim - n_start;
+
+            for (int k = k_start; k < k_lim; k++) {
+                memcpy(&buf[(k - k_start) * 16],
+                       src + (size_t)k * N + n_start,
+                       n_cnt * sizeof(uint16_t));
+            }
+
+            /* Transpose 32×16 → 16×32 using NEON 4×4 sub-block transposes */
+            uint16_t *tile = dst + ((size_t)nb * KB + kb) * 512;
+
+            for (int bj = 0; bj < 4; bj++) {       /* 16/4 column blocks */
+                for (int bi = 0; bi < 8; bi++) {    /* 32/4 row blocks */
+                    uint16x4_t r0 = vld1_u16(&buf[(bi*4+0) * 16 + bj*4]);
+                    uint16x4_t r1 = vld1_u16(&buf[(bi*4+1) * 16 + bj*4]);
+                    uint16x4_t r2 = vld1_u16(&buf[(bi*4+2) * 16 + bj*4]);
+                    uint16x4_t r3 = vld1_u16(&buf[(bi*4+3) * 16 + bj*4]);
+
+                    uint16x4x2_t t01 = vtrn_u16(r0, r1);
+                    uint16x4x2_t t23 = vtrn_u16(r2, r3);
+
+                    uint32x2x2_t u02 = vtrn_u32(
+                        vreinterpret_u32_u16(t01.val[0]),
+                        vreinterpret_u32_u16(t23.val[0]));
+                    uint32x2x2_t u13 = vtrn_u32(
+                        vreinterpret_u32_u16(t01.val[1]),
+                        vreinterpret_u32_u16(t23.val[1]));
+
+                    vst1_u16(&tile[(bj*4+0) * 32 + bi*4],
+                             vreinterpret_u16_u32(u02.val[0]));
+                    vst1_u16(&tile[(bj*4+1) * 32 + bi*4],
+                             vreinterpret_u16_u32(u13.val[0]));
+                    vst1_u16(&tile[(bj*4+2) * 32 + bi*4],
+                             vreinterpret_u16_u32(u02.val[1]));
+                    vst1_u16(&tile[(bj*4+3) * 32 + bi*4],
+                             vreinterpret_u16_u32(u13.val[1]));
+                }
             }
         }
     }

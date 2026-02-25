@@ -40,6 +40,9 @@ _lib.npu_scatter_feature_int8.restype = None
 _lib.npu_gather_feature_int32.argtypes = [_s32p, _s32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.npu_gather_feature_int32.restype = None
 
+_lib.npu_pack_weights_fp16.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.npu_pack_weights_fp16.restype = None
+
 
 def _as_u16p(arr):
     return arr.ctypes.data_as(_u16p)
@@ -100,3 +103,11 @@ def gather_feature_int32_neon(npu_data, G, M, N, Mp):
     N_al = G * 4
     _lib.npu_gather_feature_int32(_as_s32p(src), _as_s32p(dst), M, N, N_al, Mp)
     return dst.reshape(M, N)
+
+
+def pack_weights_fp16_neon(src_fp16, K, N, K_al, N_al):
+    """[K, N] fp16 → tiled [N_al/16, K_al/32, 16, 32] fp16 flat."""
+    src = np.ascontiguousarray(src_fp16.ravel().view(np.uint16))
+    dst = np.empty(K_al * N_al, dtype=np.uint16)
+    _lib.npu_pack_weights_fp16(_as_u16p(src), _as_u16p(dst), K, N, K_al, N_al)
+    return dst.view(np.float16)

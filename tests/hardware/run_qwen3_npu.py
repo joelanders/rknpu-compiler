@@ -7,15 +7,19 @@ with real weights loaded from HuggingFace safetensors.
 NPU handles: all 7 matmul projections, SiLU, elementwise ops.
 CPU handles: RMSNorm (FP32), QK head norms, GQA attention, RoPE, embedding, lm_head.
 
-Each decoder layer = 3 NPU submissions:
-  Graph A: Q/K/V matmuls (multi-core)
-  Graph B: O matmul (multi-core)
-  Graph C: gate/up + SiLU + mul + down + residual_add (single-core, has SiLU LUT)
+Each decoder layer = 4 NPU submissions:
+  Graph A:  Q/K/V matmuls (multi-core)
+  Graph B:  O matmul (multi-core)
+  Graph C1: gate/up matmuls (multi-core)
+  Graph C2: down + residual_add (multi-core)
+
+With --attention npu, attention is also run on NPU via SDPA (1-submit path).
 
 Usage:
     python3 tests/hardware/run_qwen3_npu.py
     python3 tests/hardware/run_qwen3_npu.py --prompt "What is 2+2?"
     python3 tests/hardware/run_qwen3_npu.py --max-tokens 100
+    python3 tests/hardware/run_qwen3_npu.py --attention npu   # NPU SDPA attention
 """
 import argparse
 import hashlib
@@ -426,6 +430,67 @@ def _load_snap_cache(cache_file):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# SDPA model cache — lazily compile per S_k
+# ══════════════════════════════════════════════════════════════════════════════
+
+class SDPAModelCache:
+    """Cache of compiled SDPA models keyed by KV sequence length.
+
+    Each model handles GroupQueryAttention for (S=1, S_k) with the same
+    head configuration.  No per-layer weights — one model per S_k serves
+    all 36 layers.
+    """
+
+    def __init__(self, device, num_heads, kv_num_heads, head_dim):
+        self._device = device
+        self._num_heads = num_heads
+        self._kv_num_heads = kv_num_heads
+        self._head_dim = head_dim
+        self._q_dim = num_heads * head_dim
+        self._kv_dim = kv_num_heads * head_dim
+        self._scale = 1.0 / np.sqrt(float(head_dim))
+        self._cache = {}  # S_k -> CompiledModel
+
+    def get(self, S_k):
+        """Get or compile a model for the given S_k."""
+        if S_k not in self._cache:
+            self._cache[S_k] = self._compile(S_k)
+        return self._cache[S_k]
+
+    def _compile(self, S_k):
+        from npu.ir.tensors import Tensor
+        from npu.ir.ops import GroupQueryAttentionOp
+        from npu.ir.graph import OpGraph
+        from npu.runtime.compiled import CompiledModel
+
+        B, S = 1, 1
+        q_t = Tensor(name="q", shape=(B, S, self._q_dim), dtype="float16")
+        k_t = Tensor(name="k", shape=(B, S_k, self._kv_dim), dtype="float16")
+        v_t = Tensor(name="v", shape=(B, S_k, self._kv_dim), dtype="float16")
+        out_t = Tensor(name="out", shape=(B, S, self._q_dim), dtype="float16")
+
+        graph = OpGraph()
+        for t in (q_t, k_t, v_t, out_t):
+            graph.add_tensor(t)
+        graph.add_op(GroupQueryAttentionOp(
+            name="gqa", query=q_t, key=k_t, value=v_t, output=out_t,
+            num_heads=self._num_heads, kv_num_heads=self._kv_num_heads,
+            scale=self._scale,
+        ))
+        graph.set_inputs(["q", "k", "v"])
+        graph.set_outputs(["out"])
+
+        return CompiledModel(graph, weights={},
+                             config={'enable_sdpa_npu': True},
+                             device=self._device)
+
+    def close(self):
+        for m in self._cache.values():
+            m.close()
+        self._cache.clear()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Model class
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -442,7 +507,8 @@ class Qwen3NPU:
       Graph C2: down matmul + residual_add (multi-core)
     """
 
-    def __init__(self, model_dir=MODEL_DIR, max_seq_len=512):
+    def __init__(self, model_dir=MODEL_DIR, max_seq_len=512,
+                 use_npu_sdpa=False):
         from npu.runtime.compiled import CompiledModel
         from npu.runtime.device import Device, MEM_DEFAULT
         from pathlib import Path
@@ -450,7 +516,9 @@ class Qwen3NPU:
             load_qwen_tokenizer, load_qwen_eos_ids,
         )
 
-        # Single shared NPU device fd for all 144 CompiledModels
+        self._use_npu_sdpa = use_npu_sdpa
+
+        # Single shared NPU device fd for all CompiledModels
         self._device = Device()
 
         # Config
@@ -598,6 +666,13 @@ class Qwen3NPU:
             self._qkv_snaps, self._o_snaps, self._gateup_snaps, \
                 self._down_snaps = snap_lists
 
+        # ── SDPA model cache (optional) ──
+        self.sdpa_cache = None
+        if self._use_npu_sdpa:
+            self.sdpa_cache = SDPAModelCache(
+                self._device, self.n_q_heads, self.n_kv_heads, self.head_dim)
+            print(f"  NPU SDPA attention enabled (compiled lazily per S_k)")
+
     def _embed(self, token_id):
         """Lookup token embedding. Returns [1, hidden] FP16."""
         return self.embed_weight[token_id:token_id+1].copy()
@@ -646,10 +721,31 @@ class Qwen3NPU:
             v_cache = np.concatenate([v_cache, v], axis=1)
         kv_cache[layer_idx] = (k_cache, v_cache)
 
-        # ── Step 6: CPU GQA attention ──
-        attn_out = _cpu_gqa_attention(
-            q, k_cache, v_cache, self.n_kv_heads)  # [1, q_dim] FP32
-        attn_out_fp16 = attn_out.astype(np.float16)
+        # ── Step 6: Attention (CPU or NPU SDPA) ──
+        if self._use_npu_sdpa:
+            S_k = k_cache.shape[1]
+            sdpa = self.sdpa_cache.get(S_k)
+
+            # q: [n_q_heads, 1, D] FP32 -> [1, 1, q_dim] FP16
+            q_sdpa = q.transpose(1, 0, 2).reshape(
+                1, 1, self.q_dim).astype(np.float16)
+            # k_cache: [n_kv_heads, S_k, D] FP32 -> [1, S_k, kv_dim] FP16
+            k_sdpa = k_cache.transpose(1, 0, 2).reshape(
+                1, S_k, self.kv_dim).astype(np.float16)
+            v_sdpa = v_cache.transpose(1, 0, 2).reshape(
+                1, S_k, self.kv_dim).astype(np.float16)
+
+            sdpa.write_input("q", q_sdpa)
+            sdpa.write_input("k", k_sdpa)
+            sdpa.write_input("v", v_sdpa)
+            sdpa.execute()
+            attn_out = sdpa.read_output("out").reshape(
+                1, self.q_dim).astype(np.float32)
+            attn_out_fp16 = attn_out.astype(np.float16)
+        else:
+            attn_out = _cpu_gqa_attention(
+                q, k_cache, v_cache, self.n_kv_heads)  # [1, q_dim] FP32
+            attn_out_fp16 = attn_out.astype(np.float16)
 
         # ── Step 7: NPU Graph B: O proj [1, q_dim] -> [1, hidden] ──
         self.o_model.restore_weight_region(self._o_snaps[layer_idx])
@@ -738,6 +834,8 @@ class Qwen3NPU:
 
     def close(self):
         """Release all NPU resources."""
+        if self.sdpa_cache is not None:
+            self.sdpa_cache.close()
         self.qkv_model.close()
         self.o_model.close()
         self.gateup_model.close()
@@ -756,6 +854,8 @@ def main():
                         default="Explain what a transformer is in three sentences.")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--model-dir", default=MODEL_DIR)
+    parser.add_argument("--attention", choices=["cpu", "npu"], default="cpu",
+                        help="Attention backend: cpu (default) or npu (SDPA on NPU)")
     args = parser.parse_args()
 
     # Format prompt with chat template
@@ -763,15 +863,19 @@ def main():
     from npu.runtime.qwen3_cli import qwen_chat_prompt
     chat_prompt = qwen_chat_prompt(args.prompt)
 
+    use_npu_sdpa = args.attention == "npu"
+    attn_label = "NPU SDPA" if use_npu_sdpa else "CPU"
+
     print("=" * 60)
     print("  Qwen3-4B-Instruct — NPU End-to-End Inference")
     print("=" * 60)
     print(f"  Prompt: {args.prompt}")
+    print(f"  Attention: {attn_label}")
     print()
 
     print("[1/2] Loading model...")
     t0 = time.perf_counter()
-    model = Qwen3NPU(model_dir=args.model_dir)
+    model = Qwen3NPU(model_dir=args.model_dir, use_npu_sdpa=use_npu_sdpa)
     load_ms = (time.perf_counter() - t0) * 1000
     print(f"  Model ready in {load_ms:.0f}ms")
 

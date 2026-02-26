@@ -460,6 +460,14 @@ def _reciprocal_bn_mul_cfg(max_domain):
     prescale = 16384.0 / max_domain
     prescale_fp16 = int(np.array([prescale], dtype=np.float16).view(np.uint16)[0])
     return prescale_fp16 << 16
+
+def _gelu_bn_mul_cfg():
+    """Compute BN_MUL_CFG for GELU: sigmoid prescale * 1.702."""
+    sig_u16 = 0x6912  # sigmoid prescale as FP16 uint16
+    sig_f = float(np.array([sig_u16], dtype=np.uint16).view(np.float16)[0])
+    gelu_f = sig_f * 1.702
+    gelu_u16 = int(np.array([gelu_f], dtype=np.float16).view(np.uint16)[0])
+    return gelu_u16 << 16
 from .lut_tables import EXP_NEG_LUT_SHIFT as _EXP_NEG_SHIFT
 
 _LUT_EXECUTE_PARAMS = {
@@ -481,6 +489,9 @@ _LUT_EXECUTE_PARAMS = {
                        out_cvt_shift=0x0000C000,  # shift=12 (scale=4096)
                        lut_le_slope_scale=0, lut_le_slope_shift=0,
                        lut_lo_slope_scale=0, lut_lo_slope_shift=0),
+    # GELU ≈ x * sigmoid(1.702 * x): sigmoid LUT with prescale *= 1.702
+    'gelu': dict(bn_mul_cfg=_gelu_bn_mul_cfg(), ew_cfg=0x300,
+                 lut_le_slope_scale=0x5A43, lut_le_slope_shift=0x16),
 }
 
 
@@ -1053,7 +1064,7 @@ class RegCmdGenerator:
             Any valid DMA buffer for the dummy cube src/dst.
         """
         activation = getattr(abstract_task, 'activation', 'sigmoid')
-        if activation == 'sigmoid':
+        if activation in ('sigmoid', 'gelu'):
             from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
             le_table, lo_table = SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
         elif activation == 'rsqrt':

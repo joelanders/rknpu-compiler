@@ -27,6 +27,12 @@ def _cpu_silu(inputs, params):
     return [x * s]
 
 
+def _cpu_gelu(inputs, params):
+    """GELU: x * sigmoid(1.702 * x)."""
+    x = inputs[0].astype(np.float32)
+    return [(x * (1.0 / (1.0 + np.exp(-1.702 * x)))).astype(np.float16)]
+
+
 def _cpu_concat(inputs, params):
     """Concat tensors along axis."""
     axis = params.get('axis', -1)
@@ -494,6 +500,7 @@ def _cpu_sdpa_normalize(inputs, params):
 CPU_OPS = {
     'softmax': _cpu_softmax,
     'silu': _cpu_silu,
+    'gelu': _cpu_gelu,
     'concat': _cpu_concat,
     'rope': _cpu_rope,
     'rotary_embedding': _cpu_rotary_embedding,

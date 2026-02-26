@@ -516,6 +516,29 @@ class SiLUOp(Op):
 
 
 # =============================================================================
+# GELU Operation (NPU + CPU fallback)
+# =============================================================================
+
+@dataclass
+class GeluOp(Op):
+    """GELU activation: y = x * sigmoid(1.702 * x).
+
+    Sigmoid LUT with modified prescale. 3 NPU tasks:
+      LUT upload -> LUT execute(gelu sigmoid) -> EW mul(input, result)
+    For non-HWC tensors it lowers to a CPU fallback op.
+    """
+    name: str
+    input: Tensor
+    output: Tensor
+
+    def __post_init__(self):
+        Op.__init__(self, self.name, [self.input], [self.output])
+
+    def __repr__(self) -> str:
+        return f"GeluOp({self.name}, shape={self.input.shape})"
+
+
+# =============================================================================
 # RoPE Operation (decomposed before lowering)
 # =============================================================================
 

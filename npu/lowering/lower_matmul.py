@@ -115,6 +115,19 @@ def lower_matmul(op: MatmulOp, ctx: LoweringContext):
 
     # Bias addition task (EW Add in-place)
     if op.bias is not None:
+        # NPU EW broadcast (ew_surf_stride=0) is broken for multi-group
+        # tensors.  Expand bias [N] to [M, N] via row_broadcast so the
+        # EW Add operates on two identically-shaped tensors.
+        from npu.ir.tensors import Tensor as _Tensor
+        bias_tiled_t = _Tensor(
+            f"{op.name}_bias_tiled", (op.M, op.N), "float16")
+        ctx.npu_graph.derived_weights[bias_tiled_t.name] = {
+            'source': op.bias.name,
+            'op': 'row_broadcast',
+            'M': op.M,
+            'K': op.N,
+        }
+
         bias_task = AbstractElementwiseTask(
             op_name=f"{op.name}_bias",
             op_type="Add",
@@ -122,9 +135,9 @@ def lower_matmul(op: MatmulOp, ctx: LoweringContext):
             shape=op.C.shape,
         )
         # Annotate with per-task tensor connections for the lowering pass.
-        # The bias EW task reads from the compute output and the bias vector,
+        # The bias EW task reads from the compute output and the tiled bias,
         # and writes back to the compute output (in-place).
-        bias_task._ir_inputs = [op.C, op.bias]
+        bias_task._ir_inputs = [op.C, bias_tiled_t]
         bias_task._ir_outputs = [op.C]
         tasks.append(bias_task)
 

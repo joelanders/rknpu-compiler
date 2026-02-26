@@ -9,7 +9,7 @@ from .dispatch import register
 from npu.ir.ops import (
     ReduceMeanOp, CastOp, MaxPoolOp,
     ElementwiseOp, SoftmaxOp, ConcatOp, TransposeOp, SliceOp,
-    SigmoidOp, SiLUOp,
+    SigmoidOp, SiLUOp, GeluOp,
 )
 
 if TYPE_CHECKING:
@@ -238,6 +238,48 @@ def lower_silu(op: SiLUOp, ctx: LoweringContext):
     execute = AbstractLutExecuteTask(
         op_name=f"{op.name}_lut_exec",
         C=C, H=H, W=W, activation='sigmoid',
+    )
+    mul_task = AbstractElementwiseTask(
+        op_name=f"{op.name}_mul",
+        op_type="Mul",
+        n_inputs=2,
+        shape=op.output.shape,
+    )
+    mul_task._ir_inputs = [op.input, op.output]
+    mul_task._ir_outputs = [op.output]
+    return [upload, execute, mul_task]
+
+
+@register(GeluOp)
+def lower_gelu(op: GeluOp, ctx: LoweringContext):
+    from npu.backend.abstract import (
+        AbstractCpuTask,
+        AbstractElementwiseTask,
+        AbstractLutUploadTask,
+        AbstractLutExecuteTask,
+    )
+
+    if len(op.input.shape) == 3:
+        H, W, C = op.input.shape
+    elif len(op.input.shape) == 2:
+        M, N = op.input.shape
+        H, W, C = M, 1, N
+    else:
+        return [AbstractCpuTask(
+            op_name=op.name,
+            cpu_op='gelu',
+            op_params={},
+            input_shapes=[op.input.shape],
+            output_shapes=[op.output.shape],
+        )]
+
+    upload = AbstractLutUploadTask(
+        op_name=f"{op.name}_lut_upload",
+        activation='gelu',
+    )
+    execute = AbstractLutExecuteTask(
+        op_name=f"{op.name}_lut_exec",
+        C=C, H=H, W=W, activation='gelu',
     )
     mul_task = AbstractElementwiseTask(
         op_name=f"{op.name}_mul",

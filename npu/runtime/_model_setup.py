@@ -301,6 +301,8 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
 
         if wname in feature_weight_names:
             wdata_fp16 = wdata.astype(np.float16) if wdata.dtype != np.float16 else wdata
+            if wdata_fp16.ndim == 1:
+                wdata_fp16 = wdata_fp16.reshape(1, -1)
             M_fw, K_fw = wdata_fp16.shape
             K_al_fw = _align_up(K_fw, 16)
             Mp_fw = _pad_m(M_fw)

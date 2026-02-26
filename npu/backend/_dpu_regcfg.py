@@ -354,6 +354,20 @@ _EW_OP_TABLE = {
         'out_cvt_scale': 0x00010001,
         'rdma_5034': 0x40000008,
     },
+    'sub': {
+        'feature_mode_cfg': 0x000001E5,
+        'data_format': 0x48000002,
+        'ew_cfg': 0x008402C0,  # bits[18:17]=10 → SUB (A - B)
+        'out_cvt_scale': 0x00010001,
+        'rdma_5034': 0x40000008,
+    },
+    'max': {
+        'feature_mode_cfg': 0x000001E5,
+        'data_format': 0x48000002,
+        'ew_cfg': 0x108002C0,  # bits[18:17]=00 → MAX(A, B)
+        'out_cvt_scale': 0x00010001,
+        'rdma_5034': 0x40000008,
+    },
 }
 
 

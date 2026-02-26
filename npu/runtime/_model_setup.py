@@ -221,7 +221,23 @@ def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
     else:
         repeat_groups = list(submit_groups)
 
-    return submit_groups, repeat_groups, lut_indices
+    # Build cached single-submit group: all repeat tasks in one chain.
+    # When CPU cache is valid, we can submit ALL NPU tasks as one ioctl.
+    cached_single_group = None
+    if len(repeat_groups) > 1:
+        # Check: all groups must share the same core_mask and be contiguous.
+        masks = set(g[2] for g in repeat_groups)
+        starts = [(g[0], g[1]) for g in repeat_groups]
+        contiguous = all(
+            starts[i][0] + starts[i][1] == starts[i + 1][0]
+            for i in range(len(starts) - 1)
+        )
+        if len(masks) == 1 and contiguous:
+            first = repeat_groups[0][0]
+            total = sum(g[1] for g in repeat_groups)
+            cached_single_group = (first, total, masks.pop())
+
+    return submit_groups, repeat_groups, lut_indices, cached_single_group
 
 
 def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
@@ -511,6 +527,8 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
         for idx, pos in cpu_positions.items():
             _cpu_by_hwpos[pos].append(idx)
 
+        # Build raw segments (individual CPU tasks)
+        raw_segments = []
         for npu_idx, hw_pos in sorted(cpu_positions.items()):
             npu_groups = []
             while sg_idx < len(submit_groups):
@@ -523,8 +541,6 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
 
             if npu_groups:
                 # Sync from ALL CPU tasks at this hw_pos, not just the first.
-                # Multiple CPU tasks may read different NPU outputs produced
-                # by the same submit group (e.g. batched SDPA matmuls).
                 sync_from_regions = []
                 seen_sync = set()
                 for cpu_idx in _cpu_by_hwpos[hw_pos]:
@@ -533,14 +549,13 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                             sync_from_regions.append((tensor_offsets[h.name],
                                               tensor_sizes[h.name]))
                             seen_sync.add(h.name)
-                # Merge into a single range sync
                 if sync_from_regions:
                     lo = min(o for o, _ in sync_from_regions)
                     hi = max(o + s for o, s in sync_from_regions)
                     sync_from_range = (lo, hi - lo)
                 else:
                     sync_from_range = None
-                exec_segments.append(('npu', npu_groups, sync_from_range))
+                raw_segments.append(('npu', npu_groups, sync_from_range))
 
             cpu_task = cpu_tasks[npu_idx]
             inp_names = [h.name for h in cpu_task.inputs]
@@ -550,18 +565,43 @@ def build_exec_segments(plan, npu_graph, submit_groups, tensor_offsets,
                 if h.name in tensor_offsets:
                     sync_to_regions.append((tensor_offsets[h.name],
                                     tensor_sizes[h.name]))
-            # Merge into a single range sync
-            if sync_to_regions:
-                lo = min(o for o, _ in sync_to_regions)
-                hi = max(o + s for o, s in sync_to_regions)
-                sync_to_range = (lo, hi - lo)
-            else:
-                sync_to_range = None
-            exec_segments.append(('cpu', cpu_task, inp_names, out_names, sync_to_range))
+            raw_segments.append(('cpu', cpu_task, inp_names, out_names,
+                                 sync_to_regions))
 
         trailing_groups = submit_groups[sg_idx:]
         if trailing_groups:
-            exec_segments.append(('npu', trailing_groups, []))
+            raw_segments.append(('npu', trailing_groups, None))
+
+        # Group consecutive CPU segments into cpu_group with one batch sync
+        pending_cpu = []       # [(cpu_task, inp_names, out_names), ...]
+        pending_sync = []      # [(off, sz), ...]
+        for seg in raw_segments:
+            if seg[0] == 'cpu':
+                _, cpu_task, inp_names, out_names, sync_regions = seg
+                pending_cpu.append((cpu_task, inp_names, out_names))
+                pending_sync.extend(sync_regions)
+            else:
+                # Flush pending CPU group before NPU segment
+                if pending_cpu:
+                    if pending_sync:
+                        lo = min(o for o, _ in pending_sync)
+                        hi = max(o + s for o, s in pending_sync)
+                        group_sync = (lo, hi - lo)
+                    else:
+                        group_sync = None
+                    exec_segments.append(('cpu_group', pending_cpu, group_sync))
+                    pending_cpu = []
+                    pending_sync = []
+                exec_segments.append(seg)
+        # Flush final CPU group
+        if pending_cpu:
+            if pending_sync:
+                lo = min(o for o, _ in pending_sync)
+                hi = max(o + s for o, s in pending_sync)
+                group_sync = (lo, hi - lo)
+            else:
+                group_sync = None
+            exec_segments.append(('cpu_group', pending_cpu, group_sync))
 
         for idx, cpu_task in sorted(cpu_tasks.items()):
             inp_names = [h.name for h in cpu_task.inputs]

@@ -278,3 +278,45 @@ EXP_NEG_LE_TABLE = [min(0x7FFF, int(round(np.exp(-8.0 + (i / 512.0) * 8.0)
                                           * _EXP_NEG_SCALE))) for i in range(513)]
 EXP_NEG_LO_TABLE = [min(0x7FFF, int(round(np.exp((i / 512.0) * 8.0) * _EXP_NEG_SCALE)))
                     for i in range(513)]
+
+
+# ---------------------------------------------------------------------------
+# Reciprocal (1/x) LUT tables — for SDPA softmax normalization
+# ---------------------------------------------------------------------------
+# Domain [0, max_domain] where max_domain depends on S_k (max possible row sum).
+# The row sum of exp values after max subtraction is in [1, S_k] since at least
+# one value is exp(0) = 1.  Prescale = 16384 / max_domain maps input to LUT range.
+#
+# OUT_CVT shift=12 (same as exp): output = table_value / 4096.
+# Table scale = 4096 so output ≈ 1/x directly.
+#
+# Use build_reciprocal_tables(max_domain) to generate tables for a specific domain.
+_RECIP_LUT_SCALE = 4096
+
+def build_reciprocal_tables(max_domain):
+    """Build reciprocal LUT tables for a given positive domain.
+
+    Parameters
+    ----------
+    max_domain : float
+        Maximum expected input value. Typically S_k (KV sequence length).
+
+    Returns
+    -------
+    le_table : list of int
+        513 entries for negative domain (all zeros — reciprocal undefined).
+    lo_table : list of int
+        513 entries for positive domain: round(4096 / x) clamped to [0, 0x7FFF].
+    prescale : float
+        BN prescale = 16384 / max_domain.
+    """
+    prescale = 16384.0 / max_domain
+    lo_table = []
+    for i in range(513):
+        x = (i / 512.0) * max_domain
+        if x < 1e-6:
+            lo_table.append(0x7FFF)
+        else:
+            lo_table.append(min(int(round(_RECIP_LUT_SCALE / x)), 0x7FFF))
+    le_table = [0] * 513
+    return le_table, lo_table, prescale

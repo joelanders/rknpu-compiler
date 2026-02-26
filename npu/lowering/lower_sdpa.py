@@ -2,33 +2,33 @@
 """Lowering function for SDPA (Scaled Dot-Product Attention) NPU acceleration.
 
 Decomposes GroupQueryAttention into per-KV-head-group NPU matmuls + NPU exp()
-LUT + CPU post-normalization, enabling 1-submit SDPA via PC-chaining.
+LUT + NPU reciprocal LUT + EW MUL for full on-NPU softmax normalization.
 
-Tasks are emitted in **3 phases** so that all NPU compute is contiguous:
+Tasks are emitted in phases:
 
   Phase 0 (CPU): rotary embeddings (if present)
   Phase 1 (CPU): all slice_q + pack_k + pack_v for every KV head group
-  Phase 2 (NPU): per group: Q@K^T matmul → exp() LUT → attn@V matmul → row_sum matmul
-                  All PC-chained in ONE submit (4 × kv_num_heads tasks)
-  Phase 3 (CPU): per group: normalize(row_sums, unnorm_out) + gather_output
+  Phase 2a (NPU): LUT upload + per-group Q@K^T matmul
+  Phase 2b (CPU): per-group max-subtract for numerical stability
+  Phase 2c (NPU): per-group exp() LUT → attn@V matmul → row_sum matmul
+  Phase 2d (NPU): reciprocal LUT upload + per-group reciprocal(row_sums)
+                   + per-group EW MUL (unnorm_out * inv_sums → out)
+  Phase 3 (CPU): gather_output only
 
 Math (per KV head group g, rep = num_heads / kv_num_heads):
   Q_g = Q[:, g*rep*D : (g+1)*rep*D]  reshaped to [S*rep, D]
   K_g = K[:, g*D : (g+1)*D]          transposed to [D, S_k] (weight-packed)
   V_g = V[:, g*D : (g+1)*D]          shape [S_k, D] (weight-packed)
 
-  scores     = Q_g @ K_g^T              NPU matmul [S*rep, S_k]
-  exp_scores = exp(scores * scale)       NPU DPU LUT (combined upload+execute)
-  unnorm_out = exp_scores @ V_g          NPU matmul [S*rep, D]
-  row_sums   = exp_scores @ ones         NPU matmul [S*rep, 1]
-  out_g      = unnorm_out / row_sums     CPU post-normalization
+  scores       = Q_g @ K_g^T              NPU matmul [S*rep, S_k]
+  scores_shift = scores - max(scores)      CPU (numerical stability)
+  exp_scores   = exp(scores_shift)         NPU DPU LUT
+  unnorm_out   = exp_scores @ V_g          NPU matmul [S*rep, D]
+  row_sums     = exp_scores @ ones_DxD     NPU matmul [S*rep, D]
+  inv_sums     = reciprocal(row_sums)      NPU DPU LUT
+  out_g        = unnorm_out * inv_sums     NPU EW MUL [S*rep, D]
 
   Reshape [S*rep, D] → [S, rep*D], concat across groups → [S, H*D]
-
-Post-normalization insight:
-  softmax(x) @ V = exp(x) @ V / Σ(exp(x))
-  We compute exp(scores*scale) and exp(scores*scale) @ V entirely on NPU in
-  one submit, then normalize on CPU using the intermediate exp() values.
 """
 
 from __future__ import annotations
@@ -67,7 +67,8 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     """
     from npu.backend.abstract import (AbstractMatmulTask, AbstractCpuTask,
                                       AbstractLutUploadTask,
-                                      AbstractLutExecuteTask)
+                                      AbstractLutExecuteTask,
+                                      AbstractElementwiseTask)
     from .lower_norms import _make_matmul_tiles
 
     # --- Extract dimensions ---
@@ -107,7 +108,8 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     phase2a_npu = []        # NPU: LUT upload + all QK matmuls
     phase2b_cpu = []        # CPU: max-subtract scores for numerical stability
     phase2c_npu = []        # NPU: exp LUT + AV matmul + row_sum for all groups
-    phase3_post = []        # CPU: normalize + gather_output
+    phase2d_npu = []        # NPU: reciprocal LUT + EW MUL for normalize
+    phase3_post = []        # CPU: gather_output
 
     # Current Q and K references (may be replaced by rotary output tensors)
     q_ref = op.query
@@ -148,8 +150,10 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
         k_ref = k_rot_out
 
     # --- Shared ones weight for row-sum matmul (exp_scores @ ones → row_sums) ---
-    ones_t = Tensor(f"{pfx}_ones", (S_k, 1), "float16")
-    ctx.npu_graph.derived_weights[ones_t.name] = np.ones((S_k, 1), dtype=np.float16)
+    # Shape [S_k, D]: row_sums get D channels so reciprocal LUT + EW MUL
+    # can normalize on NPU without needing broadcast (which doesn't work).
+    ones_t = Tensor(f"{pfx}_ones", (S_k, D), "float16")
+    ctx.npu_graph.derived_weights[ones_t.name] = np.ones((S_k, D), dtype=np.float16)
 
     # --- Exp LUT upload (once, at start of Phase 2a) ---
     t_lut_upload = AbstractLutUploadTask(
@@ -258,28 +262,74 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             [exp_scores_g, v_packed_g], [unnorm_out_g]))
         unnorm_out_g_list.append(unnorm_out_g)
 
-        # exp_scores @ ones → row_sums [S*rep, 1] (avoids syncing large exp_scores)
-        row_sums_g = Tensor(f"{pfx}_rowsum{g_sfx}", (S * rep, 1), "float16")
+        # exp_scores @ ones → row_sums [S*rep, D] (D channels for NPU normalize)
+        row_sums_g = Tensor(f"{pfx}_rowsum{g_sfx}", (S * rep, D), "float16")
         phase2c_npu.extend(_make_matmul_tiles(
-            f"{pfx}_rowsum{g_sfx}", S * rep, S_k, 1,
+            f"{pfx}_rowsum{g_sfx}", S * rep, S_k, D,
             [exp_scores_g, ones_t], [row_sums_g]))
         row_sums_g_list.append(row_sums_g)
 
-    # === Phase 3: CPU normalize + gather ===
+    # === Phase 2d: NPU normalize via reciprocal LUT + EW MUL ===
+    # Upload reciprocal LUT once (max_domain = S_k since row_sums ∈ (0, S_k])
+    t_recip_upload = AbstractLutUploadTask(
+        op_name=f"{pfx}_recip_lut_upload", activation='reciprocal')
+    t_recip_upload.max_domain = float(S_k)
+    phase2d_npu.append(t_recip_upload)
+
+    # First: all reciprocal LUT executes (batched for fewer submit groups)
+    inv_sums_g_list = []
     for g in range(kv_num_heads):
         g_sfx = f"_g{g}"
-
-        out_g = Tensor(f"{pfx}_out{g_sfx}", (S * rep, D), "float16")
-        t_normalize = AbstractCpuTask(
-            op_name=f"{pfx}_normalize{g_sfx}",
-            cpu_op='sdpa_normalize',
-            op_params={},
-            input_shapes=[(S * rep, 1), (S * rep, D)],
-            output_shapes=[(S * rep, D)],
+        inv_sums_g = Tensor(f"{pfx}_inv_sums{g_sfx}", (S * rep, D), "float16")
+        t_recip = AbstractLutExecuteTask(
+            op_name=f"{pfx}_recip_lut_exec{g_sfx}",
+            C=D, H=S * rep, W=1, activation='reciprocal',
         )
-        t_normalize._ir_inputs = [row_sums_g_list[g], unnorm_out_g_list[g]]
-        t_normalize._ir_outputs = [out_g]
-        phase3_post.append(t_normalize)
+        t_recip.max_domain = float(S_k)
+        t_recip._ir_inputs = [row_sums_g_list[g]]
+        t_recip._ir_outputs = [inv_sums_g]
+        phase2d_npu.append(t_recip)
+        inv_sums_g_list.append(inv_sums_g)
+
+    # One Newton step on the LUT reciprocal: r <- r * (2 - s * r).  The
+    # reciprocal LUT alone is off by up to ~13% for row sums near 1 (its
+    # entries are spread over the whole domain), and that error scales the
+    # attention output directly; one step squares the relative error.
+    two_t = Tensor(f"{pfx}_two", (S * rep, D), "float16")
+    ctx.npu_graph.derived_weights[two_t.name] = {
+        'data': np.full((S * rep, D), 2.0, dtype=np.float16),
+        'feature_layout': True,
+    }
+    for g in range(kv_num_heads):
+        g_sfx = f"_g{g}"
+        sr = Tensor(f"{pfx}_nr_sr{g_sfx}", (S * rep, D), "float16")
+        corr = Tensor(f"{pfx}_nr_corr{g_sfx}", (S * rep, D), "float16")
+        refined = Tensor(f"{pfx}_inv_refined{g_sfx}", (S * rep, D), "float16")
+        for name, op_type, ins, out in (
+                ('nr_mul1', 'mul', [row_sums_g_list[g], inv_sums_g_list[g]], sr),
+                ('nr_sub', 'sub', [two_t, sr], corr),
+                ('nr_mul2', 'mul', [inv_sums_g_list[g], corr], refined)):
+            t = AbstractElementwiseTask(op_name=f"{pfx}_{name}{g_sfx}",
+                                        op_type=op_type, n_inputs=2,
+                                        shape=(S * rep, D))
+            t._ir_inputs = ins
+            t._ir_outputs = [out]
+            phase2d_npu.append(t)
+        inv_sums_g_list[g] = refined
+
+    # Then: all EW MULs (can be PC-chained in one submit group)
+    for g in range(kv_num_heads):
+        g_sfx = f"_g{g}"
+        out_g = Tensor(f"{pfx}_out{g_sfx}", (S * rep, D), "float16")
+        t_mul = AbstractElementwiseTask(
+            op_name=f"{pfx}_ew_mul{g_sfx}",
+            op_type='mul',
+            n_inputs=2,
+            shape=(S * rep, D),
+        )
+        t_mul._ir_inputs = [unnorm_out_g_list[g], inv_sums_g_list[g]]
+        t_mul._ir_outputs = [out_g]
+        phase2d_npu.append(t_mul)
         out_g_tensors.append(out_g)
 
     # Gather all group outputs → [S, H*D]
@@ -302,15 +352,17 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     t_gather._ir_outputs = [op.output]
     phase3_post.append(t_gather)
 
-    # Concatenate phases: CPU → NPU → CPU → NPU → CPU
+    # Concatenate phases: CPU → NPU → CPU → NPU → NPU → CPU
     # Phase 2a (NPU): LUT upload + QK matmuls
     # Phase 2b (CPU): max-subtract for numerical stability
     # Phase 2c (NPU): exp LUT + AV matmul + row_sum
+    # Phase 2d (NPU): reciprocal LUT + EW MUL normalize
     tasks = (phase0_rotary
              + phase1_prep
              + phase2a_npu
              + phase2b_cpu
              + phase2c_npu
+             + phase2d_npu
              + phase3_post)
 
     return tasks

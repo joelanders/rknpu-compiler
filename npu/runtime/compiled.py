@@ -44,6 +44,31 @@ from ._model_setup import (
 BASE = 0xDEAD0000  # Allocator base address (must not collide with HW config values like 0x108202C0)
 
 
+def _patch_pc_for_task(task, task_ops, n_cmds, next_dma, next_n_cmds):
+    """Patch PC chain tail for a single task (any type)."""
+    from ..backend.pc_chaining import (patch_pc_chain, patch_pc_chain_mode6,
+                                      patch_pc_chain_task1, patch_pc_chain_ppu,
+                                      patch_pc_chain_ew,
+                                      patch_pc_chain_combined_lut)
+    from ..backend.regcmd_gen import _REGCMD_COUNT_TASK1
+    from ..hardware import (TASK_ENABLE_MASK_MODE6, TASK_PPU_ENABLE_MASK,
+                            TASK_EW_ENABLE_MASK, REGCMD_COUNT_COMBINED_LUT)
+    if task.enable_mask == TASK_PPU_ENABLE_MASK:
+        patch_pc_chain_ppu(task_ops, next_dma, next_n_cmds)
+    elif task.enable_mask == TASK_EW_ENABLE_MASK:
+        if n_cmds == REGCMD_COUNT_COMBINED_LUT:
+            patch_pc_chain_combined_lut(task_ops, next_dma, next_n_cmds)
+        else:
+            patch_pc_chain_ew(task_ops, next_dma, next_n_cmds)
+    elif task.enable_mask == TASK_ENABLE_MASK_MODE6:
+        if n_cmds == _REGCMD_COUNT_TASK1:
+            patch_pc_chain_task1(task_ops, next_dma, next_n_cmds)
+        else:
+            patch_pc_chain_mode6(task_ops, next_dma, next_n_cmds)
+    else:
+        patch_pc_chain(task_ops, next_dma, next_n_cmds)
+
+
 class CompiledModel:
     """Pre-compiled NPU model with persistent device buffers.
 
@@ -289,7 +314,8 @@ class CompiledModel:
         # ------------------------------------------------------------------
         # 6. PC-chain consecutive tasks and build submit groups
         # ------------------------------------------------------------------
-        self._submit_groups, self._submit_groups_repeat, self._lut_indices = \
+        (self._submit_groups, self._submit_groups_repeat, self._lut_indices,
+         self._cached_single_group) = \
             build_submit_groups(plan, num_tasks, self.core_mask, regcmd_array,
                                 self.regcmd_buf.dma_addr,
                                 self._lut_task_regcmd_addrs, self._trace_log)
@@ -331,6 +357,78 @@ class CompiledModel:
 
         self.device.sync_to_device(self.task_buf)
         self._num_tasks = num_tasks
+
+        # ------------------------------------------------------------------
+        # 7b. Build combined regcmd buffer for cached single-submit
+        # ------------------------------------------------------------------
+        # When CPU cache is valid (repeated execute() with same inputs),
+        # all DMA buffer contents are unchanged.  Instead of submitting 18+
+        # individual groups, combine all repeat-run regcmds into one DMA
+        # buffer with full PC chaining and submit as 1 ioctl.
+        self._cached_task_buf = None
+        if self._cached_single_group is not None:
+            cs, cc, cmask = self._cached_single_group
+            # Collect regcmd data for repeat tasks
+            offsets_in_combined = []
+            total_regcmd_bytes = 0
+            for i in range(cs, cs + cc):
+                n_cmds = len(plan.tasks[i].regcmds)
+                offsets_in_combined.append(total_regcmd_bytes)
+                total_regcmd_bytes += n_cmds * 8
+
+            # Allocate combined buffer
+            self._cached_regcmd_buf = self.device.alloc(
+                total_regcmd_bytes, core_mask=self.core_mask)
+            combined = self._cached_regcmd_buf.as_np(np.uint64,
+                count=total_regcmd_bytes // 8)
+
+            # Copy regcmds from separate buffers into combined
+            pos = 0
+            for i in range(cs, cs + cc):
+                n_cmds = len(plan.tasks[i].regcmds)
+                src = self._lut_regcmd_bufs[i].as_np(np.uint64, count=n_cmds)
+                combined[pos:pos + n_cmds] = src
+                pos += n_cmds
+
+            # Apply PC chaining within the combined buffer
+            combined_dma = self._cached_regcmd_buf.dma_addr
+            pos = 0
+            for i in range(cs, cs + cc - 1):
+                n_cmds_i = len(plan.tasks[i].regcmds)
+                n_cmds_next = len(plan.tasks[i + 1].regcmds)
+                next_offset = offsets_in_combined[i - cs + 1]
+                next_dma = combined_dma + next_offset
+
+                task_ops = combined[pos:pos + n_cmds_i]
+                task = plan.tasks[i]
+                _patch_pc_for_task(task, task_ops, n_cmds_i, next_dma, n_cmds_next)
+                pos += n_cmds_i
+
+            self.device.sync_to_device(self._cached_regcmd_buf)
+
+            # Build a single-entry task buffer for the combined submit.
+            # The task entry describes the FIRST task in the chain;
+            # the hardware follows PC links for subsequent tasks.
+            self._cached_task_buf = self.device.alloc(
+                task_struct_size, core_mask=self.core_mask,
+                flags=MEM_TASK)
+            cts = RknpuTask()
+            cts.flags = 0
+            cts.op_idx = 0
+            first_task = plan.tasks[cs]
+            cts.enable_mask = first_task.enable_mask
+            cts.int_mask = first_task.int_mask
+            cts.int_clear = first_task.int_clear
+            cts.int_status = 0
+            # regcfg_amount = first task's regcmd count minus PC tail (4 entries)
+            cts.regcfg_amount = len(first_task.regcmds) - 4
+            cts.regcmd_addr = combined_dma
+            self._cached_task_buf.write_bytes(bytes(cts), offset=0)
+            self.device.sync_to_device(self._cached_task_buf)
+            self._cached_core_mask = cmask
+            self._trace_log('CACHE', f"built cached single-submit: "
+                            f"{cc} tasks, {total_regcmd_bytes}B regcmds, "
+                            f"dma@0x{combined_dma:x}")
 
         # ------------------------------------------------------------------
         # 8. Pack weights into tensor buffer
@@ -380,6 +478,70 @@ class CompiledModel:
         # Caching flags for split API (write_input / execute)
         self._cpu_cache_valid = False   # True when CPU task results are still valid
         self._inputs_synced = False     # True when write_input() already synced inputs
+
+        # ------------------------------------------------------------------
+        # 10b. SDPA Phase 1 preprocessing: move slice_q/pack_kv to write_input()
+        # ------------------------------------------------------------------
+        # Phase 1 CPU tasks (slice_q, pack_kv) only read from model inputs
+        # (Q, K, V) and can be pre-computed in write_input() instead of
+        # waiting until execute().  This eliminates ~10ms of CPU work from
+        # the execute() hot path for SDPA models.
+        self._sdpa_preprocess = {}    # input_name → [(cpu_task, out_names)]
+        self._sdpa_phase1_sync = {}   # input_name → (offset, size) sync range
+        self._sdpa_phase1_seg_idx = None
+        self._sdpa_phase1_inputs_done = set()
+        self._sdpa_phase1_ready = False
+        self._exec_segments_no_phase1 = self._exec_segments
+
+        if self._has_cpu_tasks:
+            for seg_idx, seg in enumerate(self._exec_segments):
+                if seg[0] != 'cpu_group':
+                    continue
+                _, task_list, sync_to = seg
+                if not task_list:
+                    continue
+                all_phase1 = all(
+                    ct.cpu_op in ('sdpa_slice_q', 'sdpa_pack_kv')
+                    for ct, _, _ in task_list
+                )
+                if not all_phase1:
+                    continue
+
+                # Found Phase 1 cpu_group — build preprocess map
+                self._sdpa_phase1_seg_idx = seg_idx
+                for cpu_task, inp_names, out_names in task_list:
+                    input_name = inp_names[0]
+                    if input_name not in self._sdpa_preprocess:
+                        self._sdpa_preprocess[input_name] = []
+                    self._sdpa_preprocess[input_name].append(
+                        (cpu_task, out_names)
+                    )
+
+                # Pre-compute sync ranges per input
+                for input_name, tasks in self._sdpa_preprocess.items():
+                    regions = []
+                    for cpu_task_i, out_names_i in tasks:
+                        for out_name in out_names_i:
+                            if out_name in self.tensor_offsets:
+                                regions.append((
+                                    self.tensor_offsets[out_name],
+                                    self.tensor_sizes[out_name],
+                                ))
+                    if regions:
+                        lo = min(o for o, _ in regions)
+                        hi = max(o + s for o, s in regions)
+                        self._sdpa_phase1_sync[input_name] = (lo, hi - lo)
+
+                # Build segment list without Phase 1
+                self._exec_segments_no_phase1 = [
+                    s for i, s in enumerate(self._exec_segments)
+                    if i != self._sdpa_phase1_seg_idx
+                ]
+
+                self._trace_log('SDPA', f"Phase 1 preprocess: "
+                                f"{len(task_list)} tasks for "
+                                f"{list(self._sdpa_preprocess.keys())}")
+                break  # only handle first Phase 1 group
 
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
@@ -520,25 +682,20 @@ class CompiledModel:
                             task_start=g_start,
                         )
                         total_hw_ns += hw_ns or 0
-                    # Sync NPU outputs needed by next CPU task (range-based)
+                    # Sync NPU outputs needed by next CPU group (range-based)
                     if self._mem_cacheable and sync_from:
                         off, sz = sync_from
                         self.device.sync_from_device(self.mem, offset=off, size=sz)
 
-                elif seg[0] == 'cpu':
-                    _, cpu_task, inp_names, out_names, sync_to = seg
-                    self._trace_log('SEG_CPU', f"cpu_op={cpu_task.cpu_op}")
+                elif seg[0] == 'cpu_group':
+                    _, task_list, sync_to = seg
+                    for cpu_task, inp_names, out_names in task_list:
+                        self._trace_log('SEG_CPU', f"cpu_op={cpu_task.cpu_op}")
+                        cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
+                        cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
+                        self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
 
-                    # Gather CPU inputs from DMA buffer
-                    cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
-
-                    # Execute CPU op
-                    cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
-
-                    # Scatter results back to DMA buffer and/or outputs dict
-                    self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
-
-                    # Sync CPU outputs to device for downstream NPU tasks (range-based)
+                    # ONE sync for all CPU outputs in this phase
                     if self._mem_cacheable and sync_to:
                         off, sz = sync_to
                         self.device.sync_to_device(self.mem, offset=off, size=sz)
@@ -618,8 +775,37 @@ class CompiledModel:
                     self.device.sync_to_device(self.mem, offset=off, size=sz)
                     break
 
+        # Reset Phase 1 tracking on first write since last execute
+        if self._cpu_cache_valid and self._sdpa_preprocess:
+            self._sdpa_phase1_inputs_done = set()
+            self._sdpa_phase1_ready = False
+
         self._cpu_cache_valid = False   # inputs changed, must re-run CPU tasks
         self._inputs_synced = True      # we just synced this input to device
+
+        # SDPA Phase 1 preprocessing: run slice_q / pack_kv at write_input
+        # time instead of execute() time.  The CPU ops read directly from
+        # the numpy input, bypassing the DMA round-trip.
+        if name in self._sdpa_preprocess:
+            data_f32 = data.astype(np.float32, copy=False)
+            if data_f32.ndim == 3:
+                data_f32 = data_f32.reshape(data_f32.shape[-2],
+                                            data_f32.shape[-1])
+            dummy_outputs = {}
+            for cpu_task, out_names in self._sdpa_preprocess[name]:
+                cpu_results = CPU_OPS[cpu_task.cpu_op](
+                    [data_f32], cpu_task.op_params)
+                self._scatter_cpu_outputs(
+                    cpu_task, out_names, cpu_results, dummy_outputs)
+
+            # Sync Phase 1 output regions to device
+            if self._mem_cacheable and name in self._sdpa_phase1_sync:
+                off, sz = self._sdpa_phase1_sync[name]
+                self.device.sync_to_device(self.mem, offset=off, size=sz)
+
+            self._sdpa_phase1_inputs_done.add(name)
+            if self._sdpa_phase1_inputs_done >= set(self._sdpa_preprocess.keys()):
+                self._sdpa_phase1_ready = True
 
     def execute(self):
         """Run NPU inference without scatter/gather.
@@ -653,31 +839,45 @@ class CompiledModel:
                     num_tasks=g_count, task_start=g_start)
                 total_hw_ns += hw_ns or 0
         else:
-            outputs = {}
             cache_hit = self._cpu_cache_valid
-            for seg in self._exec_segments:
-                if seg[0] == 'npu':
-                    _, seg_groups, sync_from = seg
-                    for g_start, g_count, g_mask in seg_groups:
-                        hw_ns = self.device.submit(
-                            self.task_buf, core_mask=g_mask,
-                            num_tasks=g_count, task_start=g_start)
-                        total_hw_ns += hw_ns or 0
-                    # Sync NPU outputs needed by CPU tasks — skip if cached
-                    if self._mem_cacheable and sync_from and not cache_hit:
-                        off, sz = sync_from
-                        self.device.sync_from_device(self.mem, offset=off, size=sz)
-                elif seg[0] == 'cpu':
-                    if cache_hit:
-                        continue  # DMA buffer still has valid CPU results
-                    _, cpu_task, inp_names, out_names, sync_to = seg
-                    cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
-                    cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
-                    self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
-                    if self._mem_cacheable and sync_to:
-                        off, sz = sync_to
-                        self.device.sync_to_device(self.mem, offset=off, size=sz)
-            self._cpu_cache_valid = True
+            if cache_hit and self._cached_task_buf is not None:
+                # Fast path: all DMA buffer contents are valid from previous
+                # run.  Submit ALL NPU tasks as one PC-chained ioctl
+                # using the combined regcmd buffer.
+                hw_ns = self.device.submit(
+                    self._cached_task_buf, core_mask=self._cached_core_mask,
+                    num_tasks=1, task_start=0)
+                total_hw_ns += hw_ns or 0
+            else:
+                # Use Phase 1-stripped segments when write_input() already
+                # ran slice_q / pack_kv for all SDPA inputs.
+                segments = (self._exec_segments_no_phase1
+                            if self._sdpa_phase1_ready
+                            else self._exec_segments)
+                outputs = {}
+                for seg in segments:
+                    if seg[0] == 'npu':
+                        _, seg_groups, sync_from = seg
+                        for g_start, g_count, g_mask in seg_groups:
+                            hw_ns = self.device.submit(
+                                self.task_buf, core_mask=g_mask,
+                                num_tasks=g_count, task_start=g_start)
+                            total_hw_ns += hw_ns or 0
+                        # Sync NPU outputs needed by CPU tasks
+                        if self._mem_cacheable and sync_from:
+                            off, sz = sync_from
+                            self.device.sync_from_device(self.mem, offset=off, size=sz)
+                    elif seg[0] == 'cpu_group':
+                        _, task_list, sync_to = seg
+                        for cpu_task, inp_names, out_names in task_list:
+                            cpu_inputs = self._gather_cpu_inputs(cpu_task, inp_names, outputs)
+                            cpu_results = CPU_OPS[cpu_task.cpu_op](cpu_inputs, cpu_task.op_params)
+                            self._scatter_cpu_outputs(cpu_task, out_names, cpu_results, outputs)
+                        # ONE sync for all CPU outputs in this phase
+                        if self._mem_cacheable and sync_to:
+                            off, sz = sync_to
+                            self.device.sync_to_device(self.mem, offset=off, size=sz)
+                self._cpu_cache_valid = True
 
         # Sync output regions from device (single range-based sync)
         if self._mem_cacheable and self._output_sync_range:
@@ -772,13 +972,20 @@ class CompiledModel:
                 raw = self._tensor_np(name, np.float16)
                 outputs[name] = raw[:total].reshape(shape)
 
-    def _gather_cpu_inputs(self, cpu_task, inp_names, outputs):
-        """Gather inputs for a CPU task from DMA buffer or outputs dict."""
+    def _gather_cpu_inputs(self, cpu_task, inp_names, outputs, dma_cache=None):
+        """Gather inputs for a CPU task from DMA buffer or outputs dict.
+
+        *dma_cache* is an optional dict for caching DMA buffer reads within
+        a CPU group — avoids re-reading the same tensor (e.g. K read by 8
+        pack_k tasks).
+        """
         cpu_inputs = []
         for i, inp_name in enumerate(inp_names):
             if inp_name in outputs:
                 # Input was already gathered as a graph output or CPU output
                 cpu_inputs.append(outputs[inp_name].astype(np.float32))
+            elif dma_cache is not None and inp_name in dma_cache:
+                cpu_inputs.append(dma_cache[inp_name])
             elif inp_name in self.tensor_offsets:
                 # Read from DMA buffer — try to gather from NPU layout
                 shape = cpu_task.input_shapes[i] if i < len(cpu_task.input_shapes) else None
@@ -801,13 +1008,18 @@ class CompiledModel:
                             arr = gather_feature(out_data, M, N, N_al, Mp, C2)
                     else:
                         arr = npu_data.astype(np.float32)
+                    if dma_cache is not None:
+                        dma_cache[inp_name] = arr
                     cpu_inputs.append(arr)
                 elif shape is not None:
                     total_elems = 1
                     for d in shape:
                         total_elems *= d
                     raw = self._tensor_np(inp_name, np.float16)[:total_elems]
-                    cpu_inputs.append(raw.reshape(shape).astype(np.float32))
+                    arr = raw.reshape(shape).astype(np.float32)
+                    if dma_cache is not None:
+                        dma_cache[inp_name] = arr
+                    cpu_inputs.append(arr)
                 else:
                     raw = self._tensor_np(inp_name, np.float16)
                     cpu_inputs.append(raw.astype(np.float32))
@@ -1033,6 +1245,9 @@ class CompiledModel:
         for buf in self._lut_regcmd_bufs:
             self.device.free(buf)
         self.device.free(self.task_buf)
+        if self._cached_task_buf is not None:
+            self.device.free(self._cached_task_buf)
+            self.device.free(self._cached_regcmd_buf)
         n_bufs = 3 + len(self._lut_regcmd_bufs)
         if self._owns_device:
             self.device.close()

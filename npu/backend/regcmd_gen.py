@@ -454,6 +454,12 @@ def _gen_lut_execute(ops, cube_w, cube_h, cube_c,
 # =============================================================================
 
 from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask, AbstractMaxPoolTask
+
+def _reciprocal_bn_mul_cfg(max_domain):
+    """Compute BN_MUL_CFG for reciprocal LUT with given domain."""
+    prescale = 16384.0 / max_domain
+    prescale_fp16 = int(np.array([prescale], dtype=np.float16).view(np.uint16)[0])
+    return prescale_fp16 << 16
 from .lut_tables import EXP_NEG_LUT_SHIFT as _EXP_NEG_SHIFT
 
 _LUT_EXECUTE_PARAMS = {
@@ -470,6 +476,11 @@ _LUT_EXECUTE_PARAMS = {
                     out_cvt_shift=_EXP_NEG_SHIFT << 12,  # table scale 2^15
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
+    # Reciprocal: default for max_domain=64; override bn_mul_cfg for other domains
+    'reciprocal': dict(bn_mul_cfg=0x5C000000, ew_cfg=0x300,  # prescale=256 (domain 64)
+                       out_cvt_shift=0x0000C000,  # shift=12 (scale=4096)
+                       lut_le_slope_scale=0, lut_le_slope_shift=0,
+                       lut_lo_slope_scale=0, lut_lo_slope_shift=0),
 }
 
 
@@ -731,8 +742,8 @@ class RegCmdGenerator:
 
         # Map op_type to EW operation
         op_type = task.op_type.lower()
-        if op_type not in ('add', 'mul'):
-            raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'Add' or 'Mul'")
+        if op_type not in ('add', 'mul', 'sub'):
+            raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'add', 'mul' or 'sub'")
 
         # Broadcast mode: set EW_SURF_STRIDE=0 so source B channel group 0
         # is repeated for every output channel group.
@@ -800,10 +811,17 @@ class RegCmdGenerator:
         elif activation == 'exp_neg':
             from .lut_tables import EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
             le_table, lo_table = EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
+        elif activation == 'reciprocal':
+            from .lut_tables import build_reciprocal_tables
+            max_domain = getattr(task, 'max_domain', 64.0)
+            le_table, lo_table, _ = build_reciprocal_tables(max_domain)
         else:
             raise ValueError(f"Unsupported softmax activation: {activation}")
 
-        params = _LUT_EXECUTE_PARAMS[activation]
+        params = dict(_LUT_EXECUTE_PARAMS[activation])
+        if activation == 'reciprocal':
+            max_domain = getattr(task, 'max_domain', 64.0)
+            params['bn_mul_cfg'] = _reciprocal_bn_mul_cfg(max_domain)
 
         # Derive cube dimensions from task shape
         C = task.shape[-1]
@@ -1047,6 +1065,10 @@ class RegCmdGenerator:
         elif activation == 'exp_neg':
             from .lut_tables import EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
             le_table, lo_table = EXP_NEG_LE_TABLE, EXP_NEG_LO_TABLE
+        elif activation == 'reciprocal':
+            from .lut_tables import build_reciprocal_tables
+            max_domain = getattr(abstract_task, 'max_domain', 64.0)
+            le_table, lo_table, _ = build_reciprocal_tables(max_domain)
         else:
             raise ValueError(f"Unknown LUT activation: {activation}")
 
@@ -1183,7 +1205,12 @@ class RegCmdGenerator:
         input_handle, output_handle : TensorHandle
         """
         activation = abstract_task.activation
-        params = _LUT_EXECUTE_PARAMS[activation]
+        params = dict(_LUT_EXECUTE_PARAMS[activation])
+
+        # Reciprocal: compute bn_mul_cfg from max_domain
+        if activation == 'reciprocal':
+            max_domain = getattr(abstract_task, 'max_domain', 64.0)
+            params['bn_mul_cfg'] = _reciprocal_bn_mul_cfg(max_domain)
 
         C = abstract_task.C
         H = abstract_task.H

@@ -27,10 +27,14 @@ from .scatter_gather import (scatter_conv2d_feature, scatter_conv2d_residual,
 # NEON-accelerated scatter/gather (preferred) with pure-Python fallback
 try:
     from .npu_transpose import (scatter_feature_neon, gather_conv_output_neon,
-                                scatter_feature_int8_neon)
+                                scatter_feature_int8_neon,
+                                sdpa_pack_k_all_neon, sdpa_pack_v_all_neon,
+                                sdpa_slice_q_all_neon)
     _HAS_NEON = True
+    _HAS_SDPA_NEON = True
 except (ImportError, OSError):
     _HAS_NEON = False
+    _HAS_SDPA_NEON = False
 from .cpu_ops import CPU_OPS
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
@@ -543,10 +547,93 @@ class CompiledModel:
                                 f"{list(self._sdpa_preprocess.keys())}")
                 break  # only handle first Phase 1 group
 
+        # Build fused NEON SDPA metadata (one C call per input instead of
+        # N Python CPU ops + N scatter calls)
+        self._sdpa_fused = {}
+        if _HAS_SDPA_NEON and self._sdpa_preprocess:
+            self._build_sdpa_fused_meta()
+
         self._trace_log('READY', f"{num_tasks} tasks, {len(self.tensor_offsets)} tensors, "
                         f"{len(self._activation_names)} activations, "
                         f"{len(self._output_names)} outputs"
                         f"{', ' + str(len(self._cpu_tasks)) + ' CPU' if self._has_cpu_tasks else ''}")
+
+    def _build_sdpa_fused_meta(self):
+        """Build metadata for fused C/NEON SDPA Phase 1 packing.
+
+        Instead of running N Python CPU ops + N scatter calls per input,
+        a single C function packs all groups directly into the DMA buffer.
+        """
+        for input_name, tasks in self._sdpa_preprocess.items():
+            if not tasks:
+                continue
+            first_op = tasks[0][0].cpu_op
+            first_params = tasks[0][0].op_params
+
+            if first_op == 'sdpa_pack_kv':
+                D = first_params['D']
+                kv_num_heads = first_params.get('kv_num_heads', len(tasks))
+                is_transpose = first_params.get('is_transpose', False)
+
+                # Collect byte offsets for each group's output tensor
+                dst_offsets = []
+                for cpu_task, out_names in tasks:
+                    out_name = out_names[0]
+                    dst_offsets.append(self.tensor_offsets[out_name])
+
+                if is_transpose:
+                    # K: weight shape [D, S_k], K_al=align_up(D,32), N_al=align_up(S_k,16)
+                    S_k = first_params['N_wp']
+                    scale = float(first_params.get('scale', 1.0))
+                    K_al = _align_up(D, 32)
+                    N_al = _align_up(S_k, 16)
+                    self._sdpa_fused[input_name] = {
+                        'type': 'pack_k',
+                        'S_k': S_k, 'D': D,
+                        'kv_num_heads': kv_num_heads,
+                        'scale': scale,
+                        'K_al': K_al, 'N_al': N_al,
+                        'dst_offsets': dst_offsets,
+                    }
+                else:
+                    # V: weight shape [S_k, D], K_al=align_up(S_k,32), N_al=align_up(D,16)
+                    S_k = first_params['K_wp']
+                    K_al = _align_up(S_k, 32)
+                    N_al = _align_up(D, 16)
+                    self._sdpa_fused[input_name] = {
+                        'type': 'pack_v',
+                        'S_k': S_k, 'D': D,
+                        'kv_num_heads': kv_num_heads,
+                        'K_al': K_al, 'N_al': N_al,
+                        'dst_offsets': dst_offsets,
+                    }
+
+            elif first_op == 'sdpa_slice_q':
+                D = first_params['D']
+                S = first_params['S']
+                num_heads = first_params['num_heads']
+                rep = first_params['rep']
+                kv_num_heads = len(tasks)
+                G = _align_up(D, 8) // 8
+                Mp = _pad_m(S * rep)
+
+                dst_offsets = []
+                for cpu_task, out_names in tasks:
+                    out_name = out_names[0]
+                    dst_offsets.append(self.tensor_offsets[out_name])
+
+                self._sdpa_fused[input_name] = {
+                    'type': 'slice_q',
+                    'S': S, 'D': D,
+                    'num_heads': num_heads,
+                    'kv_num_heads': kv_num_heads,
+                    'rep': rep,
+                    'G': G, 'Mp': Mp,
+                    'dst_offsets': dst_offsets,
+                }
+
+        if self._sdpa_fused:
+            self._trace_log('SDPA', f"Fused NEON: {list(self._sdpa_fused.keys())}")
 
     # ------------------------------------------------------------------
     # Per-inference call
@@ -783,20 +870,45 @@ class CompiledModel:
         self._cpu_cache_valid = False   # inputs changed, must re-run CPU tasks
         self._inputs_synced = True      # we just synced this input to device
 
-        # SDPA Phase 1 preprocessing: run slice_q / pack_kv at write_input
-        # time instead of execute() time.  The CPU ops read directly from
-        # the numpy input, bypassing the DMA round-trip.
+        # SDPA Phase 1 preprocessing: pack K/V weights and scatter Q
+        # directly into the DMA buffer using fused C/NEON functions.
         if name in self._sdpa_preprocess:
-            data_f32 = data.astype(np.float32, copy=False)
-            if data_f32.ndim == 3:
-                data_f32 = data_f32.reshape(data_f32.shape[-2],
-                                            data_f32.shape[-1])
-            dummy_outputs = {}
-            for cpu_task, out_names in self._sdpa_preprocess[name]:
-                cpu_results = CPU_OPS[cpu_task.cpu_op](
-                    [data_f32], cpu_task.op_params)
-                self._scatter_cpu_outputs(
-                    cpu_task, out_names, cpu_results, dummy_outputs)
+            fmeta = self._sdpa_fused.get(name) if self._sdpa_fused else None
+            if fmeta is not None:
+                # Fast path: single C call packs all groups directly into DMA
+                data_fp16 = data if data.dtype == np.float16 else data.astype(np.float16)
+                if data_fp16.ndim == 3:
+                    data_fp16 = data_fp16.reshape(data_fp16.shape[-2],
+                                                  data_fp16.shape[-1])
+                ftype = fmeta['type']
+                if ftype == 'pack_k':
+                    sdpa_pack_k_all_neon(
+                        data_fp16, self.mem._mmap, fmeta['dst_offsets'],
+                        fmeta['S_k'], fmeta['D'], fmeta['kv_num_heads'],
+                        fmeta['scale'], fmeta['K_al'], fmeta['N_al'])
+                elif ftype == 'pack_v':
+                    sdpa_pack_v_all_neon(
+                        data_fp16, self.mem._mmap, fmeta['dst_offsets'],
+                        fmeta['S_k'], fmeta['D'], fmeta['kv_num_heads'],
+                        fmeta['K_al'], fmeta['N_al'])
+                elif ftype == 'slice_q':
+                    sdpa_slice_q_all_neon(
+                        data_fp16, self.mem._mmap, fmeta['dst_offsets'],
+                        fmeta['S'], fmeta['D'], fmeta['num_heads'],
+                        fmeta['kv_num_heads'], fmeta['rep'],
+                        fmeta['G'], fmeta['Mp'])
+            else:
+                # Fallback: Python CPU ops + scatter
+                data_f32 = data.astype(np.float32, copy=False)
+                if data_f32.ndim == 3:
+                    data_f32 = data_f32.reshape(data_f32.shape[-2],
+                                                data_f32.shape[-1])
+                dummy_outputs = {}
+                for cpu_task, out_names in self._sdpa_preprocess[name]:
+                    cpu_results = CPU_OPS[cpu_task.cpu_op](
+                        [data_f32], cpu_task.op_params)
+                    self._scatter_cpu_outputs(
+                        cpu_task, out_names, cpu_results, dummy_outputs)
 
             # Sync Phase 1 output regions to device
             if self._mem_cacheable and name in self._sdpa_phase1_sync:

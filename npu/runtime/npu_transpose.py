@@ -43,6 +43,27 @@ _lib.npu_gather_feature_int32.restype = None
 _lib.npu_pack_weights_fp16.argtypes = [_u16p, _u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 _lib.npu_pack_weights_fp16.restype = None
 
+_i64p = ctypes.POINTER(ctypes.c_int64)
+
+_lib.npu_sdpa_pack_k_all.argtypes = [
+    _u16p, _u16p, _i64p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_float, ctypes.c_int, ctypes.c_int]
+_lib.npu_sdpa_pack_k_all.restype = None
+
+_lib.npu_sdpa_pack_v_all.argtypes = [
+    _u16p, _u16p, _i64p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int]
+_lib.npu_sdpa_pack_v_all.restype = None
+
+_lib.npu_sdpa_slice_q_all.argtypes = [
+    _u16p, _u16p, _i64p,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int]
+_lib.npu_sdpa_slice_q_all.restype = None
+
 
 def _as_u16p(arr):
     return arr.ctypes.data_as(_u16p)
@@ -111,3 +132,40 @@ def pack_weights_fp16_neon(src_fp16, K, N, K_al, N_al):
     dst = np.empty(K_al * N_al, dtype=np.uint16)
     _lib.npu_pack_weights_fp16(_as_u16p(src), _as_u16p(dst), K, N, K_al, N_al)
     return dst.view(np.float16)
+
+
+def _as_i64p(arr):
+    return arr.ctypes.data_as(_i64p)
+
+
+def sdpa_pack_k_all_neon(src_fp16, dst_mmap, dst_byte_offsets,
+                          S_k, D, kv_num_heads, scale, K_al, N_al):
+    """Fused SDPA K packing: [S_k, kv_H*D] → all groups tiled directly in mmap."""
+    src = np.ascontiguousarray(src_fp16.ravel().view(np.uint16))
+    dst_base = np.frombuffer(dst_mmap, dtype=np.uint16)
+    offsets = np.ascontiguousarray(np.array(dst_byte_offsets, dtype=np.int64))
+    _lib.npu_sdpa_pack_k_all(
+        _as_u16p(src), _as_u16p(dst_base), _as_i64p(offsets),
+        S_k, D, kv_num_heads, scale, K_al, N_al)
+
+
+def sdpa_pack_v_all_neon(src_fp16, dst_mmap, dst_byte_offsets,
+                          S_k, D, kv_num_heads, K_al, N_al):
+    """Fused SDPA V packing: [S_k, kv_H*D] → all groups tiled directly in mmap."""
+    src = np.ascontiguousarray(src_fp16.ravel().view(np.uint16))
+    dst_base = np.frombuffer(dst_mmap, dtype=np.uint16)
+    offsets = np.ascontiguousarray(np.array(dst_byte_offsets, dtype=np.int64))
+    _lib.npu_sdpa_pack_v_all(
+        _as_u16p(src), _as_u16p(dst_base), _as_i64p(offsets),
+        S_k, D, kv_num_heads, K_al, N_al)
+
+
+def sdpa_slice_q_all_neon(src_fp16, dst_mmap, dst_byte_offsets,
+                           S, D, num_heads, kv_num_heads, rep, G, Mp):
+    """Fused SDPA Q slice+scatter: [S, H*D] → all groups as features in mmap."""
+    src = np.ascontiguousarray(src_fp16.ravel().view(np.uint16))
+    dst_base = np.frombuffer(dst_mmap, dtype=np.uint16)
+    offsets = np.ascontiguousarray(np.array(dst_byte_offsets, dtype=np.int64))
+    _lib.npu_sdpa_slice_q_all(
+        _as_u16p(src), _as_u16p(dst_base), _as_i64p(offsets),
+        S, D, num_heads, kv_num_heads, rep, G, Mp)

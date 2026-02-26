@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * NEON-accelerated scatter/gather for RK3588 NPU tiled layouts.
  *
- * Six functions exposed via ctypes:
+ * Functions exposed via ctypes:
  *   npu_gather_spatial  — [G, H, W, 8] → [H, W, G*8]          (FP16)
  *   npu_scatter_spatial — [H, W, C] → [G, H, W, 8]            (FP16)
  *   npu_scatter_feature — [M, K] → [G, Mp, 8]                 (FP16)
@@ -9,6 +9,9 @@
  *   npu_pack_weights_fp16  — [K, N] → tiled [N_al/16, K_al/32, 16, 32] (FP16)
  *   npu_scatter_feature_int8 — [M, K] → [G, Mp, 16]           (INT8, C2=16)
  *   npu_gather_feature_int32 — [G, Mp, 4] → [M, N]            (INT32, C2=4)
+ *   npu_sdpa_pack_k_all — fused K slice+scale+tile for all groups (FP16)
+ *   npu_sdpa_pack_v_all — fused V slice+tile for all groups     (FP16)
+ *   npu_sdpa_slice_q_all — fused Q slice+scatter for all groups (FP16)
  *
  * Compile:  gcc -O2 -march=armv8-a+fp16 -shared -fPIC -o libnpu_transpose.so npu_transpose.c
  */
@@ -227,6 +230,220 @@ void npu_pack_weights_fp16(const uint16_t *src, uint16_t *dst,
         }
     }
 }
+
+/* -------------------------------------------------------------------- *
+ * Fused SDPA K weight packing for all KV head groups.                  *
+ *                                                                      *
+ * Source: [S_k, kv_H * D] fp16 (row-major, row stride = kv_H * D)     *
+ * For each group g: slice columns [g*D, (g+1)*D], apply attention      *
+ * scale, and tile as a TRANSPOSED weight [K=D, N=S_k].                 *
+ *                                                                      *
+ * Tile layout: [N_al/16, K_al/32, 16, 32]                             *
+ *   K_al = align_up(D, 32), N_al = align_up(S_k, 16)                 *
+ *                                                                      *
+ * Key insight: the tile transpose is IMPLICIT.  Standard tiling reads  *
+ * weight[k, n] and transposes 32x16 → 16x32.  But our weight is       *
+ * K_T[d, s] = src[s, g*D + d], so reading src rows directly into the  *
+ * tile rows (without the 32x16→16x32 transpose) produces the correct  *
+ * tiled layout for the transposed weight.                              *
+ *                                                                      *
+ * tile[j][i] = src[nb*16 + j, g*D + kb*32 + i] * scale                *
+ *                                                                      *
+ * Each tile row is a contiguous read from one source row — excellent   *
+ * cache behaviour, no intermediate buffers, no fp32 conversion.        *
+ * -------------------------------------------------------------------- */
+void npu_sdpa_pack_k_all(const uint16_t *src,
+                          uint16_t *dst_base,
+                          const int64_t *dst_byte_offsets,
+                          int S_k, int D, int kv_num_heads,
+                          float scale,
+                          int K_al, int N_al)
+{
+    const int KB = K_al / 32;
+    const int NB = N_al / 16;
+    const int stride = kv_num_heads * D;  /* source row stride (elements) */
+    const int tile_elems = 16 * 32;       /* 512 elements per tile */
+    const size_t tile_bytes = (size_t)K_al * N_al * sizeof(uint16_t);
+
+    /* Scale as fp32 for conversion path */
+    const float32x4_t vscale = vdupq_n_f32(scale);
+
+    for (int g = 0; g < kv_num_heads; g++) {
+        uint16_t *gdst = (uint16_t *)((char *)dst_base + dst_byte_offsets[g]);
+        const int col_base = g * D;
+
+        memset(gdst, 0, tile_bytes);
+
+        for (int nb = 0; nb < NB; nb++) {
+            for (int kb = 0; kb < KB; kb++) {
+                uint16_t *tile = gdst + ((size_t)nb * KB + kb) * tile_elems;
+                const int s_start = nb * 16;
+                const int d_start = col_base + kb * 32;
+                const int s_lim = (s_start + 16 > S_k) ? S_k : s_start + 16;
+                int d_avail = D - kb * 32;
+                if (d_avail <= 0) continue;
+                const int d_cnt = (d_avail > 32) ? 32 : d_avail;
+
+                for (int j = s_start; j < s_lim; j++) {
+                    const uint16_t *row = src + (size_t)j * stride + d_start;
+                    uint16_t *out = tile + (j - s_start) * 32;
+                    int i = 0;
+
+                    /* NEON: load fp16, widen to fp32, multiply, narrow back */
+                    for (; i + 4 <= d_cnt; i += 4) {
+                        float16x4_t h4 = vld1_f16((const __fp16 *)(row + i));
+                        float32x4_t f4 = vcvt_f32_f16(h4);
+                        f4 = vmulq_f32(f4, vscale);
+                        vst1_f16((__fp16 *)(out + i), vcvt_f16_f32(f4));
+                    }
+                    /* Scalar tail */
+                    for (; i < d_cnt; i++) {
+                        float val = (float)(*(const __fp16 *)(row + i));
+                        val *= scale;
+                        *((__fp16 *)(out + i)) = (__fp16)val;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+/* -------------------------------------------------------------------- *
+ * Fused SDPA V weight packing for all KV head groups.                  *
+ *                                                                      *
+ * Source: [S_k, kv_H * D] fp16                                         *
+ * For each group g: slice columns [g*D, (g+1)*D], tile as weight       *
+ * [K=S_k, N=D] using standard 32x16 → 16x32 tile transpose.           *
+ *                                                                      *
+ * K_al = align_up(S_k, 32), N_al = align_up(D, 16)                   *
+ * -------------------------------------------------------------------- */
+void npu_sdpa_pack_v_all(const uint16_t *src,
+                          uint16_t *dst_base,
+                          const int64_t *dst_byte_offsets,
+                          int S_k, int D, int kv_num_heads,
+                          int K_al, int N_al)
+{
+    const int KB = K_al / 32;
+    const int NB = N_al / 16;
+    const int stride = kv_num_heads * D;  /* source row stride (elements) */
+    const int tile_elems = 16 * 32;
+    const size_t tile_bytes = (size_t)K_al * N_al * sizeof(uint16_t);
+
+    for (int g = 0; g < kv_num_heads; g++) {
+        uint16_t *gdst = (uint16_t *)((char *)dst_base + dst_byte_offsets[g]);
+        const int col_base = g * D;
+
+        memset(gdst, 0, tile_bytes);
+
+        for (int nb = 0; nb < NB; nb++) {
+            for (int kb = 0; kb < KB; kb++) {
+                /* Load 32×16 sub-tile from column-sliced source */
+                uint16_t buf[32 * 16];
+                memset(buf, 0, sizeof(buf));
+
+                const int k_start = kb * 32;
+                int k_lim = k_start + 32;
+                if (k_lim > S_k) k_lim = S_k;
+                const int n_start_local = nb * 16;
+                int n_lim = n_start_local + 16;
+                if (n_lim > D) n_lim = D;
+                const int n_cnt = n_lim - n_start_local;
+
+                for (int k = k_start; k < k_lim; k++) {
+                    const uint16_t *row = src + (size_t)k * stride
+                                        + col_base + n_start_local;
+                    memcpy(&buf[(k - k_start) * 16], row,
+                           n_cnt * sizeof(uint16_t));
+                }
+
+                /* Standard 32×16 → 16×32 NEON transpose */
+                uint16_t *tile = gdst + ((size_t)nb * KB + kb) * tile_elems;
+
+                for (int bj = 0; bj < 4; bj++) {
+                    for (int bi = 0; bi < 8; bi++) {
+                        uint16x4_t r0 = vld1_u16(&buf[(bi*4+0)*16 + bj*4]);
+                        uint16x4_t r1 = vld1_u16(&buf[(bi*4+1)*16 + bj*4]);
+                        uint16x4_t r2 = vld1_u16(&buf[(bi*4+2)*16 + bj*4]);
+                        uint16x4_t r3 = vld1_u16(&buf[(bi*4+3)*16 + bj*4]);
+
+                        uint16x4x2_t t01 = vtrn_u16(r0, r1);
+                        uint16x4x2_t t23 = vtrn_u16(r2, r3);
+
+                        uint32x2x2_t u02 = vtrn_u32(
+                            vreinterpret_u32_u16(t01.val[0]),
+                            vreinterpret_u32_u16(t23.val[0]));
+                        uint32x2x2_t u13 = vtrn_u32(
+                            vreinterpret_u32_u16(t01.val[1]),
+                            vreinterpret_u32_u16(t23.val[1]));
+
+                        vst1_u16(&tile[(bj*4+0)*32 + bi*4],
+                                 vreinterpret_u16_u32(u02.val[0]));
+                        vst1_u16(&tile[(bj*4+1)*32 + bi*4],
+                                 vreinterpret_u16_u32(u13.val[0]));
+                        vst1_u16(&tile[(bj*4+2)*32 + bi*4],
+                                 vreinterpret_u16_u32(u02.val[1]));
+                        vst1_u16(&tile[(bj*4+3)*32 + bi*4],
+                                 vreinterpret_u16_u32(u13.val[1]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+/* -------------------------------------------------------------------- *
+ * Fused SDPA Q slice + scatter for all KV head groups.                 *
+ *                                                                      *
+ * Source: [S, H * D] fp16                                              *
+ * For each group g: slice columns [g*rep*D, (g+1)*rep*D],             *
+ * reshape to [S*rep, D], scatter as feature [G, Mp, 8].               *
+ *                                                                      *
+ * G = align_up(D, 8) / 8,  Mp = pad_m(S * rep)                       *
+ * -------------------------------------------------------------------- */
+void npu_sdpa_slice_q_all(const uint16_t *src,
+                           uint16_t *dst_base,
+                           const int64_t *dst_byte_offsets,
+                           int S, int D, int num_heads,
+                           int kv_num_heads, int rep,
+                           int G, int Mp)
+{
+    const int stride = num_heads * D;         /* source row stride */
+    const int M = S * rep;
+    const int Mp8 = Mp * 8;
+
+    for (int g = 0; g < kv_num_heads; g++) {
+        uint16_t *gdst = (uint16_t *)((char *)dst_base + dst_byte_offsets[g]);
+
+        memset(gdst, 0, (size_t)G * Mp8 * sizeof(uint16_t));
+
+        /* For each (s, r) pair → logical row m = s * rep + r
+         * Source column: (g * rep + r) * D + d
+         * Output: feature layout [G, Mp, 8] where G groups of 8 channels */
+        for (int s = 0; s < S; s++) {
+            for (int r = 0; r < rep; r++) {
+                int m = s * rep + r;
+                int col_start = (g * rep + r) * D;
+                const uint16_t *row = src + (size_t)s * stride + col_start;
+                int d = 0;
+                for (int gg = 0; gg < G; gg++) {
+                    uint16_t *out = gdst + gg * Mp8 + m * 8;
+                    int remaining = D - d;
+                    if (remaining >= 8) {
+                        vst1q_u16(out, vld1q_u16(row + d));
+                    } else if (remaining > 0) {
+                        uint16_t tmp[8] = {0};
+                        memcpy(tmp, row + d, remaining * sizeof(uint16_t));
+                        vst1q_u16(out, vld1q_u16(tmp));
+                    }
+                    d += 8;
+                }
+            }
+        }
+    }
+}
+
 
 /* Gather conv output: NPU [G, M_pad, 8] → CPU [M, N]
  *

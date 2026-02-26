@@ -173,7 +173,8 @@ class CompiledModel:
         self._matmul_outputs = plan.metadata.get('matmul_outputs', set())
         # Include derived weight names (from LayerNorm decomposition etc.)
         # so they're excluded from activation scatter.
-        derived_weight_names = set(getattr(npu_graph, 'derived_weights', {}).keys())
+        self._derived_weights = getattr(npu_graph, 'derived_weights', {})
+        derived_weight_names = set(self._derived_weights.keys())
         self._weight_names = self._weight_names | derived_weight_names
         self._input_names = [t.name for t in plan.inputs]
         self._output_names = [t.name for t in plan.outputs]
@@ -1250,9 +1251,14 @@ class CompiledModel:
         CompiledModel (same graph shape), and weights are swapped before
         each layer's inference.
 
+        Handles both directly-allocated weights (matmul B, conv2d weights) and
+        derived weights (row_broadcast bias/LN weight/bias) whose source tensor
+        is in *weights*.
+
         Args:
             weights: Dict mapping weight tensor name to numpy array.
         """
+        synced = set()
         for wname, wdata in weights.items():
             if wname not in self.tensor_offsets:
                 continue
@@ -1263,14 +1269,38 @@ class CompiledModel:
             pack_weight(buf_view, wdata, wname,
                         self._conv2d_weight_meta, self._conv2d_bias_meta,
                         info.shape, precision=prec)
+            synced.add(wname)
+
+        # Recompute derived weights whose source tensor was repacked
+        for dname, spec in self._derived_weights.items():
+            if dname not in self.tensor_offsets:
+                continue
+            if not isinstance(spec, dict) or spec.get('op') != 'row_broadcast':
+                continue
+            source_name = spec['source']
+            if source_name not in weights:
+                continue
+            M_bcast = spec['M']
+            K_bcast = spec['K']
+            src = weights[source_name].astype(np.float16).ravel()[:K_bcast]
+            tiled = np.tile(src.reshape(1, -1), (M_bcast, 1))
+            K_al = _align_up(K_bcast, 16)
+            Mp = _pad_m(M_bcast)
+            G = K_al // 8
+            buf = self._tensor_np(dname, np.float16)
+            if _HAS_NEON:
+                result = scatter_feature_neon(tiled, M_bcast, K_bcast, G, Mp)
+            else:
+                result = scatter_feature(tiled, M_bcast, K_bcast, G, Mp)
+            np.copyto(buf[:result.size], result)
+            synced.add(dname)
 
         # Sync weight regions to device
         if self._mem_cacheable:
-            for wname in weights:
-                if wname in self.tensor_offsets:
-                    off = self.tensor_offsets[wname]
-                    sz = self.tensor_sizes[wname]
-                    self.device.sync_to_device(self.mem, offset=off, size=sz)
+            for wname in synced:
+                off = self.tensor_offsets[wname]
+                sz = self.tensor_sizes[wname]
+                self.device.sync_to_device(self.mem, offset=off, size=sz)
         self._cpu_cache_valid = False
 
     def snapshot_weights(self):

@@ -42,7 +42,7 @@ def _make_matmul_tiles(name, M_full, K_mm, N_mm, ir_inputs, ir_outputs):
     MAX_M_REG = 1020  # largest multiple of 4 where pad_m(M)+1 <= 1023
     K_eff = _align_up(K_mm, 32)
     Mp = _pad_m(M_full)
-    m_tile_cbuf = compute_m_tile(K_eff, Mp)
+    m_tile_cbuf = compute_m_tile(K_eff, Mp, N=N_mm)
     MAX_M_EFF = min(MAX_M_REG, m_tile_cbuf) if m_tile_cbuf > 0 else MAX_M_REG
     needs_tiling = Mp + 1 > 1023 or M_full > m_tile_cbuf
 

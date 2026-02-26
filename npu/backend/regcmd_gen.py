@@ -476,8 +476,8 @@ _LUT_EXECUTE_PARAMS = {
     'rsqrt':   dict(bn_mul_cfg=0x70000000, ew_cfg=0x300,
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
-    'exp':     dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,
-                    out_cvt_shift=0x0000C000,  # minus_exp=12 (table scale=4096)
+    'exp':     dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,  # prescale=2048 → range [-8,8]
+                    out_cvt_shift=0x0000C000,  # shift=12 (table scale=4096)
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
     'exp_neg': dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,  # as 'exp', inputs <= 0 only

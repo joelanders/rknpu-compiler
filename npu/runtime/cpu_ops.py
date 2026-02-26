@@ -484,6 +484,19 @@ def _cpu_sdpa_max_subtract(inputs, params):
     return [(scores - row_max).astype(np.float16)]
 
 
+def _cpu_sdpa_max_subtract_exp(inputs, params):
+    """Max-subtract + exp in one CPU step (replaces NPU exp LUT).
+
+    inputs[0]: scores [S*rep, S_k]
+    Returns exp(scores - max(scores)), computed in FP32 for precision.
+    This avoids the NPU exp LUT's limited [-8, 0] range which causes
+    accumulation errors when softmax is peaked (Q/K values > 5).
+    """
+    scores = inputs[0].astype(np.float32, copy=False)
+    row_max = np.max(scores, axis=-1, keepdims=True)
+    return [np.exp(scores - row_max).astype(np.float16)]
+
+
 def _cpu_sdpa_normalize(inputs, params):
     """Post-normalize unnormalized attention output using pre-computed row sums.
 
@@ -533,4 +546,5 @@ CPU_OPS = {
     'sdpa_gather_output': _cpu_sdpa_gather_output,
     'sdpa_normalize': _cpu_sdpa_normalize,
     'sdpa_max_subtract': _cpu_sdpa_max_subtract,
+    'sdpa_max_subtract_exp': _cpu_sdpa_max_subtract_exp,
 }

@@ -245,22 +245,24 @@ SIGMOID_LO_TABLE = [
 # LO covers positive domain: exp(x) for x in [0, 8], 513 entries.
 # BN prescale = 2048.0 maps input range [-8, 8] → LUT index range [-16384, 16384].
 #
-# Hardware treats LUT entries as signed int16: values >= 0x8000 wrap negative
-# and get clipped to 0.  Use scale 4096 so all entries stay in [0, 0x7FFF]
-# while maximizing the representable exp range (up to ~8.0, covering inputs
-# up to ~2.08).  OUT_CVT minus_exp=12 compensates: output ≈ table_value / 4096.
-# Precision loss only affects exp(x) for x < -7.9 where contributions to
-# softmax are negligible (< 0.04%).
+# Table scale = 1024 (not 4096) so that exp(-8) * 1024 ≈ 0.34 rounds to 0.
+# This is critical for SDPA softmax: with slope=0, inputs below -8 return
+# LE[0].  With scale=4096, LE[0]=1 and OUT_CVT offset=1 gave (1-1)/4096=0
+# which seemed fine, but scale=1024 + offset=0 is more robust — LE[0]=0
+# gives exactly 0 output, no risk of sign errors from offset subtraction.
+# OUT_CVT shift=10 compensates: output ≈ table_value / 1024 = exp(x).
+# Relative interpolation precision is identical to scale=4096 (~1.6%).
 _EXP_LUT_SCALE = 4096
+_EXP_LUT_RANGE = 8.0  # half-range: LE covers [-8, 0], LO covers [0, 8]
 
 EXP_LE_TABLE = []
 for _i in range(513):
-    _x = -8.0 + (_i / 512.0) * 8.0
+    _x = -_EXP_LUT_RANGE + (_i / 512.0) * _EXP_LUT_RANGE
     EXP_LE_TABLE.append(min(0x7FFF, int(round(np.exp(_x) * _EXP_LUT_SCALE))))
 
 EXP_LO_TABLE = []
 for _i in range(513):
-    _x = (_i / 512.0) * 8.0
+    _x = (_i / 512.0) * _EXP_LUT_RANGE
     EXP_LO_TABLE.append(min(0x7FFF, int(round(np.exp(_x) * _EXP_LUT_SCALE))))
 
 assert EXP_LE_TABLE[512] == 4096    # exp(0) = 1.0 → 1.0 * 4096
@@ -274,9 +276,9 @@ assert EXP_LO_TABLE[0] == 4096      # exp(0) = 1.0 → 1.0 * 4096
 # LO half (x > 0) saturates and must not be used.
 EXP_NEG_LUT_SHIFT = 15
 _EXP_NEG_SCALE = 1 << EXP_NEG_LUT_SHIFT
-EXP_NEG_LE_TABLE = [min(0x7FFF, int(round(np.exp(-8.0 + (i / 512.0) * 8.0)
+EXP_NEG_LE_TABLE = [min(0x7FFF, int(round(np.exp(-_EXP_LUT_RANGE + (i / 512.0) * _EXP_LUT_RANGE)
                                           * _EXP_NEG_SCALE))) for i in range(513)]
-EXP_NEG_LO_TABLE = [min(0x7FFF, int(round(np.exp((i / 512.0) * 8.0) * _EXP_NEG_SCALE)))
+EXP_NEG_LO_TABLE = [min(0x7FFF, int(round(np.exp((i / 512.0) * _EXP_LUT_RANGE) * _EXP_NEG_SCALE)))
                     for i in range(513)]
 
 

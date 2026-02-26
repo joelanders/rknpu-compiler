@@ -184,7 +184,7 @@ class AbstractMatmulTask(AbstractTask):
         K_aligned = align_up(self.K, k_align)
         Mp = pad_m(self.M)
 
-        return compute_m_tile(K_aligned, Mp, elem_size=elem_size)
+        return compute_m_tile(K_aligned, Mp, elem_size=elem_size, N=self.N)
 
     @property
     def needs_m_tiling(self) -> bool:

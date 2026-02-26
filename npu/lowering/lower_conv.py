@@ -229,7 +229,7 @@ def lower_conv2d(op: Conv2DOp, ctx: LoweringContext):
                 from npu.backend.tiling import compute_m_tile
                 from npu.backend.alignment import align_up as _align_up
                 K_eff = _align_up(C, 32)
-                m_tile_cbuf = compute_m_tile(K_eff, Mp)
+                m_tile_cbuf = compute_m_tile(K_eff, Mp, N=N)
                 if m_tile_cbuf < Mp:
                     needs_m_tiling = True
                     h_cbuf = m_tile_cbuf // compute_task.W_out

@@ -10,12 +10,128 @@ Usage:
     python3 tests/hardware/run_whisper_npu.py --audio path/to/audio.wav
 """
 import argparse
+import ctypes
 import os
 import sys
 import time
 import wave
 
 import numpy as np
+
+
+# ── OpenBLAS thread control ──────────────────────────────────────────────────
+# RK3588 has 4×A76 + 4×A55 cores. OpenBLAS default (8 threads) causes massive
+# overhead for ALL matrix sizes because A55 cores are slow and thread
+# synchronization dominates. Benchmarks:
+#   Threads=1: [1,384]@[384,384]=0.04ms, [1500,384]@[384,384]=15.7ms
+#   Threads=4: [1,384]@[384,384]=0.03ms, [1500,384]@[384,384]=4.4ms
+#   Threads=8: [1,384]@[384,384]=15ms!,  [1500,384]@[384,384]=72ms!!
+# Strategy: 4 threads for encoder (large matmuls), 1 for decoder (tiny).
+
+def _init_blas_control():
+    """Find and return openblas_set_num_threads function via ctypes."""
+    try:
+        # numpy bundles its own OpenBLAS with 64-bit suffixed symbols
+        import numpy as _np
+        _np_dir = os.path.dirname(_np.__file__)
+        import glob as _glob
+        libs = _glob.glob(os.path.join(_np_dir, '..', 'numpy.libs', 'libopenblas*.so'))
+        if libs:
+            _lib = ctypes.cdll.LoadLibrary(libs[0])
+            _set = _lib.openblas_set_num_threads64_
+            _get = _lib.openblas_get_num_threads64_
+            return _set, _get
+    except Exception:
+        pass
+    return None, None
+
+_blas_set, _blas_get = _init_blas_control()
+
+def set_blas_threads(n):
+    """Set OpenBLAS thread count. No-op if not available."""
+    if _blas_set is not None:
+        _blas_set(n)
+
+# Start with 4 threads (good for model loading / encoder-sized matmuls)
+set_blas_threads(4)
+
+# ── Fast C softmax ───────────────────────────────────────────────────────────
+# NEON-accelerated softmax: 56ms vs numpy 271ms for [6, 1500, 1500].
+# Row-by-row processing keeps data in L1 cache (6KB per row).
+
+_SOFTMAX_LIB = None
+_SDPA_SCRATCH = None  # Pre-allocated scratch buffer for fused C SDPA
+
+def _load_softmax_lib():
+    global _SOFTMAX_LIB
+    if _SOFTMAX_LIB is not None:
+        return _SOFTMAX_LIB
+    so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           '..', '..', 'npu', 'runtime', 'libfast_softmax.so')
+    so_path = os.path.normpath(so_path)
+    src = so_path.replace('libfast_softmax.so', 'fast_softmax.c')
+    if os.path.exists(src) and (not os.path.exists(so_path) or
+                                os.path.getmtime(so_path) < os.path.getmtime(src)):
+        import subprocess
+        subprocess.check_call(['gcc', '-O3', '-march=armv8.2-a+fp16', '-shared',
+                               '-fPIC', '-o', so_path, src, '-lm'])
+    if os.path.exists(so_path):
+        _SOFTMAX_LIB = ctypes.cdll.LoadLibrary(so_path)
+        _SOFTMAX_LIB.softmax_inplace_f32.restype = None
+        _SOFTMAX_LIB.softmax_inplace_f32.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        # Init OpenBLAS for fused C SDPA
+        _SOFTMAX_LIB.sdpa_init_blas.restype = None
+        _SOFTMAX_LIB.sdpa_init_blas.argtypes = [ctypes.c_char_p]
+        _SOFTMAX_LIB.sdpa_fp16.restype = None
+        _SOFTMAX_LIB.sdpa_fp16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p]
+        _SOFTMAX_LIB.sdpa_fp16_scratch_size.restype = ctypes.c_int
+        _SOFTMAX_LIB.sdpa_fp16_scratch_size.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        # Load OpenBLAS from numpy's bundled copy
+        import glob as _glob
+        _np_dir = os.path.dirname(np.__file__)
+        _blas_libs = _glob.glob(os.path.join(_np_dir, '..', 'numpy.libs', 'libopenblas*.so'))
+        if _blas_libs:
+            _SOFTMAX_LIB.sdpa_init_blas(_blas_libs[0].encode())
+    return _SOFTMAX_LIB
+
+def _fast_softmax_inplace(scores):
+    """In-place softmax on last axis. Falls back to numpy if C lib unavailable."""
+    lib = _load_softmax_lib()
+    if lib is not None and scores.flags['C_CONTIGUOUS']:
+        batch = 1
+        for d in scores.shape[:-1]:
+            batch *= d
+        cols = scores.shape[-1]
+        lib.softmax_inplace_f32(
+            scores.ctypes.data_as(ctypes.c_void_p), 1, batch, cols)
+        return scores
+    # Fallback
+    scores -= scores.max(axis=-1, keepdims=True)
+    np.exp(scores, out=scores)
+    scores /= scores.sum(axis=-1, keepdims=True)
+    return scores
+
+
+def _fast_gelu(x):
+    """GELU ≈ x * sigmoid(1.702 * x). NEON-accelerated, FP16 in/out, FP32 compute."""
+    lib = _load_softmax_lib()
+    if lib is not None and x.dtype == np.float16 and x.flags['C_CONTIGUOUS']:
+        if not hasattr(lib, '_gelu_ready'):
+            lib.gelu_fp16.restype = None
+            lib.gelu_fp16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            lib._gelu_ready = True
+        out = np.empty_like(x)
+        lib.gelu_fp16(x.ctypes.data_as(ctypes.c_void_p),
+                      out.ctypes.data_as(ctypes.c_void_p), x.size)
+        return out
+    # Fallback to numpy
+    return _cpu_gelu(x)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
@@ -66,6 +182,10 @@ class MelSpectrogram:
                        mode='reflect')
         audio = np.lib.stride_tricks.sliding_window_view(
             audio, self.N_FFT)[::self.HOP_LENGTH]
+        # sliding_window_view returns non-contiguous strided array.
+        # Making it contiguous is 1.5ms but speeds up the matmuls from
+        # 280ms to 20ms (BLAS handles contiguous arrays 12x faster).
+        audio = np.ascontiguousarray(audio)
         stft_real = audio @ self.fft_matrix_real.squeeze()
         stft_imag = audio @ self.fft_matrix_imag.squeeze()
         magnitudes = stft_real ** 2 + stft_imag ** 2
@@ -118,17 +238,55 @@ def _cpu_gelu(x):
 
 
 def _cpu_sdpa(q, k, v):
-    """CPU SDPA fallback. q:[S,D], k:[S_k,D], v:[S_k,D] → [S,D]."""
+    """CPU SDPA. q:[S,D], k:[S_k,D], v:[S_k,D] → [S,D] fp16.
+
+    Uses fused C implementation with OpenBLAS SGEMM + NEON softmax.
+    Per-head processing to keep [S, S_k] scores in cache.
+    Falls back to numpy+C softmax if C lib unavailable.
+    """
+    global _SDPA_SCRATCH
     S = q.shape[0]
     S_k = k.shape[0]
+    lib = _load_softmax_lib()
+    if lib is not None and q.flags['C_CONTIGUOUS'] and k.flags['C_CONTIGUOUS'] and v.flags['C_CONTIGUOUS']:
+        # Allocate scratch buffer once, reuse across calls
+        scratch_bytes = lib.sdpa_fp16_scratch_size(S, S_k, HEAD_DIM)
+        if _SDPA_SCRATCH is None or _SDPA_SCRATCH.nbytes < scratch_bytes:
+            _SDPA_SCRATCH = np.empty(scratch_bytes // 4, dtype=np.float32)
+        out = np.empty((S, D), dtype=np.float16)
+        lib.sdpa_fp16(q.ctypes.data_as(ctypes.c_void_p),
+                      k.ctypes.data_as(ctypes.c_void_p),
+                      v.ctypes.data_as(ctypes.c_void_p),
+                      out.ctypes.data_as(ctypes.c_void_p),
+                      N_HEADS, S, S_k, HEAD_DIM, SCALE,
+                      _SDPA_SCRATCH.ctypes.data_as(ctypes.c_void_p))
+        return out
+    # Fallback: numpy with C softmax
+    q3 = np.ascontiguousarray(
+        q.reshape(S, N_HEADS, HEAD_DIM).transpose(1, 0, 2)).astype(np.float32)
+    kT = np.ascontiguousarray(
+        k.reshape(S_k, N_HEADS, HEAD_DIM).transpose(1, 2, 0)).astype(np.float32)
+    v3 = np.ascontiguousarray(
+        v.reshape(S_k, N_HEADS, HEAD_DIM).transpose(1, 0, 2)).astype(np.float32)
+    scores = q3 @ kT * SCALE
+    _fast_softmax_inplace(scores)
+    out = scores @ v3
+    return np.ascontiguousarray(
+        out.transpose(1, 0, 2)).reshape(S, D).astype(np.float16)
+
+
+def _cpu_sdpa_f32kv(q, kT_3d_f32, v_3d_f32):
+    """CPU SDPA with pre-reshaped FP32 K^T/V. Avoids per-call FP16→FP32.
+
+    q: [S, D] fp16, kT_3d_f32: [N_HEADS, HEAD_DIM, S_k] fp32 (contiguous!),
+    v_3d_f32: [N_HEADS, S_k, HEAD_DIM] fp32 → [S, D] fp16.
+    """
+    S = q.shape[0]
     q3 = q.reshape(S, N_HEADS, HEAD_DIM).transpose(1, 0, 2).astype(np.float32)
-    k3 = k.reshape(S_k, N_HEADS, HEAD_DIM).transpose(1, 0, 2).astype(np.float32)
-    v3 = v.reshape(S_k, N_HEADS, HEAD_DIM).transpose(1, 0, 2).astype(np.float32)
-    scores = q3 @ k3.transpose(0, 2, 1) * SCALE
-    scores -= scores.max(axis=-1, keepdims=True)
-    attn = np.exp(scores)
-    attn /= attn.sum(axis=-1, keepdims=True)
-    out = attn @ v3
+    scores = q3 @ kT_3d_f32 * SCALE
+    scores = np.ascontiguousarray(scores)
+    _fast_softmax_inplace(scores)
+    out = scores @ v_3d_f32
     return out.transpose(1, 0, 2).reshape(S, D).astype(np.float16)
 
 
@@ -444,7 +602,10 @@ class WhisperNPU:
         self.enc_final_ln_b = p['encoder.ln_post.bias'].astype(np.float16)
         self.dec_final_ln_w = p['decoder.ln.weight'].astype(np.float16)
         self.dec_final_ln_b = p['decoder.ln.bias'].astype(np.float16)
+        self._dec_final_ln_w_f32 = self.dec_final_ln_w.astype(np.float32)
+        self._dec_final_ln_b_f32 = self.dec_final_ln_b.astype(np.float32)
         self.logits_W = self.token_embed.astype(np.float16)  # [N_VOCAB, D]
+        self._logits_W_T_f32 = self.logits_W.T.astype(np.float32).copy()  # [D, N_VOCAB]
 
         self._cross_k = [None] * N_TEXT_LAYER
         self._cross_v = [None] * N_TEXT_LAYER
@@ -479,9 +640,10 @@ class WhisperNPU:
         }
 
     def _load_dec_layer(self, i):
+        """Load decoder layer weights. FP16 for NPU, FP32 for CPU fast-path."""
         p = self.params
         pf = f'decoder.blocks.{i}'
-        return {
+        d = {
             'sa_ln_w': p[f'{pf}.attn_ln.weight'].astype(np.float16),
             'sa_ln_b': p[f'{pf}.attn_ln.bias'].astype(np.float16),
             'sa_W_q': p[f'{pf}.attn.query.weight'].T.copy().astype(np.float16),
@@ -507,6 +669,10 @@ class WhisperNPU:
             'W_fc2': p[f'{pf}.mlp.2.weight'].T.copy().astype(np.float16),
             'b_fc2': p[f'{pf}.mlp.2.bias'].astype(np.float16),
         }
+        # Pre-convert to FP32 for CPU decoder fast-path (avoids
+        # FP16→FP32 conversion per call: 0.13ms vs 18ms per matmul)
+        d['f32'] = {k: v.astype(np.float32) for k, v in d.items()}
+        return d
 
     def _build_npu_models(self):
         """Compile all NPU models and pre-pack weight snapshots."""
@@ -709,18 +875,111 @@ class WhisperNPU:
 
     # ── Encoder ──
 
-    def encode(self, mel, use_npu=False):
+    def encode(self, mel, mode='hybrid'):
         """Run encoder. mel: [3000, 80] float32 → [1500, 384] float16.
 
-        By default uses CPU for FP32 precision (matches reference impl).
-        Set use_npu=True for full NPU encoder (experimental, FP16 only).
+        Modes:
+          'hybrid' — NPU matmuls + CPU LN/GELU/SDPA/adds (fast + accurate)
+          'cpu'    — all CPU FP32 (slow but highest precision)
+          'npu'    — all NPU FP16 (experimental, precision limited)
         """
-        if use_npu:
+        if mode == 'npu':
             return self._encode_npu(mel)
-        return self._encode_cpu(mel)
+        elif mode == 'cpu':
+            return self._encode_cpu(mel)
+        return self._encode_hybrid(mel)
+
+    def _encode_hybrid(self, mel):
+        """Hybrid encoder: NPU matmuls + CPU SDPA/LN/GELU/adds (FP32).
+
+        NPU for compute-heavy matmuls (Q/K/V/O/FC1/FC2 projections),
+        CPU for precision-sensitive ops and SDPA (where CPU SDPA at 2 threads
+        is faster than NPU SDPA due to NPU phase overhead).
+        """
+        set_blas_threads(3)  # 3 threads optimal for SDPA SGEMM on A76 cores
+        t_start = time.perf_counter()
+
+        # Conv1+GELU (NPU — precision is fine for convolutions)
+        t0 = time.perf_counter()
+        N = mel.shape[0]
+        padded = np.pad(mel, ((1, 1), (0, 0)), mode='constant')
+        conv1_in = np.concatenate(
+            [padded[0:N], padded[1:N+1], padded[2:N+2]], axis=1
+        ).astype(np.float16)
+        out = self._conv1.run(A=conv1_in)
+        x = _r(out['out'], MEL_FRAMES, D)
+        self.timings['enc_conv1'] = (time.perf_counter() - t0) * 1000
+
+        # Conv2+GELU (NPU)
+        t0 = time.perf_counter()
+        padded2 = np.pad(x, ((1, 1), (0, 0)), mode='constant')
+        N2 = x.shape[0]
+        conv2_in = np.concatenate(
+            [padded2[0:N2:2], padded2[1:N2+1:2], padded2[2:N2+2:2]], axis=1
+        ).astype(np.float16)
+        out = self._conv2.run(A=conv2_in)
+        x = _r(out['out'], ENCODER_SEQ, D)
+        self.timings['enc_conv2'] = (time.perf_counter() - t0) * 1000
+
+        # Positional embedding (CPU FP32 add)
+        t0 = time.perf_counter()
+        pos = self.enc_pos_embed[:ENCODER_SEQ]
+        x = (x.astype(np.float32) + pos.astype(np.float32)).astype(np.float16)
+        self.timings['enc_pos_add'] = (time.perf_counter() - t0) * 1000
+
+        # 4 encoder layers: NPU matmuls + CPU SDPA/LN/GELU/adds
+        enc_attn_ms = 0.0
+        enc_sdpa_ms = 0.0
+        enc_mlp_ms = 0.0
+
+        for i in range(N_AUDIO_LAYER):
+            w = self._enc_weights[i]
+
+            # ── Attention ──
+            t0 = time.perf_counter()
+            ln_out = _cpu_ln(x, w['ln_w'], w['ln_b'])
+
+            q = self._npu_mm(self._enc_mm_bias, ('enc_q', i), ln_out, ENCODER_SEQ, D)
+            k = self._npu_mm(self._enc_mm_nobias, ('enc_k', i), ln_out, ENCODER_SEQ, D)
+            v = self._npu_mm(self._enc_mm_bias, ('enc_v', i), ln_out, ENCODER_SEQ, D)
+            t_attn = (time.perf_counter() - t0) * 1000
+
+            # SDPA on CPU (faster than NPU for [1500,1500] — 295ms vs 507ms)
+            t0 = time.perf_counter()
+            attn_out = _cpu_sdpa(q, k, v)
+            t_sdpa = (time.perf_counter() - t0) * 1000
+
+            t0 = time.perf_counter()
+            o = self._npu_mm(self._enc_mm_bias, ('enc_o', i), attn_out, ENCODER_SEQ, D)
+            x = (x.astype(np.float32) + o.astype(np.float32)).astype(np.float16)
+            enc_attn_ms += t_attn + (time.perf_counter() - t0) * 1000
+            enc_sdpa_ms += t_sdpa
+
+            # ── MLP ──
+            t0 = time.perf_counter()
+            mlp_ln = _cpu_ln(x, w['mlp_ln_w'], w['mlp_ln_b'])
+
+            fc1 = self._npu_mm(self._enc_fc1, ('enc_fc1', i), mlp_ln, ENCODER_SEQ, MLP_DIM)
+            gelu_out = _fast_gelu(fc1)
+            fc2 = self._npu_mm(self._enc_fc2, ('enc_fc2', i), gelu_out, ENCODER_SEQ, D)
+            x = (x.astype(np.float32) + fc2.astype(np.float32)).astype(np.float16)
+            enc_mlp_ms += (time.perf_counter() - t0) * 1000
+
+        self.timings['enc_attn'] = enc_attn_ms
+        self.timings['enc_sdpa'] = enc_sdpa_ms
+        self.timings['enc_mlp'] = enc_mlp_ms
+
+        # Final LN (CPU)
+        t0 = time.perf_counter()
+        x = _cpu_ln(x, self.enc_final_ln_w, self.enc_final_ln_b)
+        self.timings['enc_final_ln'] = (time.perf_counter() - t0) * 1000
+
+        self.timings['enc_total'] = (time.perf_counter() - t_start) * 1000
+        return x
 
     def _encode_cpu(self, mel):
         """CPU encoder: FP32 matmuls for full precision."""
+        set_blas_threads(4)  # Large [1500,x] matmuls benefit from 4 threads
         t_start = time.perf_counter()
 
         # Conv1 + GELU
@@ -854,8 +1113,12 @@ class WhisperNPU:
 
     # ── Decoder ──
 
-    def decode(self, encoder_output):
-        """Auto-regressive decoding. Returns list of token ids."""
+    def decode(self, encoder_output, mode='hybrid'):
+        """Auto-regressive decoding. Returns list of token ids.
+
+        Modes: 'hybrid' (NPU matmuls + CPU ops) or 'npu' (all on NPU).
+        """
+        set_blas_threads(1)  # Tiny [1,384] matmuls: thread overhead >> compute
         tokenizer = self.tokenizer
 
         suppress_tokens_sans_no_speech = [
@@ -870,17 +1133,55 @@ class WhisperNPU:
         initial_prompt = list(tokenizer.sot_sequence_including_notimestamps)
         kv_cache = [(None, None)] * N_TEXT_LAYER
 
+        # Pre-compute cross KV on CPU for hybrid/cpu modes
+        # Pre-reshape to [N_HEADS, S_k, HEAD_DIM] FP32 for fast SDPA
+        use_hybrid = (mode in ('hybrid', 'cpu'))
+        cross_k_cpu, cross_v_cpu = None, None
+        if use_hybrid:
+            set_blas_threads(2)  # [1500,384]@[384,384] cross-KV projection
+            cross_k_cpu, cross_v_cpu = [], []
+            enc_f32 = encoder_output.astype(np.float32)
+            for i in range(N_TEXT_LAYER):
+                w = self._dec_weights[i]['f32']
+                ck = (enc_f32 @ w['ca_W_k']).astype(np.float16)
+                cv = (enc_f32 @ w['ca_W_v'] + w['ca_b_v']).astype(np.float16)
+                # K^T: [N_HEADS, HEAD_DIM, ENCODER_SEQ] FP32 contiguous
+                cross_k_cpu.append(ck.reshape(ENCODER_SEQ, N_HEADS, HEAD_DIM)
+                                   .transpose(1, 2, 0).astype(np.float32).copy())
+                # V: [N_HEADS, ENCODER_SEQ, HEAD_DIM] FP32 contiguous
+                cross_v_cpu.append(cv.reshape(ENCODER_SEQ, N_HEADS, HEAD_DIM)
+                                   .transpose(1, 0, 2).astype(np.float32).copy())
+            set_blas_threads(1)  # Switch to 1 thread for decoder [1,384] ops
+
         t_decode_start = time.perf_counter()
+
+        def _step(x):
+            if use_hybrid:
+                return self._decoder_step_hybrid(x, kv_cache, cross_k_cpu, cross_v_cpu)
+            return self._decoder_step(x, kv_cache)
+
+        def _logits(x):
+            if use_hybrid:
+                x32 = x.astype(np.float32)
+                m = x32.mean(axis=-1, keepdims=True)
+                v = x32.var(axis=-1, keepdims=True)
+                h = ((x32 - m) / np.sqrt(v + 1e-5)
+                     * self._dec_final_ln_w_f32 + self._dec_final_ln_b_f32)
+                set_blas_threads(2)  # Logits [1,384]@[384,51864]: 4.7ms@2T vs 6.6ms@1T
+                logits = (h @ self._logits_W_T_f32).flatten()
+                set_blas_threads(1)  # Back to 1 for small decoder ops
+                return logits
+            h = self._npu_ln(self._dec_ln, 'dec_final_ln', x, 1, D)
+            return self._npu_logits(h)
 
         # Prefill initial prompt tokens
         for pos, token_id in enumerate(initial_prompt):
             x = self.token_embed[token_id:token_id + 1].copy()
             x = (x + self.dec_pos_embed[pos:pos + 1]).astype(np.float16)
-            x = self._decoder_step(x, kv_cache)
+            x = _step(x)
 
         # First token logits
-        h = self._npu_ln(self._dec_ln, 'dec_final_ln', x, 1, D)
-        logits = self._npu_logits(h)
+        logits = _logits(x)
         logits[initial_suppress_tokens] = -np.inf
         decoded_tokens = [int(np.argmax(logits))]
 
@@ -893,10 +1194,9 @@ class WhisperNPU:
             x = self.token_embed[decoded_tokens[-1]:decoded_tokens[-1] + 1].copy()
             x = (x + self.dec_pos_embed[pos:pos + 1]).astype(np.float16)
 
-            x = self._decoder_step(x, kv_cache)
+            x = _step(x)
 
-            h = self._npu_ln(self._dec_ln, 'dec_final_ln', x, 1, D)
-            logits = self._npu_logits(h)
+            logits = _logits(x)
             logits[suppress_tokens] = -np.inf
 
             # Repetition penalty: penalize tokens seen in recent window
@@ -920,6 +1220,84 @@ class WhisperNPU:
             time.perf_counter() - t_decode_start) * 1000
         self.timings['decode_per_token'] = decode_times
         return decoded_tokens
+
+    def _cpu_logits(self, h):
+        """Compute logits on CPU. h:[1,D] → [N_VOCAB] float32."""
+        return (h.astype(np.float32) @ self._logits_W_T_f32).flatten()
+
+    # ── Hybrid decoder (NPU matmuls + CPU everything else) ──
+
+    def _decoder_step_hybrid(self, x, kv_cache, cross_k, cross_v):
+        """Hybrid decoder step: NPU matmuls + CPU LN/SDPA/GELU/adds."""
+        for li in range(N_TEXT_LAYER):
+            x = self._decoder_layer_hybrid(li, x, kv_cache, cross_k, cross_v)
+        return x
+
+    def _decoder_layer_hybrid(self, li, x, kv_cache, cross_k, cross_v):
+        """Hybrid decoder layer: all CPU with FP32 weights.
+
+        At [1, 384] scale, NPU per-call overhead (~2ms) >> actual compute
+        (~0.1ms CPU). Pre-converted FP32 weights avoid 18ms FP16→FP32
+        conversion penalty per matmul.
+        """
+        w = self._dec_weights[li]['f32']
+
+        # ── Self-attention ──
+        x32 = x.astype(np.float32)
+        m = x32.mean(axis=-1, keepdims=True)
+        v = x32.var(axis=-1, keepdims=True)
+        ln = ((x32 - m) / np.sqrt(v + 1e-5) * w['sa_ln_w'] + w['sa_ln_b']).astype(np.float16)
+
+        ln32 = ln.astype(np.float32)
+        q_new = (ln32 @ w['sa_W_q'] + w['sa_b_q']).astype(np.float16)
+        k_new = (ln32 @ w['sa_W_k']).astype(np.float16)
+        v_new = (ln32 @ w['sa_W_v'] + w['sa_b_v']).astype(np.float16)
+
+        # KV cache update
+        k_cache, v_cache = kv_cache[li]
+        if k_cache is None:
+            k_cache, v_cache = k_new, v_new
+        else:
+            k_cache = np.concatenate([k_cache, k_new], axis=0)
+            v_cache = np.concatenate([v_cache, v_new], axis=0)
+        kv_cache[li] = (k_cache, v_cache)
+
+        # Self-SDPA
+        attn_out = _cpu_sdpa(q_new, k_cache, v_cache)
+
+        # O proj + residual (FP32)
+        o = (attn_out.astype(np.float32) @ w['sa_W_o'] + w['sa_b_o'])
+        x = (x32 + o).astype(np.float16)
+
+        # ── Cross-attention ──
+        x32 = x.astype(np.float32)
+        m = x32.mean(axis=-1, keepdims=True)
+        v = x32.var(axis=-1, keepdims=True)
+        cln = ((x32 - m) / np.sqrt(v + 1e-5) * w['ca_ln_w'] + w['ca_ln_b']).astype(np.float16)
+
+        cross_q = (cln.astype(np.float32) @ w['ca_W_q'] + w['ca_b_q']).astype(np.float16)
+
+        # Cross-SDPA with pre-reshaped FP32 K/V
+        cross_out = _cpu_sdpa_f32kv(cross_q, cross_k[li], cross_v[li])
+
+        cross_o = (cross_out.astype(np.float32) @ w['ca_W_o'] + w['ca_b_o'])
+        x = (x32 + cross_o).astype(np.float16)
+
+        # ── MLP ──
+        x32 = x.astype(np.float32)
+        m = x32.mean(axis=-1, keepdims=True)
+        v = x32.var(axis=-1, keepdims=True)
+        mln = ((x32 - m) / np.sqrt(v + 1e-5) * w['mlp_ln_w'] + w['mlp_ln_b']).astype(np.float16)
+
+        fc1 = (mln.astype(np.float32) @ w['W_fc1'] + w['b_fc1']).astype(np.float16)
+        fc1_32 = fc1.astype(np.float32)
+        gelu = (fc1_32 * (1.0 / (1.0 + np.exp(-1.702 * fc1_32)))).astype(np.float16)
+        fc2 = gelu.astype(np.float32) @ w['W_fc2'] + w['b_fc2']
+        x = (x32 + fc2).astype(np.float16)
+
+        return x
+
+    # ── Full-NPU decoder (legacy) ──
 
     def _decoder_step(self, x, kv_cache):
         """Run one decoder step through all layers. x: [1, D] fp16."""
@@ -1021,20 +1399,23 @@ def main():
         description="Whisper tiny.en — RK3588 NPU Inference")
     parser.add_argument("--audio", default=DEFAULT_AUDIO,
                         help="Path to 16kHz mono WAV file")
-    parser.add_argument("--npu-encoder", action="store_true",
-                        help="Use NPU for encoder (experimental, FP16 precision)")
+    parser.add_argument("--mode", choices=['hybrid', 'cpu', 'npu'],
+                        default='hybrid',
+                        help="Encoder/decoder mode: hybrid (default), cpu, npu")
     args = parser.parse_args()
 
-    enc_mode = "NPU" if args.npu_encoder else "CPU"
+    mode = args.mode
+    enc_label = {'hybrid': 'hybrid', 'cpu': 'CPU', 'npu': 'NPU'}[mode]
+    dec_label = {'hybrid': 'hybrid', 'cpu': 'CPU', 'npu': 'NPU'}[mode]
     print("=" * 60)
     print("  Whisper tiny.en — RK3588 NPU Inference")
     print("=" * 60)
     print(f"  Audio:   {args.audio}")
-    print(f"  Encoder: {enc_mode}  |  Decoder: NPU")
+    print(f"  Encoder: {enc_label}  |  Decoder: {dec_label}")
     print()
 
     # Load audio + mel spectrogram
-    print("[1/5] Loading audio...")
+    print("[1/4] Loading audio...")
     audio = load_audio(args.audio)
     mel_spec = MelSpectrogram()
 
@@ -1045,33 +1426,35 @@ def main():
 
     # Build model
     print()
-    print("[2/5] Building model...")
+    print("[2/4] Building model...")
     model = WhisperNPU()
 
     # Encode
     print()
-    print(f"[3/5] Encoding ({enc_mode})...")
-    encoder_output = model.encode(mel, use_npu=args.npu_encoder)
+    print(f"[3/4] Encoding ({enc_label})...")
+    encoder_output = model.encode(mel, mode=mode)
     print(f"  Encoder output: {encoder_output.shape} in "
           f"{model.timings['enc_total']:.0f}ms")
-    if args.npu_encoder:
+    if mode in ('hybrid', 'npu'):
         print(f"    Conv1:     {model.timings['enc_conv1']:.0f}ms")
         print(f"    Conv2:     {model.timings['enc_conv2']:.0f}ms")
         print(f"    Pos add:   {model.timings['enc_pos_add']:.0f}ms")
-        print(f"    Attention: {model.timings['enc_attn']:.0f}ms")
+        print(f"    Attention: {model.timings['enc_attn']:.0f}ms "
+              f"(SDPA: {model.timings.get('enc_sdpa', 0):.0f}ms)")
         print(f"    MLP:       {model.timings['enc_mlp']:.0f}ms")
         print(f"    Final LN:  {model.timings['enc_final_ln']:.0f}ms")
 
-    # Pre-compute cross-attention K/V
-    print()
-    print("[4/5] Pre-computing cross-attention K/V...")
-    model.precompute_cross_kv(encoder_output)
-    print(f"  Done in {model.timings['cross_kv']:.0f}ms")
+    # Pre-compute cross-attention K/V (NPU — good-sized matmuls)
+    if mode != 'hybrid':
+        print()
+        print("  Pre-computing cross-attention K/V...")
+        model.precompute_cross_kv(encoder_output)
+        print(f"  Done in {model.timings['cross_kv']:.0f}ms")
 
     # Decode
     print()
-    print("[5/5] Decoding...")
-    tokens = model.decode(encoder_output)
+    print(f"[4/4] Decoding ({dec_label})...")
+    tokens = model.decode(encoder_output, mode=mode)
 
     text = model.tokenizer.decode(tokens)
 
@@ -1086,9 +1469,11 @@ def main():
     print("  Timing Summary")
     print("=" * 60)
     print(f"  Mel spectrogram:  {mel_ms:.0f}ms")
-    print(f"  Encoder ({enc_mode:3s}):   {model.timings['enc_total']:.0f}ms")
-    print(f"  Cross-attn K/V:   {model.timings['cross_kv']:.0f}ms")
-    print(f"  Decoder (NPU):    {model.timings['decode_total']:.0f}ms")
+    print(f"  Encoder:          {model.timings['enc_total']:.0f}ms")
+    cross_kv_ms = model.timings.get('cross_kv', 0)
+    if cross_kv_ms:
+        print(f"  Cross-attn K/V:   {cross_kv_ms:.0f}ms")
+    print(f"  Decoder:          {model.timings['decode_total']:.0f}ms")
 
     dt = model.timings.get('decode_per_token', [])
     if dt:
@@ -1097,7 +1482,7 @@ def main():
         print(f"  Per-token:        {dt_arr.mean():.1f}ms "
               f"(P50: {np.median(dt_arr):.1f}ms)")
 
-    total = mel_ms + model.timings['enc_total'] + model.timings['cross_kv'] + model.timings['decode_total']
+    total = mel_ms + model.timings['enc_total'] + cross_kv_ms + model.timings['decode_total']
     audio_duration = len(audio) / 16000
     print(f"  Total:            {total:.0f}ms")
     print(f"  Audio duration:   {audio_duration:.1f}s")

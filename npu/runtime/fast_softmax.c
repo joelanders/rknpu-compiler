@@ -377,40 +377,146 @@ int sdpa_fp16_scratch_size(int S, int S_k, int head_dim) {
     return (int)(n_floats * sizeof(float));
 }
 
+/* LayerNorm: y = (x - mean) / sqrt(var + eps) * weight + bias.
+ * Input: FP16 [rows, cols], weight/bias: FP32 [cols], output: FP16 [rows, cols].
+ * Computes in FP32 with NEON vectorization.
+ */
+void layernorm_fp16(const uint16_t *in, uint16_t *out,
+                    const float *weight, const float *bias,
+                    int rows, int cols) {
+    int cols8 = cols & ~7;
+
+    for (int r = 0; r < rows; r++) {
+        const uint16_t *in_row = in + (size_t)r * cols;
+        uint16_t *out_row = out + (size_t)r * cols;
+
+        /* Pass 1: compute mean using NEON */
+        float32x4_t sum_v = vdupq_n_f32(0.0f);
+        float32x4_t sum_v2 = vdupq_n_f32(0.0f);
+        for (int c = 0; c < cols8; c += 8) {
+            float16x8_t h = vld1q_f16((const __fp16 *)(in_row + c));
+            float32x4_t lo = vcvt_f32_f16(vget_low_f16(h));
+            float32x4_t hi = vcvt_f32_f16(vget_high_f16(h));
+            sum_v = vaddq_f32(sum_v, lo);
+            sum_v2 = vaddq_f32(sum_v2, hi);
+        }
+        float sum = vaddvq_f32(sum_v) + vaddvq_f32(sum_v2);
+        for (int c = cols8; c < cols; c++) {
+            __fp16 tmp; memcpy(&tmp, in_row + c, 2);
+            sum += (float)tmp;
+        }
+        float mean = sum / cols;
+
+        /* Pass 2: compute variance */
+        float32x4_t var_v = vdupq_n_f32(0.0f);
+        float32x4_t var_v2 = vdupq_n_f32(0.0f);
+        float32x4_t vmean = vdupq_n_f32(mean);
+        for (int c = 0; c < cols8; c += 8) {
+            float16x8_t h = vld1q_f16((const __fp16 *)(in_row + c));
+            float32x4_t lo = vsubq_f32(vcvt_f32_f16(vget_low_f16(h)), vmean);
+            float32x4_t hi = vsubq_f32(vcvt_f32_f16(vget_high_f16(h)), vmean);
+            var_v = vfmaq_f32(var_v, lo, lo);
+            var_v2 = vfmaq_f32(var_v2, hi, hi);
+        }
+        float variance = (vaddvq_f32(var_v) + vaddvq_f32(var_v2));
+        for (int c = cols8; c < cols; c++) {
+            __fp16 tmp; memcpy(&tmp, in_row + c, 2);
+            float d = (float)tmp - mean;
+            variance += d * d;
+        }
+        variance /= cols;
+        float inv_std = 1.0f / sqrtf(variance + 1e-5f);
+
+        /* Pass 3: normalize, scale, bias, convert back to FP16 */
+        float32x4_t vinv_std = vdupq_n_f32(inv_std);
+        for (int c = 0; c < cols8; c += 8) {
+            float16x8_t h = vld1q_f16((const __fp16 *)(in_row + c));
+            float32x4_t lo = vcvt_f32_f16(vget_low_f16(h));
+            float32x4_t hi = vcvt_f32_f16(vget_high_f16(h));
+
+            lo = vmulq_f32(vsubq_f32(lo, vmean), vinv_std);
+            hi = vmulq_f32(vsubq_f32(hi, vmean), vinv_std);
+
+            float32x4_t w_lo = vld1q_f32(weight + c);
+            float32x4_t w_hi = vld1q_f32(weight + c + 4);
+            float32x4_t b_lo = vld1q_f32(bias + c);
+            float32x4_t b_hi = vld1q_f32(bias + c + 4);
+
+            lo = vfmaq_f32(b_lo, lo, w_lo);
+            hi = vfmaq_f32(b_hi, hi, w_hi);
+
+            float16x8_t h_out = vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi));
+            vst1q_f16((__fp16 *)(out_row + c), h_out);
+        }
+        for (int c = cols8; c < cols; c++) {
+            __fp16 tmp; memcpy(&tmp, in_row + c, 2);
+            float val = ((float)tmp - mean) * inv_std * weight[c] + bias[c];
+            tmp = (__fp16)val;
+            memcpy(out_row + c, &tmp, 2);
+        }
+    }
+}
+
+/* FP32 residual add: out = (a + b) as FP16. a,b: [n] FP16, out: [n] FP16. */
+void residual_add_fp16(const uint16_t *a, const uint16_t *b, uint16_t *out, int n) {
+    int n8 = n & ~7;
+    for (int i = 0; i < n8; i += 8) {
+        float16x8_t ha = vld1q_f16((const __fp16 *)(a + i));
+        float16x8_t hb = vld1q_f16((const __fp16 *)(b + i));
+        float32x4_t a_lo = vcvt_f32_f16(vget_low_f16(ha));
+        float32x4_t a_hi = vcvt_f32_f16(vget_high_f16(ha));
+        float32x4_t b_lo = vcvt_f32_f16(vget_low_f16(hb));
+        float32x4_t b_hi = vcvt_f32_f16(vget_high_f16(hb));
+        float32x4_t s_lo = vaddq_f32(a_lo, b_lo);
+        float32x4_t s_hi = vaddq_f32(a_hi, b_hi);
+        float16x8_t h_out = vcombine_f16(vcvt_f16_f32(s_lo), vcvt_f16_f32(s_hi));
+        vst1q_f16((__fp16 *)(out + i), h_out);
+    }
+    for (int i = n8; i < n; i++) {
+        __fp16 ta, tb;
+        memcpy(&ta, a + i, 2);
+        memcpy(&tb, b + i, 2);
+        __fp16 s = (__fp16)((float)ta + (float)tb);
+        memcpy(out + i, &s, 2);
+    }
+}
+
 /* GELU activation: y = x * sigmoid(1.702 * x).
  *
  * Input:  FP16 array [n_elements]
  * Output: FP16 array [n_elements] (can be same as input)
- * Computes in FP32 using libm expf() for full precision.
- * Still 6x faster than numpy due to avoiding Python/array overhead.
+ * Uses full NEON vectorization: 8 elements at a time with fast exp.
+ * FP16 precision (eps=9.8e-4) dwarfs fast exp error (~1e-6).
  */
 void gelu_fp16(const uint16_t *in, uint16_t *out, int n_elements) {
-    const float c1702 = 1.702f;
-    int n4 = n_elements & ~3;
+    const float32x4_t vc1702 = vdupq_n_f32(1.702f);
+    int n8 = n_elements & ~7;
 
-    for (int i = 0; i < n4; i += 4) {
-        /* Load 4 FP16 values and convert to FP32 */
-        float16x4_t h = vld1_f16((const __fp16 *)(in + i));
-        float32x4_t x = vcvt_f32_f16(h);
+    for (int i = 0; i < n8; i += 8) {
+        /* Load 8 FP16 → 2×4 FP32 */
+        float16x8_t h = vld1q_f16((const __fp16 *)(in + i));
+        float32x4_t x_lo = vcvt_f32_f16(vget_low_f16(h));
+        float32x4_t x_hi = vcvt_f32_f16(vget_high_f16(h));
 
-        /* Compute per-element with precise expf */
-        float xf[4], yf[4];
-        vst1q_f32(xf, x);
-        for (int j = 0; j < 4; j++) {
-            yf[j] = xf[j] / (1.0f + expf(-c1702 * xf[j]));
-        }
+        /* sigmoid(1.702 * x) via fast NEON exp */
+        float32x4_t s_lo = vsigmoidq_f32(vmulq_f32(vc1702, x_lo));
+        float32x4_t s_hi = vsigmoidq_f32(vmulq_f32(vc1702, x_hi));
+
+        /* y = x * sigmoid(1.702 * x) */
+        float32x4_t y_lo = vmulq_f32(x_lo, s_lo);
+        float32x4_t y_hi = vmulq_f32(x_hi, s_hi);
 
         /* Convert back to FP16 and store */
-        float16x4_t h_out = vcvt_f16_f32(vld1q_f32(yf));
-        vst1_f16((__fp16 *)(out + i), h_out);
+        float16x8_t h_out = vcombine_f16(vcvt_f16_f32(y_lo), vcvt_f16_f32(y_hi));
+        vst1q_f16((__fp16 *)(out + i), h_out);
     }
 
     /* Scalar tail */
-    for (int i = n4; i < n_elements; i++) {
+    for (int i = n8; i < n_elements; i++) {
         __fp16 tmp;
         memcpy(&tmp, in + i, 2);
         float x = (float)tmp;
-        float y = x / (1.0f + expf(-c1702 * x));
+        float y = x / (1.0f + expf(-1.702f * x));
         tmp = (__fp16)y;
         memcpy(out + i, &tmp, 2);
     }

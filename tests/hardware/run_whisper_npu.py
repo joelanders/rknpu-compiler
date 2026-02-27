@@ -133,6 +133,45 @@ def _fast_gelu(x):
     # Fallback to numpy
     return _cpu_gelu(x)
 
+
+def _fast_ln(x, weight, bias):
+    """LayerNorm with NEON. x: [M,C] fp16, weight/bias: [C] fp32 → [M,C] fp16."""
+    lib = _load_softmax_lib()
+    if (lib is not None and x.dtype == np.float16 and x.flags['C_CONTIGUOUS']
+            and weight.dtype == np.float32 and bias.dtype == np.float32):
+        if not hasattr(lib, '_ln_ready'):
+            lib.layernorm_fp16.restype = None
+            lib.layernorm_fp16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib._ln_ready = True
+        out = np.empty_like(x)
+        lib.layernorm_fp16(
+            x.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p),
+            weight.ctypes.data_as(ctypes.c_void_p), bias.ctypes.data_as(ctypes.c_void_p),
+            x.shape[0], x.shape[1])
+        return out
+    return _cpu_ln(x, weight, bias)
+
+
+def _fast_add(a, b):
+    """FP32 residual add → FP16. a,b: [M,N] fp16 → [M,N] fp16."""
+    lib = _load_softmax_lib()
+    if (lib is not None and a.dtype == np.float16 and b.dtype == np.float16
+            and a.flags['C_CONTIGUOUS'] and b.flags['C_CONTIGUOUS']
+            and a.shape == b.shape):
+        if not hasattr(lib, '_add_ready'):
+            lib.residual_add_fp16.restype = None
+            lib.residual_add_fp16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            lib._add_ready = True
+        out = np.empty_like(a)
+        lib.residual_add_fp16(
+            a.ctypes.data_as(ctypes.c_void_p), b.ctypes.data_as(ctypes.c_void_p),
+            out.ctypes.data_as(ctypes.c_void_p), a.size)
+        return out
+    return (a.astype(np.float32) + b.astype(np.float32)).astype(np.float16)
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
@@ -921,10 +960,10 @@ class WhisperNPU:
         x = _r(out['out'], ENCODER_SEQ, D)
         self.timings['enc_conv2'] = (time.perf_counter() - t0) * 1000
 
-        # Positional embedding (CPU FP32 add)
+        # Positional embedding add (C NEON)
         t0 = time.perf_counter()
-        pos = self.enc_pos_embed[:ENCODER_SEQ]
-        x = (x.astype(np.float32) + pos.astype(np.float32)).astype(np.float16)
+        pos = self.enc_pos_embed[:ENCODER_SEQ].astype(np.float16)
+        x = _fast_add(x, pos)
         self.timings['enc_pos_add'] = (time.perf_counter() - t0) * 1000
 
         # 4 encoder layers: NPU matmuls + CPU SDPA/LN/GELU/adds
@@ -937,41 +976,41 @@ class WhisperNPU:
 
             # ── Attention ──
             t0 = time.perf_counter()
-            ln_out = _cpu_ln(x, w['ln_w'], w['ln_b'])
+            ln_out = _fast_ln(x, w['ln_w'], w['ln_b'])
 
             q = self._npu_mm(self._enc_mm_bias, ('enc_q', i), ln_out, ENCODER_SEQ, D)
             k = self._npu_mm(self._enc_mm_nobias, ('enc_k', i), ln_out, ENCODER_SEQ, D)
             v = self._npu_mm(self._enc_mm_bias, ('enc_v', i), ln_out, ENCODER_SEQ, D)
             t_attn = (time.perf_counter() - t0) * 1000
 
-            # SDPA on CPU (faster than NPU for [1500,1500] — 295ms vs 507ms)
+            # SDPA on CPU (fused C: SGEMM + NEON softmax, 100ms at 3T)
             t0 = time.perf_counter()
             attn_out = _cpu_sdpa(q, k, v)
             t_sdpa = (time.perf_counter() - t0) * 1000
 
             t0 = time.perf_counter()
             o = self._npu_mm(self._enc_mm_bias, ('enc_o', i), attn_out, ENCODER_SEQ, D)
-            x = (x.astype(np.float32) + o.astype(np.float32)).astype(np.float16)
+            x = _fast_add(x, o)
             enc_attn_ms += t_attn + (time.perf_counter() - t0) * 1000
             enc_sdpa_ms += t_sdpa
 
             # ── MLP ──
             t0 = time.perf_counter()
-            mlp_ln = _cpu_ln(x, w['mlp_ln_w'], w['mlp_ln_b'])
+            mlp_ln = _fast_ln(x, w['mlp_ln_w'], w['mlp_ln_b'])
 
             fc1 = self._npu_mm(self._enc_fc1, ('enc_fc1', i), mlp_ln, ENCODER_SEQ, MLP_DIM)
             gelu_out = _fast_gelu(fc1)
             fc2 = self._npu_mm(self._enc_fc2, ('enc_fc2', i), gelu_out, ENCODER_SEQ, D)
-            x = (x.astype(np.float32) + fc2.astype(np.float32)).astype(np.float16)
+            x = _fast_add(x, fc2)
             enc_mlp_ms += (time.perf_counter() - t0) * 1000
 
         self.timings['enc_attn'] = enc_attn_ms
         self.timings['enc_sdpa'] = enc_sdpa_ms
         self.timings['enc_mlp'] = enc_mlp_ms
 
-        # Final LN (CPU)
+        # Final LN (C NEON)
         t0 = time.perf_counter()
-        x = _cpu_ln(x, self.enc_final_ln_w, self.enc_final_ln_b)
+        x = _fast_ln(x, self.enc_final_ln_w, self.enc_final_ln_b)
         self.timings['enc_final_ln'] = (time.perf_counter() - t0) * 1000
 
         self.timings['enc_total'] = (time.perf_counter() - t_start) * 1000

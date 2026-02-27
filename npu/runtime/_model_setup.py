@@ -212,14 +212,10 @@ def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
         else:
             lut_types.add(name_i)
 
-    if len(lut_types) <= 1:
-        repeat_groups = [
-            (g_start, g_count, g_mask)
-            for g_start, g_count, g_mask in submit_groups
-            if not (g_count == 1 and g_start in lut_upload_indices)
-        ]
-    else:
-        repeat_groups = list(submit_groups)
+    # Always include LUT uploads in repeat groups.  The DPU LUT SRAM is
+    # shared across all models on the same NPU core, so another model's
+    # execution can overwrite the tables between our runs.
+    repeat_groups = list(submit_groups)
 
     # Build cached single-submit group: all repeat tasks in one chain.
     # When CPU cache is valid, we can submit ALL NPU tasks as one ioctl.

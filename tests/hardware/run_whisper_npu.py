@@ -709,8 +709,69 @@ class WhisperNPU:
 
     # ── Encoder ──
 
-    def encode(self, mel):
-        """Run encoder. mel: [3000, 80] float32 → [1500, 384] float16."""
+    def encode(self, mel, use_npu=False):
+        """Run encoder. mel: [3000, 80] float32 → [1500, 384] float16.
+
+        By default uses CPU for FP32 precision (matches reference impl).
+        Set use_npu=True for full NPU encoder (experimental, FP16 only).
+        """
+        if use_npu:
+            return self._encode_npu(mel)
+        return self._encode_cpu(mel)
+
+    def _encode_cpu(self, mel):
+        """CPU encoder: FP32 matmuls for full precision."""
+        t_start = time.perf_counter()
+
+        # Conv1 + GELU
+        N = mel.shape[0]
+        padded = np.pad(mel, ((1, 1), (0, 0)), mode='constant')
+        conv1_in = np.concatenate(
+            [padded[0:N], padded[1:N+1], padded[2:N+2]], axis=1
+        ).astype(np.float16)
+        x = _cpu_mm(conv1_in, self.conv1_W, self.conv1_bias)
+        x = _cpu_gelu(x)
+
+        # Conv2 + GELU
+        padded2 = np.pad(x, ((1, 1), (0, 0)), mode='constant')
+        N2 = x.shape[0]
+        conv2_in = np.concatenate(
+            [padded2[0:N2:2], padded2[1:N2+1:2], padded2[2:N2+2:2]], axis=1
+        ).astype(np.float16)
+        x = _cpu_mm(conv2_in, self.conv2_W, self.conv2_bias)
+        x = _cpu_gelu(x)
+
+        # Positional embedding
+        pos = self.enc_pos_embed[:ENCODER_SEQ]
+        x = (x.astype(np.float32) + pos.astype(np.float32)).astype(np.float16)
+
+        # 4 encoder layers
+        for i in range(N_AUDIO_LAYER):
+            w = self._enc_weights[i]
+
+            # Attention
+            ln = _cpu_ln(x, w['ln_w'], w['ln_b'])
+            q = _cpu_mm(ln, w['W_q'], w['b_q'])
+            k = _cpu_mm(ln, w['W_k'])
+            v = _cpu_mm(ln, w['W_v'], w['b_v'])
+            attn = _cpu_sdpa(q, k, v)
+            o = _cpu_mm(attn, w['W_o'], w['b_o'])
+            x = (x.astype(np.float32) + o.astype(np.float32)).astype(np.float16)
+
+            # MLP
+            mlp_ln = _cpu_ln(x, w['mlp_ln_w'], w['mlp_ln_b'])
+            fc1 = _cpu_mm(mlp_ln, w['W_fc1'], w['b_fc1'])
+            gelu = _cpu_gelu(fc1)
+            fc2 = _cpu_mm(gelu, w['W_fc2'], w['b_fc2'])
+            x = (x.astype(np.float32) + fc2.astype(np.float32)).astype(np.float16)
+
+        x = _cpu_ln(x, self.enc_final_ln_w, self.enc_final_ln_b)
+
+        self.timings['enc_total'] = (time.perf_counter() - t_start) * 1000
+        return x
+
+    def _encode_npu(self, mel):
+        """NPU encoder: all ops on NPU (FP16, experimental)."""
         t_start = time.perf_counter()
 
         # Conv1: pad + shift-concat + matmul + GELU (NPU)
@@ -823,7 +884,7 @@ class WhisperNPU:
         logits[initial_suppress_tokens] = -np.inf
         decoded_tokens = [int(np.argmax(logits))]
 
-        # Auto-regressive decode
+        # Auto-regressive decode with repetition penalty
         decode_times = []
         while len(decoded_tokens) < MAX_DECODE_TOKENS:
             t0 = time.perf_counter()
@@ -837,6 +898,16 @@ class WhisperNPU:
             h = self._npu_ln(self._dec_ln, 'dec_final_ln', x, 1, D)
             logits = self._npu_logits(h)
             logits[suppress_tokens] = -np.inf
+
+            # Repetition penalty: penalize tokens seen in recent window
+            REP_WINDOW = 16
+            REP_PENALTY = 1.2
+            recent = decoded_tokens[-REP_WINDOW:]
+            for tok in set(recent):
+                if logits[tok] > 0:
+                    logits[tok] /= REP_PENALTY
+                else:
+                    logits[tok] *= REP_PENALTY
 
             speech_token = int(np.argmax(logits[:tokenizer.eot]))
             if logits[tokenizer.eot] > logits[speech_token]:
@@ -947,15 +1018,19 @@ def load_audio(filename):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Whisper tiny.en — Full NPU Inference")
+        description="Whisper tiny.en — RK3588 NPU Inference")
     parser.add_argument("--audio", default=DEFAULT_AUDIO,
                         help="Path to 16kHz mono WAV file")
+    parser.add_argument("--npu-encoder", action="store_true",
+                        help="Use NPU for encoder (experimental, FP16 precision)")
     args = parser.parse_args()
 
+    enc_mode = "NPU" if args.npu_encoder else "CPU"
     print("=" * 60)
     print("  Whisper tiny.en — RK3588 NPU Inference")
     print("=" * 60)
-    print(f"  Audio: {args.audio}")
+    print(f"  Audio:   {args.audio}")
+    print(f"  Encoder: {enc_mode}  |  Decoder: NPU")
     print()
 
     # Load audio + mel spectrogram
@@ -975,17 +1050,17 @@ def main():
 
     # Encode
     print()
-    print("[3/5] Encoding...")
-    t0 = time.perf_counter()
-    encoder_output = model.encode(mel)
-    enc_ms = (time.perf_counter() - t0) * 1000
-    print(f"  Encoder output: {encoder_output.shape} in {enc_ms:.0f}ms")
-    print(f"    Conv1:     {model.timings['enc_conv1']:.0f}ms")
-    print(f"    Conv2:     {model.timings['enc_conv2']:.0f}ms")
-    print(f"    Pos add:   {model.timings['enc_pos_add']:.0f}ms")
-    print(f"    Attention: {model.timings['enc_attn']:.0f}ms")
-    print(f"    MLP:       {model.timings['enc_mlp']:.0f}ms")
-    print(f"    Final LN:  {model.timings['enc_final_ln']:.0f}ms")
+    print(f"[3/5] Encoding ({enc_mode})...")
+    encoder_output = model.encode(mel, use_npu=args.npu_encoder)
+    print(f"  Encoder output: {encoder_output.shape} in "
+          f"{model.timings['enc_total']:.0f}ms")
+    if args.npu_encoder:
+        print(f"    Conv1:     {model.timings['enc_conv1']:.0f}ms")
+        print(f"    Conv2:     {model.timings['enc_conv2']:.0f}ms")
+        print(f"    Pos add:   {model.timings['enc_pos_add']:.0f}ms")
+        print(f"    Attention: {model.timings['enc_attn']:.0f}ms")
+        print(f"    MLP:       {model.timings['enc_mlp']:.0f}ms")
+        print(f"    Final LN:  {model.timings['enc_final_ln']:.0f}ms")
 
     # Pre-compute cross-attention K/V
     print()
@@ -996,9 +1071,7 @@ def main():
     # Decode
     print()
     print("[5/5] Decoding...")
-    t0 = time.perf_counter()
     tokens = model.decode(encoder_output)
-    dec_ms = (time.perf_counter() - t0) * 1000
 
     text = model.tokenizer.decode(tokens)
 
@@ -1013,9 +1086,9 @@ def main():
     print("  Timing Summary")
     print("=" * 60)
     print(f"  Mel spectrogram:  {mel_ms:.0f}ms")
-    print(f"  Encoder:          {model.timings['enc_total']:.0f}ms")
+    print(f"  Encoder ({enc_mode:3s}):   {model.timings['enc_total']:.0f}ms")
     print(f"  Cross-attn K/V:   {model.timings['cross_kv']:.0f}ms")
-    print(f"  Decoder:          {model.timings['decode_total']:.0f}ms")
+    print(f"  Decoder (NPU):    {model.timings['decode_total']:.0f}ms")
 
     dt = model.timings.get('decode_per_token', [])
     if dt:

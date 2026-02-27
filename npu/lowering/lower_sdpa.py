@@ -155,6 +155,7 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
     ones_t = Tensor(f"{pfx}_ones", (S_k, D), "float16")
     ctx.npu_graph.derived_weights[ones_t.name] = np.ones((S_k, D), dtype=np.float16)
 
+
     # --- Exp LUT upload (once, at start of Phase 2a) ---
     t_lut_upload = AbstractLutUploadTask(
         op_name=f"{pfx}_exp_lut_upload", activation='exp_neg')
@@ -269,11 +270,17 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             [exp_scores_g, ones_t], [row_sums_g]))
         row_sums_g_list.append(row_sums_g)
 
-    # === Phase 2d: NPU normalize via reciprocal LUT + EW MUL ===
-    # Upload reciprocal LUT once (max_domain = S_k since row_sums ∈ (0, S_k])
+    # === Phase 2d: NPU normalize via reciprocal LUT ===
+    # Row sums after exp + max-subtract are in [1, S_k].  Domain covers
+    # all practical row sums.  The LE table provides fine resolution for
+    # small row sums [0, domain/4] (step=domain/(4*512)), while LO covers
+    # the rest [domain/4, domain].  BN ALU offset shifts the LUT input
+    # so both tables are utilized (without offset, LE is wasted since
+    # reciprocal inputs are always positive).
+    recip_domain = min(float(S_k), 512.0)
     t_recip_upload = AbstractLutUploadTask(
         op_name=f"{pfx}_recip_lut_upload", activation='reciprocal')
-    t_recip_upload.max_domain = float(S_k)
+    t_recip_upload.max_domain = recip_domain
     phase2d_npu.append(t_recip_upload)
 
     # First: all reciprocal LUT executes (batched for fewer submit groups)
@@ -285,7 +292,7 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             op_name=f"{pfx}_recip_lut_exec{g_sfx}",
             C=D, H=S * rep, W=1, activation='reciprocal',
         )
-        t_recip.max_domain = float(S_k)
+        t_recip.max_domain = recip_domain
         t_recip._ir_inputs = [row_sums_g_list[g]]
         t_recip._ir_outputs = [inv_sums_g]
         phase2d_npu.append(t_recip)
@@ -317,7 +324,7 @@ def _lower_gqa_sdpa_npu(op: GroupQueryAttentionOp, ctx: LoweringContext):
             phase2d_npu.append(t)
         inv_sums_g_list[g] = refined
 
-    # Then: all EW MULs (can be PC-chained in one submit group)
+    # Then: all EW MULs to normalize (can be PC-chained in one submit group)
     for g in range(kv_num_heads):
         g_sfx = f"_g{g}"
         out_g = Tensor(f"{pfx}_out{g_sfx}", (S * rep, D), "float16")

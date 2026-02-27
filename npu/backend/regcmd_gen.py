@@ -460,14 +460,6 @@ def _reciprocal_bn_mul_cfg(max_domain):
     prescale = 16384.0 / max_domain
     prescale_fp16 = int(np.array([prescale], dtype=np.float16).view(np.uint16)[0])
     return prescale_fp16 << 16
-
-def _gelu_bn_mul_cfg():
-    """Compute BN_MUL_CFG for GELU: sigmoid prescale * 1.702."""
-    sig_u16 = 0x6912  # sigmoid prescale as FP16 uint16
-    sig_f = float(np.array([sig_u16], dtype=np.uint16).view(np.float16)[0])
-    gelu_f = sig_f * 1.702
-    gelu_u16 = int(np.array([gelu_f], dtype=np.float16).view(np.uint16)[0])
-    return gelu_u16 << 16
 from .lut_tables import EXP_NEG_LUT_SHIFT as _EXP_NEG_SHIFT
 
 _LUT_EXECUTE_PARAMS = {
@@ -476,11 +468,11 @@ _LUT_EXECUTE_PARAMS = {
     'rsqrt':   dict(bn_mul_cfg=0x70000000, ew_cfg=0x300,
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
-    'exp':     dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,  # prescale=2048 → range [-8,8]
+    'exp':     dict(bn_mul_cfg=0x64000000, ew_cfg=0x300,  # prescale=1024 → range [-16,16]
                     out_cvt_shift=0x0000C000,  # shift=12 (table scale=4096)
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
-    'exp_neg': dict(bn_mul_cfg=0x68000000, ew_cfg=0x300,  # as 'exp', inputs <= 0 only
+    'exp_neg': dict(bn_mul_cfg=0x64000000, ew_cfg=0x300,  # as 'exp', inputs <= 0 only
                     out_cvt_shift=_EXP_NEG_SHIFT << 12,  # table scale 2^15
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
@@ -489,9 +481,11 @@ _LUT_EXECUTE_PARAMS = {
                        out_cvt_shift=0x0000C000,  # shift=12 (scale=4096)
                        lut_le_slope_scale=0, lut_le_slope_shift=0,
                        lut_lo_slope_scale=0, lut_lo_slope_shift=0),
-    # GELU ≈ x * sigmoid(1.702 * x): sigmoid LUT with prescale *= 1.702
-    'gelu': dict(bn_mul_cfg=_gelu_bn_mul_cfg(), ew_cfg=0x300,
-                 lut_le_slope_scale=0x5A43, lut_le_slope_shift=0x16),
+    # GELU ≈ x * sigmoid(1.702 * x): 1.702 pre-baked into table data,
+    # prescale=1024 maps input domain ±16 to LUT index range ±16384.
+    # Wider domain avoids LO overflow for FC1 outputs up to ±16.
+    'gelu': dict(bn_mul_cfg=0x64000000, ew_cfg=0x300,  # prescale=1024, domain ±16
+                 lut_le_slope_scale=0, lut_le_slope_shift=0),
 }
 
 
@@ -753,8 +747,8 @@ class RegCmdGenerator:
 
         # Map op_type to EW operation
         op_type = task.op_type.lower()
-        if op_type not in ('add', 'mul', 'sub'):
-            raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'add', 'mul' or 'sub'")
+        if op_type not in ('add', 'mul', 'sub', 'max'):
+            raise ValueError(f"Unsupported elementwise op '{task.op_type}', expected 'add', 'mul', 'sub', or 'max'")
 
         # Broadcast mode: set EW_SURF_STRIDE=0 so source B channel group 0
         # is repeated for every output channel group.
@@ -1064,7 +1058,10 @@ class RegCmdGenerator:
             Any valid DMA buffer for the dummy cube src/dst.
         """
         activation = getattr(abstract_task, 'activation', 'sigmoid')
-        if activation in ('sigmoid', 'gelu'):
+        if activation == 'gelu':
+            from .lut_tables import GELU_SIGMOID_LE_TABLE, GELU_SIGMOID_LO_TABLE
+            le_table, lo_table = GELU_SIGMOID_LE_TABLE, GELU_SIGMOID_LO_TABLE
+        elif activation == 'sigmoid':
             from .lut_tables import SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
             le_table, lo_table = SIGMOID_LE_TABLE, SIGMOID_LO_TABLE
         elif activation == 'rsqrt':

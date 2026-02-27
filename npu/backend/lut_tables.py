@@ -239,21 +239,61 @@ SIGMOID_LO_TABLE = [
     0x7FC4,
 ]
 # ---------------------------------------------------------------------------
+# GELU sigmoid LUT tables: sigmoid(1.702 * x) pre-baked into table data
+# ---------------------------------------------------------------------------
+# The 1.702 factor is baked into the TABLE instead of the prescale.
+# Uses the same prescale as sigmoid (2596.0 → domain ±6.31), so prescaled
+# values stay in the same safe range as sigmoid.  This avoids LE slope
+# extrapolation overflow that occurs when prescale *= 1.702 pushes
+# prescaled values far below LE_START for FC1 outputs > ±7.4.
+#
+# Domain: ±16.0 (prescale=1024).  This covers FC1 outputs up to ±16
+# without LO overflow.  Beyond ±16, sigmoid(1.702*x) is saturated
+# (≈0 or ≈1) and the hardware clamps LE underflow to 0 correctly.
+# 96 table entries span the sigmoid transition region (x ∈ [-3,3]),
+# providing sufficient resolution for FP16 accuracy.
+#
+# LE table: sigmoid(1.702 * x) for x in [-16, 0]
+# LO table: sigmoid(1.702 * x) for x in [0, 16]
+
+_GELU_SIGMOID_DOMAIN = 16.0  # prescale=1024, domain ±16
+
+GELU_SIGMOID_LE_TABLE = []
+for _i in range(513):
+    _x = -_GELU_SIGMOID_DOMAIN + (_i / 512.0) * _GELU_SIGMOID_DOMAIN
+    _sig = 1.0 / (1.0 + np.exp(-1.702 * _x))
+    GELU_SIGMOID_LE_TABLE.append(min(0x7FFF, int(round(_sig * 32768))))
+
+GELU_SIGMOID_LO_TABLE = []
+for _i in range(513):
+    _x = (_i / 512.0) * _GELU_SIGMOID_DOMAIN
+    _sig = 1.0 / (1.0 + np.exp(-1.702 * _x))
+    GELU_SIGMOID_LO_TABLE.append(min(0x7FFF, int(round(_sig * 32768))))
+
+# Sanity: midpoint is sigmoid(0) = 0.5
+assert GELU_SIGMOID_LE_TABLE[512] == 16384  # sigmoid(0) * 32768
+assert GELU_SIGMOID_LO_TABLE[0] == 16384
+
+
+# ---------------------------------------------------------------------------
 # Exp() LUT tables (513 entries each, uint16 — DPU integer format)
 # ---------------------------------------------------------------------------
-# LE covers negative domain: exp(x) for x in [-8, 0], 513 entries.
-# LO covers positive domain: exp(x) for x in [0, 8], 513 entries.
-# BN prescale = 2048.0 maps input range [-8, 8] → LUT index range [-16384, 16384].
+# LE covers negative domain: exp(x) for x in [-16, 0], 513 entries.
+# LO covers positive domain: exp(x) for x in [0, 16], 513 entries.
+# BN prescale = 1024.0 maps input range [-16, 16] → LUT index range [-16384, 16384].
 #
-# Table scale = 1024 (not 4096) so that exp(-8) * 1024 ≈ 0.34 rounds to 0.
-# This is critical for SDPA softmax: with slope=0, inputs below -8 return
-# LE[0].  With scale=4096, LE[0]=1 and OUT_CVT offset=1 gave (1-1)/4096=0
-# which seemed fine, but scale=1024 + offset=0 is more robust — LE[0]=0
-# gives exactly 0 output, no risk of sign errors from offset subtraction.
-# OUT_CVT shift=10 compensates: output ≈ table_value / 1024 = exp(x).
-# Relative interpolation precision is identical to scale=4096 (~1.6%).
+# Table scale = 4096, OUT_CVT shift=12: output ≈ table_value / 4096 = exp(x).
+#
+# Domain ±16 is critical for SDPA softmax.  After per-row max subtraction,
+# attention scores can reach -50 or below for large Q/K values (e.g. Whisper
+# encoder with S_k=750).  With the old ±8 domain, LE[0]=exp(-8)*4096=1 gave
+# nonzero output (1/4096=0.000244) for ALL values below -8, inflating softmax
+# row sums and corrupting attention weights.  With ±16, LE[0]=exp(-16)*4096≈0,
+# so far-negative scores correctly contribute zero to the softmax.
+# Resolution in [-8,0] drops from 64 to 32 entries/unit but interpolation
+# error stays below 0.05% for the smooth exp() function.
 _EXP_LUT_SCALE = 4096
-_EXP_LUT_RANGE = 8.0  # half-range: LE covers [-8, 0], LO covers [0, 8]
+_EXP_LUT_RANGE = 16.0  # half-range: LE covers [-16, 0], LO covers [0, 16]
 
 EXP_LE_TABLE = []
 for _i in range(513):

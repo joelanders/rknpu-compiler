@@ -510,6 +510,20 @@ def _cpu_sdpa_normalize(inputs, params):
     return [(unnorm_out / row_sums).astype(np.float16)]
 
 
+def _cpu_sdpa_neg_log(inputs, params):
+    """Compute -log(row_sums) for exp-based reciprocal on NPU.
+
+    inputs[0]: row_sums [S*rep, D] (each channel has same value per row)
+    Returns -log(row_sums) in FP16, suitable for exp() LUT to compute 1/row_sums.
+
+    The exp LUT (already in SRAM from Phase 2a) computes exp(-log(x)) = 1/x.
+    This avoids the reciprocal LUT which has catastrophic error (~200%) for
+    small row_sums (peaky softmax) when max_domain is large (e.g. S_k=750).
+    """
+    row_sums = inputs[0].astype(np.float32, copy=False)
+    return [(-np.log(np.maximum(row_sums, 1e-6))).astype(np.float16)]
+
+
 CPU_OPS = {
     'softmax': _cpu_softmax,
     'silu': _cpu_silu,
@@ -547,4 +561,5 @@ CPU_OPS = {
     'sdpa_normalize': _cpu_sdpa_normalize,
     'sdpa_max_subtract': _cpu_sdpa_max_subtract,
     'sdpa_max_subtract_exp': _cpu_sdpa_max_subtract_exp,
+    'sdpa_neg_log': _cpu_sdpa_neg_log,
 }

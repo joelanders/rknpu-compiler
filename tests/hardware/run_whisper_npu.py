@@ -508,6 +508,94 @@ def build_gelu_graph(M, N):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Fused encoder graphs — minimize NPU submit count
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_enc_ln_qkv_graph(S, D_in):
+    """Fused LN → Q/K/V projections (1 NPU submit instead of 4).
+
+    Whisper attention: Q has bias, K has NO bias, V has bias.
+
+    Inputs:  x [S, D]
+    Weights: ln_w [D], ln_b [D], W_q [D,D], b_q [D], W_k [D,D], W_v [D,D], b_v [D]
+    Outputs: q [S, D], k [S, D], v [S, D]
+    """
+    from npu.ir.graph import OpGraph
+    from npu.ir.ops import LayerNormOp, MatmulOp
+
+    g = OpGraph()
+    x    = _t("x", (S, D_in))
+    ln_w = _t("ln_w", (D_in,))
+    ln_b = _t("ln_b", (D_in,))
+    ln_o = _t("ln_out", (S, D_in))
+
+    W_q  = _t("W_q", (D_in, D_in))
+    b_q  = _t("b_q", (D_in,))
+    W_k  = _t("W_k", (D_in, D_in))
+    W_v  = _t("W_v", (D_in, D_in))
+    b_v  = _t("b_v", (D_in,))
+
+    q = _t("q", (S, D_in))
+    k = _t("k", (S, D_in))
+    v = _t("v", (S, D_in))
+
+    for t in [x, ln_w, ln_b, W_q, b_q, W_k, W_v, b_v]:
+        g.add_tensor(t)
+
+    g.add_op(LayerNormOp(name="ln", input=x, output=ln_o,
+                          normalized_shape=(D_in,), weight=ln_w, bias=ln_b))
+    g.add_op(MatmulOp(name="q_proj", A=ln_o, B=W_q, C=q, bias=b_q))
+    g.add_op(MatmulOp(name="k_proj", A=ln_o, B=W_k, C=k))
+    g.add_op(MatmulOp(name="v_proj", A=ln_o, B=W_v, C=v, bias=b_v))
+
+    g.set_inputs(["x"])
+    g.set_outputs(["q", "k", "v"])
+    return g
+
+
+def build_enc_mlp_noadd_graph(S, D_in, MLP):
+    """Fused MLP: LN → FC1 → GELU → FC2 (1 NPU submit, NO residual add).
+
+    Residual add stays on CPU (C NEON FP32) to avoid FP16 precision compounding
+    across encoder layers.
+
+    Inputs:  x [S, D]
+    Weights: ln_w [D], ln_b [D], W_fc1 [D, MLP], b_fc1 [MLP],
+             W_fc2 [MLP, D], b_fc2 [D]
+    Outputs: fc2_out [S, D]
+    """
+    from npu.ir.graph import OpGraph
+    from npu.ir.ops import LayerNormOp, MatmulOp, GeluOp
+
+    g = OpGraph()
+    x     = _t("x", (S, D_in))
+    ln_w  = _t("ln_w", (D_in,))
+    ln_b  = _t("ln_b", (D_in,))
+    W_fc1 = _t("W_fc1", (D_in, MLP))
+    b_fc1 = _t("b_fc1", (MLP,))
+    W_fc2 = _t("W_fc2", (MLP, D_in))
+    b_fc2 = _t("b_fc2", (D_in,))
+
+    ln_o   = _t("ln_out", (S, D_in))
+    fc1_o  = _t("fc1_out", (S, MLP))
+    gelu_o = _t("gelu_out", (S, MLP))
+    fc2_o  = _t("fc2_out", (S, D_in))
+
+    for t in [x, ln_w, ln_b, W_fc1, b_fc1, W_fc2, b_fc2]:
+        g.add_tensor(t)
+
+    g.add_op(LayerNormOp(name="ln", input=x, output=ln_o,
+                          normalized_shape=(D_in,), weight=ln_w, bias=ln_b))
+    g.add_op(MatmulOp(name="fc1", A=ln_o, B=W_fc1, C=fc1_o, bias=b_fc1))
+    g.add_op(GeluOp(name="gelu", input=fc1_o, output=gelu_o))
+    g.add_op(MatmulOp(name="fc2", A=gelu_o, B=W_fc2, C=fc2_o, bias=b_fc2))
+
+    g.set_inputs(["x"])
+    g.set_outputs(["fc2_out"])
+    return g
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # NPU SDPA cache
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -726,17 +814,48 @@ class WhisperNPU:
             build_matmul_gelu_graph(ENCODER_SEQ, D * 3, D),
             {'B': self.conv2_W, 'bias': self.conv2_bias}, dev)
 
-        # ── Encoder pos add (NPU) ──
+        # ── Fused encoder graphs (3 NPU submits per layer instead of 6+) ──
+        w0 = self._enc_weights[0]
+
+        # LN + QKV: 1 submit produces q, k, v
+        self._enc_ln_qkv = NPUModel(
+            build_enc_ln_qkv_graph(ENCODER_SEQ, D),
+            {'ln_w': w0['ln_w'], 'ln_b': w0['ln_b'],
+             'W_q': w0['W_q'], 'b_q': w0['b_q'],
+             'W_k': w0['W_k'],
+             'W_v': w0['W_v'], 'b_v': w0['b_v']}, dev)
+        self._enc_ln_qkv.snapshot(('enc_ln_qkv', 0))
+        for i in range(1, N_AUDIO_LAYER):
+            w = self._enc_weights[i]
+            self._enc_ln_qkv.repack_and_snapshot(('enc_ln_qkv', i), {
+                'ln_w': w['ln_w'], 'ln_b': w['ln_b'],
+                'W_q': w['W_q'], 'b_q': w['b_q'],
+                'W_k': w['W_k'],
+                'W_v': w['W_v'], 'b_v': w['b_v']})
+
+        # Fused MLP (no residual add — that stays on CPU for FP32 precision):
+        # LN + FC1 + GELU + FC2: 1 submit
+        self._enc_mlp = NPUModel(
+            build_enc_mlp_noadd_graph(ENCODER_SEQ, D, MLP_DIM),
+            {'ln_w': w0['mlp_ln_w'], 'ln_b': w0['mlp_ln_b'],
+             'W_fc1': w0['W_fc1'], 'b_fc1': w0['b_fc1'],
+             'W_fc2': w0['W_fc2'], 'b_fc2': w0['b_fc2']}, dev)
+        self._enc_mlp.snapshot(('enc_mlp', 0))
+        for i in range(1, N_AUDIO_LAYER):
+            w = self._enc_weights[i]
+            self._enc_mlp.repack_and_snapshot(('enc_mlp', i), {
+                'ln_w': w['mlp_ln_w'], 'ln_b': w['mlp_ln_b'],
+                'W_fc1': w['W_fc1'], 'b_fc1': w['b_fc1'],
+                'W_fc2': w['W_fc2'], 'b_fc2': w['b_fc2']})
+
+        # ── Legacy separate models (for NPU-only encoder + cross-KV) ──
         self._enc_add = NPUModel(
             build_add_graph(ENCODER_SEQ, D), {}, dev)
 
-        # ── Encoder matmul [1500, 384] @ [384, 384] with bias ──
-        w0 = self._enc_weights[0]
         self._enc_mm_bias = NPUModel(
             build_matmul_graph(ENCODER_SEQ, D, D, has_bias=True),
             {'B': w0['W_q'], 'bias': w0['b_q']}, dev)
         self._enc_mm_bias.snapshot(('enc_q', 0))
-        # Snapshot all encoder Q/V/O projections (all [384,384] with bias)
         for i in range(N_AUDIO_LAYER):
             w = self._enc_weights[i]
             if i > 0:
@@ -744,7 +863,6 @@ class WhisperNPU:
             self._enc_mm_bias.repack_and_snapshot(('enc_v', i), {'B': w['W_v'], 'bias': w['b_v']})
             self._enc_mm_bias.repack_and_snapshot(('enc_o', i), {'B': w['W_o'], 'bias': w['b_o']})
 
-        # ── Encoder matmul [1500, 384] @ [384, 384] no bias (K projection) ──
         self._enc_mm_nobias = NPUModel(
             build_matmul_graph(ENCODER_SEQ, D, D, has_bias=False),
             {'B': w0['W_k']}, dev)
@@ -753,7 +871,6 @@ class WhisperNPU:
             self._enc_mm_nobias.repack_and_snapshot(
                 ('enc_k', i), {'B': self._enc_weights[i]['W_k']})
 
-        # ── Encoder LayerNorm [1500, 384] ──
         self._enc_ln = NPUModel(
             build_layernorm_graph(ENCODER_SEQ, D),
             {'w': w0['ln_w'], 'b': w0['ln_b']}, dev)
@@ -763,11 +880,9 @@ class WhisperNPU:
             if i > 0:
                 self._enc_ln.repack_and_snapshot(('enc_attn_ln', i), {'w': w['ln_w'], 'b': w['ln_b']})
             self._enc_ln.repack_and_snapshot(('enc_mlp_ln', i), {'w': w['mlp_ln_w'], 'b': w['mlp_ln_b']})
-        # Final encoder LN
         self._enc_ln.repack_and_snapshot('enc_final_ln',
             {'w': self.enc_final_ln_w, 'b': self.enc_final_ln_b})
 
-        # ── Encoder FC1 [1500, 384] @ [384, 1536] ──
         self._enc_fc1 = NPUModel(
             build_matmul_graph(ENCODER_SEQ, D, MLP_DIM, has_bias=True),
             {'B': w0['W_fc1'], 'bias': w0['b_fc1']}, dev)
@@ -776,11 +891,9 @@ class WhisperNPU:
             w = self._enc_weights[i]
             self._enc_fc1.repack_and_snapshot(('enc_fc1', i), {'B': w['W_fc1'], 'bias': w['b_fc1']})
 
-        # ── Encoder GELU [1500, 1536] ──
         self._enc_gelu = NPUModel(
             build_gelu_graph(ENCODER_SEQ, MLP_DIM), {}, dev)
 
-        # ── Encoder FC2 [1500, 1536] @ [1536, 384] ──
         self._enc_fc2 = NPUModel(
             build_matmul_graph(ENCODER_SEQ, MLP_DIM, D, has_bias=True),
             {'B': w0['W_fc2'], 'bias': w0['b_fc2']}, dev)
@@ -929,11 +1042,15 @@ class WhisperNPU:
         return self._encode_hybrid(mel)
 
     def _encode_hybrid(self, mel):
-        """Hybrid encoder: NPU matmuls + CPU SDPA/LN/GELU/adds (FP32).
+        """Hybrid encoder: fused NPU graphs + CPU SDPA + CPU residual adds.
 
-        NPU for compute-heavy matmuls (Q/K/V/O/FC1/FC2 projections),
-        CPU for precision-sensitive ops and SDPA (where CPU SDPA at 2 threads
-        is faster than NPU SDPA due to NPU phase overhead).
+        Per layer:
+          1. LN+QKV (1 NPU submit → q, k, v)
+          2. CPU SDPA (fused C: SGEMM + NEON softmax)
+          3. O proj (1 NPU submit via legacy matmul model)
+          4. CPU residual add (C NEON FP32 — avoids FP16 precision compounding)
+          5. MLP: LN+FC1+GELU+FC2 (1 NPU submit, no residual add)
+          6. CPU residual add (C NEON FP32)
         """
         set_blas_threads(3)  # 3 threads optimal for SDPA SGEMM on A76 cores
         t_start = time.perf_counter()
@@ -966,49 +1083,45 @@ class WhisperNPU:
         x = _fast_add(x, pos)
         self.timings['enc_pos_add'] = (time.perf_counter() - t0) * 1000
 
-        # 4 encoder layers: NPU matmuls + CPU SDPA/LN/GELU/adds
+        # 4 encoder layers: 3 NPU submits + CPU SDPA + CPU residual adds
         enc_attn_ms = 0.0
         enc_sdpa_ms = 0.0
         enc_mlp_ms = 0.0
 
         for i in range(N_AUDIO_LAYER):
-            w = self._enc_weights[i]
-
-            # ── Attention ──
+            # ── Fused LN+QKV (1 NPU submit) ──
             t0 = time.perf_counter()
-            ln_out = _fast_ln(x, w['ln_w'], w['ln_b'])
-
-            q = self._npu_mm(self._enc_mm_bias, ('enc_q', i), ln_out, ENCODER_SEQ, D)
-            k = self._npu_mm(self._enc_mm_nobias, ('enc_k', i), ln_out, ENCODER_SEQ, D)
-            v = self._npu_mm(self._enc_mm_bias, ('enc_v', i), ln_out, ENCODER_SEQ, D)
+            qkv = self._enc_ln_qkv.run(('enc_ln_qkv', i), x=x)
+            q = _r(qkv['q'], ENCODER_SEQ, D)
+            k = _r(qkv['k'], ENCODER_SEQ, D)
+            v = _r(qkv['v'], ENCODER_SEQ, D)
             t_attn = (time.perf_counter() - t0) * 1000
 
-            # SDPA on CPU (fused C: SGEMM + NEON softmax, 100ms at 3T)
+            # ── CPU SDPA (fused C: SGEMM + NEON softmax) ──
             t0 = time.perf_counter()
             attn_out = _cpu_sdpa(q, k, v)
             t_sdpa = (time.perf_counter() - t0) * 1000
 
+            # ── O proj (1 NPU submit) + CPU residual add ──
             t0 = time.perf_counter()
-            o = self._npu_mm(self._enc_mm_bias, ('enc_o', i), attn_out, ENCODER_SEQ, D)
-            x = _fast_add(x, o)
+            o = self._npu_mm(self._enc_mm_bias, ('enc_o', i),
+                             attn_out, ENCODER_SEQ, D)
+            x = _fast_add(o, x)
             enc_attn_ms += t_attn + (time.perf_counter() - t0) * 1000
             enc_sdpa_ms += t_sdpa
 
-            # ── MLP ──
+            # ── Fused MLP: LN+FC1+GELU+FC2 (1 NPU submit) + CPU residual add ──
             t0 = time.perf_counter()
-            mlp_ln = _fast_ln(x, w['mlp_ln_w'], w['mlp_ln_b'])
-
-            fc1 = self._npu_mm(self._enc_fc1, ('enc_fc1', i), mlp_ln, ENCODER_SEQ, MLP_DIM)
-            gelu_out = _fast_gelu(fc1)
-            fc2 = self._npu_mm(self._enc_fc2, ('enc_fc2', i), gelu_out, ENCODER_SEQ, D)
-            x = _fast_add(x, fc2)
+            mlp_out = self._enc_mlp.run(('enc_mlp', i), x=x)
+            fc2 = _r(mlp_out['fc2_out'], ENCODER_SEQ, D)
+            x = _fast_add(fc2, x)
             enc_mlp_ms += (time.perf_counter() - t0) * 1000
 
         self.timings['enc_attn'] = enc_attn_ms
         self.timings['enc_sdpa'] = enc_sdpa_ms
         self.timings['enc_mlp'] = enc_mlp_ms
 
-        # Final LN (C NEON)
+        # Final LN (C NEON — cheap and avoids one more NPU submit)
         t0 = time.perf_counter()
         x = _fast_ln(x, self.enc_final_ln_w, self.enc_final_ln_b)
         self.timings['enc_final_ln'] = (time.perf_counter() - t0) * 1000
@@ -1393,7 +1506,8 @@ class WhisperNPU:
 
     def close(self):
         """Release all NPU resources."""
-        for attr in ['_conv1', '_conv2', '_enc_add', '_enc_mm_bias',
+        for attr in ['_conv1', '_conv2', '_enc_ln_qkv', '_enc_mlp',
+                     '_enc_add', '_enc_mm_bias',
                      '_enc_mm_nobias', '_enc_ln', '_enc_fc1', '_enc_gelu',
                      '_enc_fc2', '_dec_ln', '_dec_mm_bias', '_dec_mm_nobias',
                      '_dec_fc1', '_dec_gelu', '_dec_fc2', '_dec_add']:

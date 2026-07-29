@@ -15,9 +15,11 @@ import sys
 import time
 import signal
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+sys.path.insert(0, os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
 
 import numpy as np
+import pytest
 
 from npu.ir.tensors import Tensor
 from npu.ir.graph import OpGraph
@@ -69,8 +71,22 @@ def build_chain_graph(M, K, N):
     return g
 
 
+RTOL = 0.02
+
+# (M, K, N, label)
+CHAIN_CASES = [
+    (1, 64, 32, "tiny"),
+    (1, 128, 64, "K=128 N=64"),
+    (4, 64, 32, "M=4 batch"),
+    (1, 256, 128, "K=256 N=128"),
+    (1, 512, 256, "medium"),
+    (1, 1024, 512, "LLM-like"),
+    (1, 2048, 512, "large: K=2048"),
+]
+
+
 def run_test(M, K, N, label=""):
-    """Run INT8 matmul → EW Mul chain and verify against CPU reference."""
+    """Run INT8 matmul → EW Mul chain; return (out_f32, ref)."""
     print(f"\n  [{label}] A({M},{K}) @ B({K},{N}) * scale({M},{N})")
 
     # Small deterministic values (avoid FP16 overflow)
@@ -101,7 +117,7 @@ def run_test(M, K, N, label=""):
     out_f32 = out.astype(np.float32)
 
     # Check correctness
-    ok = np.allclose(out_f32.flat[:8], ref.flat[:8], rtol=0.02)
+    ok = np.allclose(out_f32.flat[:8], ref.flat[:8], rtol=RTOL)
     status = "PASS" if ok else "FAIL"
 
     print(f"    NPU output[:4]: {out_f32.flat[:4]}")
@@ -111,7 +127,7 @@ def run_test(M, K, N, label=""):
 
     cm.close()
     dev.close()
-    return ok
+    return out_f32, ref
 
 
 def run_standalone_matmul(M, K, N, label="standalone"):
@@ -145,7 +161,7 @@ def run_standalone_matmul(M, K, N, label="standalone"):
 
     out = result['C'].astype(np.float32)
     expected = float(a_val * w_val * K)
-    ok = np.allclose(out.flat[:4], expected, rtol=0.02)
+    ok = np.allclose(out.flat[:4], expected, rtol=RTOL)
     status = "PASS" if ok else "FAIL"
 
     print(f"    Output[:4]: {out.flat[:4]}  expected={expected}  [{status}]")
@@ -153,7 +169,26 @@ def run_standalone_matmul(M, K, N, label="standalone"):
 
     cm.close()
     dev.close()
-    return ok
+    return out, expected
+
+
+@pytest.mark.hw
+def test_int8_standalone_matmul():
+    """A standalone INT8 matmul with FP16 output must be numerically right."""
+    out, expected = run_standalone_matmul(1, 64, 32)
+    np.testing.assert_allclose(
+        out.flat[:4], expected, rtol=RTOL,
+        err_msg="standalone INT8 matmul output differs from reference")
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("M,K,N,label", CHAIN_CASES)
+def test_int8_matmul_ew_chain(M, K, N, label):
+    """INT8 matmul FP16 output must feed an EW Mul in the same graph."""
+    out_f32, ref = run_test(M, K, N, label)
+    np.testing.assert_allclose(
+        out_f32.flat[:8], ref.flat[:8], rtol=RTOL,
+        err_msg=f"INT8 matmul -> EW Mul chain ({label}) differs from reference")
 
 
 def main():
@@ -170,7 +205,8 @@ def main():
     print("-" * 60)
     print("  Sanity check: standalone INT8 matmul")
     print("-" * 60)
-    ok0 = run_standalone_matmul(1, 64, 32)
+    _out0, _exp0 = run_standalone_matmul(1, 64, 32)
+    ok0 = bool(np.allclose(_out0.flat[:4], _exp0, rtol=RTOL))
 
     # Chained tests
     print()
@@ -178,20 +214,11 @@ def main():
     print("  Chained: INT8 matmul → EW Mul (dequant scale)")
     print("-" * 60)
 
-    tests = [
-        (1, 64, 32, "tiny"),
-        (1, 128, 64, "K=128 N=64"),
-        (4, 64, 32, "M=4 batch"),
-        (1, 256, 128, "K=256 N=128"),
-        (1, 512, 256, "medium"),
-        (1, 1024, 512, "LLM-like"),
-        (1, 2048, 512, "large: K=2048"),
-    ]
-
     results = []
-    for M, K, N, label in tests:
+    for M, K, N, label in CHAIN_CASES:
         try:
-            ok = run_test(M, K, N, label)
+            out_f32, ref = run_test(M, K, N, label)
+            ok = bool(np.allclose(out_f32.flat[:8], ref.flat[:8], rtol=RTOL))
             results.append((label, ok))
         except Exception as e:
             print(f"    EXCEPTION: {e}")

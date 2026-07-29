@@ -14,8 +14,9 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
 
-from conftest import cpu_rmsnorm
+from conftest import cpu_rmsnorm, as_2d
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import RMSNormOp
@@ -23,8 +24,23 @@ from npu.ir.graph import OpGraph
 from npu.runtime.compiled import CompiledModel
 
 
-def test_rmsnorm(M, K, eps=1e-5, label=""):
-    """Test NPU RMSNorm decomposition against CPU reference."""
+MAX_ERR_TOL = 0.02
+MEAN_ERR_TOL = 0.005
+
+# (M, K, label) — the shapes the runners actually use.
+RMSNORM_CASES = [
+    (1, 576, "Decode (SmolVLM)"),
+    (64, 576, "Prefill (SmolVLM)"),
+    (1, 128, "Minimal K"),
+    (1, 2048, "SmolVLM2 decode (K=2048)"),
+]
+
+
+def _run_rmsnorm(M, K, eps=1e-5, label=""):
+    """Run NPU RMSNorm against the CPU reference.
+
+    Returns (max_err, mean_err, n_tasks, n_groups).
+    """
     print(f"\n=== RMSNorm NPU Test: {label} (M={M}, K={K}) ===")
 
     # Build graph
@@ -70,19 +86,19 @@ def test_rmsnorm(M, K, eps=1e-5, label=""):
           f"{'segmented' if has_cpu else 'fast'} path "
           f"({n_segments} segments)")
 
-    for i, (gs, gc) in enumerate(model._submit_groups):
+    for i, (gs, gc, gm) in enumerate(model._submit_groups):
         meta = model._plan.metadata.get(f'task_{gs}', {})
         name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
-        print(f"    Group {i}: start={gs}, count={gc} [{name}]")
+        print(f"    Group {i}: start={gs}, count={gc}, core_mask=0x{gm:x} [{name}]")
 
     print("  Running inference...")
     result = model(input=test_input)
-    output = result["output"]
+    output = as_2d(result["output"], M, K)
 
     model.close()
 
     # Compare
-    abs_err = np.abs(output.astype(np.float32) - expected)
+    abs_err = np.abs(output - expected)
     max_err = abs_err.max()
     mean_err = abs_err.mean()
 
@@ -98,30 +114,31 @@ def test_rmsnorm(M, K, eps=1e-5, label=""):
     print(f"  Output range: [{output.min():.4f}, {output.max():.4f}]")
     print(f"  Expected range: [{expected.min():.4f}, {expected.max():.4f}]")
 
-    ok = max_err < 0.02 and mean_err < 0.005
+    ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
     print(f"  Result: {'PASS' if ok else 'FAIL'}")
 
-    return ok, n_tasks, n_groups
+    return max_err, mean_err, n_tasks, n_groups
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("M,K,label", RMSNORM_CASES)
+def test_rmsnorm_npu(M, K, label):
+    """The 6-task NPU RMSNorm decomposition must match the CPU reference."""
+    max_err, mean_err, _, _ = _run_rmsnorm(M, K, label=label)
+    assert max_err < MAX_ERR_TOL, (
+        f"RMSNorm [{M},{K}] ({label}): max abs error {max_err:.6f} exceeds "
+        f"{MAX_ERR_TOL}")
+    assert mean_err < MEAN_ERR_TOL, (
+        f"RMSNorm [{M},{K}] ({label}): mean abs error {mean_err:.6f} exceeds "
+        f"{MEAN_ERR_TOL}")
 
 
 if __name__ == "__main__":
     results = []
-
-    # Test 1: SmolVLM decoder decode mode
-    ok1, nt1, ng1 = test_rmsnorm(1, 576, label="Decode (SmolVLM)")
-    results.append(("Decode [1,576]", ok1, nt1, ng1))
-
-    # Test 2: Prefill/batch
-    ok2, nt2, ng2 = test_rmsnorm(64, 576, label="Prefill (SmolVLM)")
-    results.append(("Prefill [64,576]", ok2, nt2, ng2))
-
-    # Test 3: Minimal K
-    ok3, nt3, ng3 = test_rmsnorm(1, 128, label="Minimal K")
-    results.append(("Minimal [1,128]", ok3, nt3, ng3))
-
-    # Test 4: SmolVLM2 decode dimensions (K=2048)
-    ok4, nt4, ng4 = test_rmsnorm(1, 2048, label="SmolVLM2 decode (K=2048)")
-    results.append(("SmolVLM2 [1,2048]", ok4, nt4, ng4))
+    for M, K, label in RMSNORM_CASES:
+        max_err, mean_err, nt, ng = _run_rmsnorm(M, K, label=label)
+        ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
+        results.append((f"{label} [{M},{K}]", ok, nt, ng))
 
     print("\n" + "=" * 60)
     print("SUMMARY")

@@ -17,6 +17,7 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
 
 from npu.backend.alignment import align_up, pad_m
 from npu.backend.regcmd_gen import (
@@ -143,7 +144,10 @@ def gather_feature(npu_data, M, N, N_al, Mp):
     return gather_conv_output_neon(npu_data, G, M, N, Mp)
 
 
-def test_ew_broadcast(M=16, C=128):
+MAX_ERR_TOL = 0.1
+
+
+def _run_ew_broadcast(M=16, C=128):
     """Test EW Add with surf_stride=0 for source B broadcast.
 
     A has shape [M, C] (multiple channel groups), B has shape [M, 16] (2 groups).
@@ -257,7 +261,7 @@ def test_ew_broadcast(M=16, C=128):
         dev.free(regcmd_buf)
         dev.free(task_buf)
         dev.close()
-        return False
+        raise
 
     # Read output
     dev.sync_from_device(out_buf)
@@ -282,17 +286,40 @@ def test_ew_broadcast(M=16, C=128):
     dev.free(task_buf)
     dev.close()
 
-    if max_err < 0.1:
+    if max_err < MAX_ERR_TOL:
         print("  PASS: surf_stride=0 broadcast works!")
-        return True
     else:
         print("  FAIL: surf_stride=0 broadcast does not work as expected")
         print("  Will need physical tiling fallback (Phase 6)")
-        return False
+
+    return max_err, mean_err
+
+
+@pytest.mark.hw
+def test_ew_broadcast():
+    """DPU_RDMA_EW_SURF_STRIDE=0 must broadcast B across all channel groups.
+
+    KNOWN FAILING (2026-07-29).  This probe times out the NPU on submit
+    ([Errno 110]) and the device is auto-reset.  It previously ``return
+    False``d, which pytest reports as a PASS, so the failure was invisible.
+    It is left asserting deliberately: either the hand-written descriptors
+    here are wrong, or the surf_stride=0 broadcast mechanism used inside the
+    LayerNorm decomposition (npu/runtime/cpu_ops.py `_cpu_rsqrt` docstring)
+    does not work.  See AUDIT-2026-07-29-BUGS.md B1.
+    """
+    max_err, _ = _run_ew_broadcast()
+    assert max_err < MAX_ERR_TOL, (
+        f"EW surf_stride=0 broadcast max abs error {max_err:.6f} exceeds "
+        f"{MAX_ERR_TOL}")
 
 
 if __name__ == "__main__":
-    ok = test_ew_broadcast()
+    try:
+        max_err, _ = _run_ew_broadcast()
+        ok = max_err < MAX_ERR_TOL
+    except Exception as exc:
+        print(f"  EXCEPTION: {exc}")
+        ok = False
     print("\n" + "=" * 60)
     if ok:
         print("PROBE 1 PASSED: EW broadcast via surf_stride=0 is viable")

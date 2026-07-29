@@ -13,14 +13,25 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "hw: requires NPU hardware")
 
 
+NPU_UNAVAILABLE_REASON = None
+
+
 def _detect_npu():
-    """Try to open the NPU device. Returns True if available."""
+    """Try to open the NPU device. Returns True if available.
+
+    Probes the device the runtime actually uses (/dev/dri/renderD128 via
+    npu.runtime.device.Device).  Do NOT substitute an os.path.exists check on
+    /dev/rknpu: that node does not exist on this hardware, and a test guarded
+    on it skips silently and permanently.
+    """
+    global NPU_UNAVAILABLE_REASON
     try:
         from npu.runtime.device import Device
         d = Device()
         d.close()
         return True
-    except Exception:
+    except Exception as exc:
+        NPU_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
         return False
 
 
@@ -28,14 +39,40 @@ def _detect_npu():
 NPU_AVAILABLE = _detect_npu()
 
 
+def pytest_report_header(config):
+    """State the hardware situation at the top of every run.
+
+    A run in which the hardware tests silently vanished must not look like a
+    run in which they passed.
+    """
+    if NPU_AVAILABLE:
+        return "NPU hardware: AVAILABLE — @pytest.mark.hw tests will RUN"
+    return [
+        "NPU hardware: NOT AVAILABLE — every @pytest.mark.hw test will be "
+        "SKIPPED, NOT passed.",
+        f"NPU probe failure: {NPU_UNAVAILABLE_REASON}",
+    ]
+
+
 def pytest_collection_modifyitems(config, items):
     """Skip tests marked @pytest.mark.hw when no NPU is present."""
     if NPU_AVAILABLE:
         return
-    skip_hw = pytest.mark.skip(reason="No NPU hardware detected")
+    skip_hw = pytest.mark.skip(
+        reason=f"No NPU hardware detected ({NPU_UNAVAILABLE_REASON})")
+    n = 0
     for item in items:
         if "hw" in item.keywords:
             item.add_marker(skip_hw)
+            n += 1
+    if n:
+        # Loud: a skipped hardware suite is a hole in the evidence, not a pass.
+        config.issue_config_time_warning(
+            pytest.PytestWarning(
+                f"{n} hardware test(s) skipped: no NPU detected "
+                f"({NPU_UNAVAILABLE_REASON}). No NPU numerics were verified "
+                f"by this run."),
+            stacklevel=1)
 
 
 # ===================================================================

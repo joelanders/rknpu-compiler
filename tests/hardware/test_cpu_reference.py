@@ -3,6 +3,18 @@
 import os, sys, json
 import numpy as np
 
+if "pytest" in sys.modules:  # pragma: no cover - collection guard
+    # This module does model loading and NPU work at import time, so pytest
+    # would run it during *collection*.  Skip loudly instead of silently
+    # driving the hardware.  Run it directly:
+    #     python tests/hardware/test_cpu_reference.py
+    import pytest
+    pytest.skip(
+        "tests/hardware/test_cpu_reference.py is a debug script: it executes "
+        "at import time and needs the SmolVLM2-2.2B checkout. Run it "
+        "directly, not under pytest.",
+        allow_module_level=True)
+
 from conftest import cpu_rmsnorm, cpu_silu
 from npu.utils.safetensors import load_safetensors_tensor
 

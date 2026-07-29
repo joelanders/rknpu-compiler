@@ -5,6 +5,21 @@ import numpy as np
 import onnx
 import pytest
 
+import pytest
+
+# The `tools/` package this module tests does not exist anywhere in the tree,
+# tracked or untracked: tools/export_qwen3_mlp_onnx.py was never committed.
+# Left as an explicit, reported skip rather than an ImportError that aborts
+# collection of the entire suite, and rather than a silent importorskip that
+# would hide the fact that the Qwen3 export path has no home in this repo.
+# Decide deliberately: restore the exporter, or delete this file.
+# See AUDIT-2026-07-29-BUGS.md A6.
+pytest.skip(
+    "MISSING SOURCE: tools/export_qwen3_mlp_onnx.py does not exist in this "
+    "repository, so these tests cannot run. Restore the exporter or delete "
+    "this file -- see AUDIT-2026-07-29-BUGS.md A6.",
+    allow_module_level=True)
+
 from tools.export_qwen3_mlp_onnx import parse_layers, build_mlp_onnx
 
 

@@ -14,6 +14,9 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
+
+from conftest import as_2d
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import LayerNormOp
@@ -32,8 +35,23 @@ def cpu_layernorm(x, weight, bias, eps=1e-5):
     return (normed * w32 + b32).astype(np.float32)
 
 
-def test_layernorm(M, K, eps=1e-5, label=""):
-    """Test NPU LayerNorm decomposition against CPU reference."""
+MAX_ERR_TOL = 0.02
+MEAN_ERR_TOL = 0.005
+
+LAYERNORM_CASES = [
+    (64, 128, "Small"),
+    (128, 768, "Medium (SmolVLM)"),
+    (212, 768, "Max CBUF (K=768)"),
+    (512, 128, "Large M, small K"),
+    (1024, 768, "M-tiled (SmolVLM full)"),
+]
+
+
+def _run_layernorm(M, K, eps=1e-5, label=""):
+    """Run NPU LayerNorm against the CPU reference.
+
+    Returns (max_err, mean_err, n_tasks, n_groups).
+    """
     print(f"\n=== LayerNorm NPU Test: {label} (M={M}, K={K}) ===")
 
     # Build graph
@@ -84,19 +102,19 @@ def test_layernorm(M, K, eps=1e-5, label=""):
           f"{'segmented' if has_cpu else 'fast'} path "
           f"({n_segments} segments)")
 
-    for i, (gs, gc) in enumerate(model._submit_groups):
+    for i, (gs, gc, gm) in enumerate(model._submit_groups):
         meta = model._plan.metadata.get(f'task_{gs}', {})
         name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
-        print(f"    Group {i}: start={gs}, count={gc} [{name}]")
+        print(f"    Group {i}: start={gs}, count={gc}, core_mask=0x{gm:x} [{name}]")
 
     print("  Running inference...")
     result = model(input=test_input)
-    output = result["output"]
+    output = as_2d(result["output"], M, K)
 
     model.close()
 
     # Compare
-    abs_err = np.abs(output.astype(np.float32) - expected)
+    abs_err = np.abs(output - expected)
     max_err = abs_err.max()
     mean_err = abs_err.mean()
 
@@ -116,34 +134,31 @@ def test_layernorm(M, K, eps=1e-5, label=""):
     # Tolerance: FP16 LayerNorm with multiple intermediate steps.
     # Use absolute error as primary metric — relative error inflates
     # at near-zero values which are common in normalized outputs.
-    ok = max_err < 0.02 and mean_err < 0.005
+    ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
     print(f"  Result: {'PASS' if ok else 'FAIL'}")
 
-    return ok, n_tasks, n_groups
+    return max_err, mean_err, n_tasks, n_groups
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("M,K,label", LAYERNORM_CASES)
+def test_layernorm_npu(M, K, label):
+    """The 9-task NPU LayerNorm decomposition must match the CPU reference."""
+    max_err, mean_err, _, _ = _run_layernorm(M, K, label=label)
+    assert max_err < MAX_ERR_TOL, (
+        f"LayerNorm [{M},{K}] ({label}): max abs error {max_err:.6f} exceeds "
+        f"{MAX_ERR_TOL}")
+    assert mean_err < MEAN_ERR_TOL, (
+        f"LayerNorm [{M},{K}] ({label}): mean abs error {mean_err:.6f} "
+        f"exceeds {MEAN_ERR_TOL}")
 
 
 if __name__ == "__main__":
     results = []
-
-    # Test 1: Small dims
-    ok1, nt1, ng1 = test_layernorm(64, 128, label="Small")
-    results.append(("Small [64,128]", ok1, nt1, ng1))
-
-    # Test 2: SmolVLM hidden dim
-    ok2, nt2, ng2 = test_layernorm(128, 768, label="Medium (SmolVLM)")
-    results.append(("Medium [128,768]", ok2, nt2, ng2))
-
-    # Test 3: Max M that fits in CBUF for K=768 (212 rows, no M-tiling)
-    ok3, nt3, ng3 = test_layernorm(212, 768, label="Max CBUF (K=768)")
-    results.append(("Max CBUF [212,768]", ok3, nt3, ng3))
-
-    # Test 4: Large M with small K (no M-tiling needed)
-    ok4, nt4, ng4 = test_layernorm(512, 128, label="Large M, small K")
-    results.append(("Large [512,128]", ok4, nt4, ng4))
-
-    # Test 5: M=1024 K=768 — requires M-tiling for K=768 matmuls
-    ok5, nt5, ng5 = test_layernorm(1024, 768, label="M-tiled (SmolVLM full)")
-    results.append(("M-tiled [1024,768]", ok5, nt5, ng5))
+    for M, K, label in LAYERNORM_CASES:
+        max_err, mean_err, nt, ng = _run_layernorm(M, K, label=label)
+        ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
+        results.append((f"{label} [{M},{K}]", ok, nt, ng))
 
     print("\n" + "=" * 60)
     print("SUMMARY")

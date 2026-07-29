@@ -14,11 +14,22 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import SoftmaxOp
 from npu.ir.graph import OpGraph
 from npu.runtime.compiled import CompiledModel
+
+
+MAX_ERR_TOL = 0.1
+MEAN_ERR_TOL = 0.02
+
+EXP_LUT_CASES = [
+    (1, 32, "small"),
+    (4, 64, "medium"),
+    (8, 128, "larger"),
+]
 
 
 def _run_exp_lut_test(M, N, label=""):
@@ -71,21 +82,30 @@ def _run_exp_lut_test(M, N, label=""):
     print(f"  Output range: [{output.min():.4f}, {output.max():.4f}]")
     print(f"  Expected range: [{expected.min():.4f}, {expected.max():.4f}]")
 
-    ok = max_err < 0.1 and mean_err < 0.02
+    ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
     print(f"  Result: {'PASS' if ok else 'FAIL'}")
-    return ok
+    return max_err, mean_err
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("M,N,label", EXP_LUT_CASES)
+def test_exp_lut_npu(M, N, label):
+    """The DPU piecewise-linear exp() LUT must match np.exp()."""
+    max_err, mean_err = _run_exp_lut_test(M, N, label=label)
+    assert max_err < MAX_ERR_TOL, (
+        f"exp LUT [{M},{N}] ({label}): max abs error {max_err:.6f} exceeds "
+        f"{MAX_ERR_TOL}")
+    assert mean_err < MEAN_ERR_TOL, (
+        f"exp LUT [{M},{N}] ({label}): mean abs error {mean_err:.6f} exceeds "
+        f"{MEAN_ERR_TOL}")
 
 
 if __name__ == "__main__":
     results = []
 
-    for M, N, label in [
-        (1, 32, "small"),
-        (4, 64, "medium"),
-        (8, 128, "larger"),
-    ]:
-        ok = _run_exp_lut_test(M, N, label=label)
-        results.append((label, ok))
+    for M, N, label in EXP_LUT_CASES:
+        max_err, mean_err = _run_exp_lut_test(M, N, label=label)
+        results.append((label, max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL))
 
     print("\n" + "=" * 60)
     print("SUMMARY")

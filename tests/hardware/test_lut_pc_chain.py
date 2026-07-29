@@ -15,6 +15,9 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
+
+from conftest import as_2d
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import MatmulOp, SigmoidOp
@@ -22,8 +25,11 @@ from npu.ir.graph import OpGraph
 from npu.runtime.compiled import CompiledModel
 
 
-def test_lut_submit_groups():
-    """Test MatMul → Sigmoid pattern and count submit groups.
+MAX_ERR_TOL = 0.05  # Sigmoid precision in FP16
+
+
+def _run_lut_submit_groups():
+    """Run the MatMul → Sigmoid pattern and count submit groups.
 
     SigmoidOp handles 2D [M,N] inputs by treating as H=M, W=1, C=N.
     This generates: 1 matmul task + 1 LUT upload + 1 LUT execute = 3 HW tasks.
@@ -61,15 +67,15 @@ def test_lut_submit_groups():
     n_tasks = model._num_tasks
     n_groups = len(model._submit_groups)
     print(f"  {n_tasks} HW tasks, {n_groups} submit groups")
-    for i, (gs, gc) in enumerate(model._submit_groups):
+    for i, (gs, gc, gm) in enumerate(model._submit_groups):
         meta = model._plan.metadata.get(f'task_{gs}', {})
         name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
-        print(f"    Group {i}: start={gs}, count={gc} [{name}]")
+        print(f"    Group {i}: start={gs}, count={gc}, core_mask=0x{gm:x} [{name}]")
 
     # Run inference
     print("  Running inference...")
     result = model(input=test_input)
-    output = result["output"]
+    output = as_2d(result["output"], M, N)
 
     # Compare
     abs_err = np.abs(output - expected)
@@ -81,7 +87,7 @@ def test_lut_submit_groups():
 
     model.close()
 
-    correct = max_err < 0.05  # Sigmoid precision in FP16
+    correct = max_err < MAX_ERR_TOL
 
     print(f"\n  Results:")
     print(f"    HW tasks: {n_tasks} (expected: 3 = matmul + LUT upload + LUT execute)")
@@ -98,11 +104,23 @@ def test_lut_submit_groups():
         print(f"    -> LUT tasks need {n_groups - 1} separate groups (baseline)")
         print("    -> Phase 5: consider keeping current behavior")
 
-    return correct, n_groups
+    return max_err, n_tasks, n_groups
+
+
+@pytest.mark.hw
+def test_lut_pc_chain_sigmoid():
+    """Sigmoid via DPU LUT (upload + execute) must match the CPU reference."""
+    max_err, n_tasks, n_groups = _run_lut_submit_groups()
+    assert n_tasks == 3, (
+        f"expected 3 HW tasks (matmul + LUT upload + LUT execute), "
+        f"got {n_tasks}")
+    assert max_err < MAX_ERR_TOL, (
+        f"Sigmoid-LUT max abs error {max_err:.6f} exceeds {MAX_ERR_TOL}")
 
 
 if __name__ == "__main__":
-    ok, n_groups = test_lut_submit_groups()
+    max_err, n_tasks, n_groups = _run_lut_submit_groups()
+    ok = max_err < MAX_ERR_TOL
 
     print("\n" + "=" * 60)
     if ok:

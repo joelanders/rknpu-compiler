@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whisper tiny.en speech-to-text inference — FULLY on RK3588 NPU.
+"""Whisper speech-to-text inference — RK3588 NPU.
 
 All transformer computation (matmuls, attention, GELU, LayerNorm) runs on NPU.
 Only mel spectrogram (signal processing) and token embedding lookup (array
@@ -7,6 +7,7 @@ indexing) remain on CPU.
 
 Usage:
     python3 tests/hardware/run_whisper_npu.py
+    python3 tests/hardware/run_whisper_npu.py --model large-v3
     python3 tests/hardware/run_whisper_npu.py --audio path/to/audio.wav
 """
 import argparse
@@ -178,29 +179,83 @@ sys.path.insert(0, ROOT)
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 REF_DIR = os.path.expanduser("~/code/00-rk3588-reverse-info/useful-transformers/examples/whisper")
-WEIGHTS_FILE = os.path.join(REF_DIR, "weights", "tiny.en.npz")
 ASSETS_DIR = os.path.join(REF_DIR, "assets")
 DEFAULT_AUDIO = os.path.join(ASSETS_DIR, "asknot.wav")
 
-# ── Model constants ──────────────────────────────────────────────────────────
-D = 384           # n_audio_state = n_text_state
-N_HEADS = 6       # n_audio_head = n_text_head
-HEAD_DIM = 64     # D // N_HEADS
-MLP_DIM = 1536    # 4 * D
-N_AUDIO_LAYER = 4
-N_TEXT_LAYER = 4
-N_MELS = 80
-MEL_FRAMES = 3000  # 30s audio / 160 hop = 3000 mel frames
-ENCODER_SEQ = 1500  # after conv2 stride-2: 3000/2 = 1500
-N_VOCAB = 51864
-MAX_DECODE_TOKENS = 224
-SCALE = 1.0 / np.sqrt(float(HEAD_DIM))  # 0.125
+# ── Model constants (set by _configure_model()) ─────────────────────────────
+D = N_HEADS = HEAD_DIM = MLP_DIM = None
+N_AUDIO_LAYER = N_TEXT_LAYER = N_MELS = N_VOCAB = None
+MAX_DECODE_TOKENS = None
+WEIGHTS_FILE = None
+MODEL_NAME = None
+MEL_FRAMES = 3000   # 30s audio / 160 hop = 3000 mel frames (all models)
+ENCODER_SEQ = 1500  # after conv2 stride-2: 3000/2 = 1500 (all models)
+SCALE = None
 NPU_MAX_N = 8192
+
+
+def _configure_model(model_name):
+    """Set model dimension globals from NPZ dims/ keys."""
+    global D, N_HEADS, HEAD_DIM, MLP_DIM, N_AUDIO_LAYER, N_TEXT_LAYER
+    global N_MELS, N_VOCAB, MAX_DECODE_TOKENS, SCALE, WEIGHTS_FILE, MODEL_NAME
+
+    MODEL_NAME = model_name
+    WEIGHTS_FILE = os.path.join(REF_DIR, "weights", f"{model_name}.npz")
+    raw = np.load(WEIGHTS_FILE)
+
+    D = int(raw['dims/n_audio_state'])
+    N_HEADS = int(raw['dims/n_audio_head'])
+    HEAD_DIM = D // N_HEADS
+    MLP_DIM = D * 4
+    N_AUDIO_LAYER = int(raw['dims/n_audio_layer'])
+    N_TEXT_LAYER = int(raw['dims/n_text_layer'])
+    N_MELS = int(raw['dims/n_mels'])
+    N_VOCAB = int(raw['dims/n_vocab'])
+    MAX_DECODE_TOKENS = int(raw['dims/n_text_ctx'])
+    SCALE = 1.0 / np.sqrt(float(HEAD_DIM))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Mel Spectrogram (CPU — signal processing, not a neural net op)
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _generate_mel_filters(n_mels, n_fft, sr=16000):
+    """Generate mel filterbank [n_mels, n_fft//2+1]. Matches librosa/Whisper exactly."""
+    # Slaney mel scale: linear below 1kHz, log above (librosa default)
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = np.log(6.4) / 27.0
+
+    def hz_to_mel(f):
+        f = np.asarray(f, dtype=float)
+        return np.where(f < min_log_hz, f / f_sp,
+                        min_log_mel + np.log(np.maximum(f, 1e-10) / min_log_hz) / logstep)
+
+    def mel_to_hz(m):
+        m = np.asarray(m, dtype=float)
+        return np.where(m < min_log_mel, f_sp * m,
+                        min_log_hz * np.exp(logstep * (m - min_log_mel)))
+
+    n_freqs = 1 + n_fft // 2
+    mels = np.linspace(hz_to_mel(0.0), hz_to_mel(sr / 2.0), n_mels + 2)
+    freqs = mel_to_hz(mels)
+    fftfreqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+
+    fdiff = np.diff(freqs)
+    ramps = np.subtract.outer(freqs, fftfreqs)
+
+    weights = np.zeros((n_mels, n_freqs))
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = np.maximum(0, np.minimum(lower, upper))
+
+    # Slaney normalization
+    enorm = 2.0 / (freqs[2:n_mels + 2] - freqs[:n_mels])
+    weights *= enorm[:, np.newaxis]
+    return weights.astype(np.float32)
+
 
 class MelSpectrogram:
     """Compute log-mel spectrogram from raw audio using pre-computed FFT."""
@@ -208,14 +263,13 @@ class MelSpectrogram:
     def __init__(self):
         self.N_FFT = 400
         self.HOP_LENGTH = 160
-        self.mel_filters = np.load(
-            os.path.join(ASSETS_DIR, 'mel_filters.npz'))['mel_80'].T
+        self.mel_filters = _generate_mel_filters(N_MELS, self.N_FFT).T
         fft = np.load(os.path.join(ASSETS_DIR, 'fft_params.npz'))
         self.fft_matrix_real = fft['fft_matrix_real']
         self.fft_matrix_imag = fft['fft_matrix_imag']
 
     def __call__(self, audio):
-        """audio: [N] float32 → returns [3000, 80] float32."""
+        """audio: [N] float32 → returns [3000, N_MELS] float32."""
         audio = audio.squeeze()
         audio = np.pad(audio, [self.N_FFT // 2, self.N_FFT // 2],
                        mode='reflect')
@@ -243,10 +297,11 @@ class MelSpectrogram:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _get_tokenizer():
-    """Load GPT-2 tokenizer with Whisper special tokens."""
+    """Load tokenizer with Whisper special tokens."""
     sys.path.insert(0, REF_DIR)
     from tokenizer import get_tokenizer
-    return get_tokenizer(multilingual=False)
+    multilingual = (N_VOCAB > 51864)
+    return get_tokenizer(multilingual=multilingual)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -681,7 +736,7 @@ class NPUModel:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class WhisperNPU:
-    """Whisper tiny.en inference with all transformer ops on NPU.
+    """Whisper inference with all transformer ops on NPU.
 
     NPU operations: matmul, GELU, LayerNorm, SDPA, elementwise add.
     CPU operations: mel spectrogram (signal processing), token embedding
@@ -1549,7 +1604,9 @@ def load_audio(filename):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Whisper tiny.en — RK3588 NPU Inference")
+        description="Whisper — RK3588 NPU Inference")
+    parser.add_argument("--model", default="tiny.en",
+                        help="Model name (e.g. tiny.en, large-v3)")
     parser.add_argument("--audio", default=DEFAULT_AUDIO,
                         help="Path to 16kHz mono WAV file")
     parser.add_argument("--mode", choices=['hybrid', 'cpu', 'npu'],
@@ -1557,11 +1614,13 @@ def main():
                         help="Encoder/decoder mode: hybrid (default), cpu, npu")
     args = parser.parse_args()
 
+    _configure_model(args.model)
+
     mode = args.mode
     enc_label = {'hybrid': 'hybrid', 'cpu': 'CPU', 'npu': 'NPU'}[mode]
     dec_label = {'hybrid': 'hybrid', 'cpu': 'CPU', 'npu': 'NPU'}[mode]
     print("=" * 60)
-    print("  Whisper tiny.en — RK3588 NPU Inference")
+    print(f"  Whisper {args.model} — RK3588 NPU Inference")
     print("=" * 60)
     print(f"  Audio:   {args.audio}")
     print(f"  Encoder: {enc_label}  |  Decoder: {dec_label}")

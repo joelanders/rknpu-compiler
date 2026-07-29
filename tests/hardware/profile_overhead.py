@@ -79,9 +79,9 @@ for _ in range(N):
     total_hw_ns = 0
 
     if not model._has_cpu_tasks:
-        for g_start, g_count in model._submit_groups:
+        for g_start, g_count, g_mask in model._submit_groups:
             model.device.sync_to_device(model.task_buf)
-            hw_ns = model.device.submit(model.task_buf, core_mask=model.core_mask,
+            hw_ns = model.device.submit(model.task_buf, core_mask=g_mask,
                                          num_tasks=g_count, task_start=g_start)
             total_hw_ns += hw_ns or 0
     else:
@@ -89,9 +89,9 @@ for _ in range(N):
         for seg in model._exec_segments:
             if seg[0] == 'npu':
                 _, groups, sync_from = seg
-                for g_start, g_count in groups:
+                for g_start, g_count, g_mask in groups:
                     model.device.sync_to_device(model.task_buf)
-                    hw_ns = model.device.submit(model.task_buf, core_mask=model.core_mask,
+                    hw_ns = model.device.submit(model.task_buf, core_mask=g_mask,
                                                  num_tasks=g_count, task_start=g_start)
                     total_hw_ns += hw_ns or 0
                 for off, sz in sync_from:

@@ -13,15 +13,18 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import MatmulOp
 from npu.ir.graph import OpGraph
 from npu.runtime.compiled import CompiledModel
 
+MAX_REL_TOL = 0.02  # FP16 accumulation
 
-def test_matmul_reduce(M=64, K=128, N=16):
-    """Test MatMul-based ReduceMean."""
+
+def _run_matmul_reduce(M=64, K=128, N=16):
+    """Run MatMul-based ReduceMean; return (max_rel_err, max_err, mean_err)."""
     print(f"=== Probe 3: MatMul ReduceMean (M={M}, K={K}, N={N}) ===")
 
     # Build graph: output = input @ W_mean
@@ -81,34 +84,41 @@ def test_matmul_reduce(M=64, K=128, N=16):
     print(f"  Sample expected means: {expected_mean[:5]}")
     print(f"  Sample NPU means:     {mean_col[:5]}")
 
-    # FP16 has ~0.1% relative precision for this operation
-    if max_rel_err < 0.02:  # 2% tolerance for FP16 accumulation
-        print("  PASS: MatMul ReduceMean works within FP16 tolerance")
-        return True
-    else:
-        print(f"  FAIL: Relative error {max_rel_err:.4%} exceeds 2% tolerance")
-        return False
+    return max_rel_err, max_err, mean_err
 
 
-def test_matmul_reduce_large(M=128, K=768):
-    """Test at SmolVLM K dimension (K=768) with M that fits in CBUF.
+@pytest.mark.hw
+def test_matmul_reduce():
+    """MatMul with W=1/K must reproduce the row mean within FP16 tolerance."""
+    max_rel_err, _, _ = _run_matmul_reduce()
+    assert max_rel_err < MAX_REL_TOL, (
+        f"MatMul ReduceMean max relative error {max_rel_err:.4%} exceeds "
+        f"{MAX_REL_TOL:.0%}")
+
+
+@pytest.mark.hw
+def test_matmul_reduce_large():
+    """Same at SmolVLM K dimension (K=768), with M that fits in CBUF.
 
     NOTE: M=1024 with K=768 triggers M-tiling which has a pre-existing
     output DMA offset bug. For LayerNorm, M-tiling support will be added
     separately. Here we validate the precision of the matmul reduction
     at K=768 scale without M-tiling.
     """
-    print(f"\n=== Probe 3b: MatMul ReduceMean at K=768 scale (M={M}, K={K}) ===")
-    return test_matmul_reduce(M=M, K=K, N=16)
+    max_rel_err, _, _ = _run_matmul_reduce(M=128, K=768, N=16)
+    assert max_rel_err < MAX_REL_TOL, (
+        f"MatMul ReduceMean (K=768) max relative error {max_rel_err:.4%} "
+        f"exceeds {MAX_REL_TOL:.0%}")
 
 
 if __name__ == "__main__":
-    ok1 = test_matmul_reduce()
-    ok2 = test_matmul_reduce_large()
+    r1 = _run_matmul_reduce()[0]
+    r2 = _run_matmul_reduce(M=128, K=768, N=16)[0]
 
     print("\n" + "=" * 60)
-    if ok1 and ok2:
+    ok = r1 < MAX_REL_TOL and r2 < MAX_REL_TOL
+    if ok:
         print("ALL PROBES PASSED: MatMul ReduceMean is viable for LayerNorm")
     else:
-        print("SOME PROBES FAILED — check FP16 precision")
-    sys.exit(0 if (ok1 and ok2) else 1)
+        print(f"SOME PROBES FAILED — rel errs {r1:.4%}, {r2:.4%}")
+    sys.exit(0 if ok else 1)

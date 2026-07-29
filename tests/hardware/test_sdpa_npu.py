@@ -14,6 +14,7 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import GroupQueryAttentionOp
@@ -29,6 +30,17 @@ def _cpu_gqa_reference(q, k, v, num_heads, kv_num_heads, scale):
         {'num_heads': num_heads, 'kv_num_heads': kv_num_heads,
          'scale': scale, 'output_count': 1})
     return out
+
+
+MAX_ERR_TOL = 0.1
+MEAN_ERR_TOL = 0.02
+
+# (S, S_k, num_heads, kv_num_heads, D, label)
+SDPA_CASES = [
+    (2, 3, 2, 1, 32, "Single head group (H=2, kv_H=1)"),
+    (2, 4, 4, 2, 32, "Multi-group (H=4, kv_H=2)"),
+    (1, 2, 32, 8, 64, "SmolVLM dims (H=32, kv_H=8, D=64)"),
+]
 
 
 def _run_sdpa_test(S, S_k, num_heads, kv_num_heads, D, label=""):
@@ -117,32 +129,34 @@ def _run_sdpa_test(S, S_k, num_heads, kv_num_heads, D, label=""):
     print(f"  Expected range: [{expected.min():.4f}, {expected.max():.4f}]")
 
     # FP16 matmul tolerance: more relaxed than norm tests
-    ok = max_err < 0.1 and mean_err < 0.02
+    ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
     print(f"  Result: {'PASS' if ok else 'FAIL'}")
 
-    return ok, n_tasks
+    return max_err, mean_err, n_tasks
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("S,S_k,num_heads,kv_num_heads,D,label", SDPA_CASES)
+def test_sdpa_npu(S, S_k, num_heads, kv_num_heads, D, label):
+    """NPU SDPA must match the CPU GQA reference within FP16 tolerance."""
+    max_err, mean_err, _ = _run_sdpa_test(
+        S=S, S_k=S_k, num_heads=num_heads, kv_num_heads=kv_num_heads, D=D,
+        label=label)
+    assert max_err < MAX_ERR_TOL, (
+        f"SDPA ({label}): max abs error {max_err:.6f} exceeds {MAX_ERR_TOL}")
+    assert mean_err < MEAN_ERR_TOL, (
+        f"SDPA ({label}): mean abs error {mean_err:.6f} exceeds "
+        f"{MEAN_ERR_TOL}")
 
 
 if __name__ == "__main__":
     results = []
 
-    # Test 1: Single KV head group equivalent (kv_H=1, H=2)
-    ok1, nt1 = _run_sdpa_test(
-        S=2, S_k=3, num_heads=2, kv_num_heads=1, D=32,
-        label="Single head group (H=2, kv_H=1)")
-    results.append(("Single group", ok1, nt1))
-
-    # Test 2: Full multi-group attention
-    ok2, nt2 = _run_sdpa_test(
-        S=2, S_k=4, num_heads=4, kv_num_heads=2, D=32,
-        label="Multi-group (H=4, kv_H=2)")
-    results.append(("Multi-group", ok2, nt2))
-
-    # Test 3: SmolVLM dimensions
-    ok3, nt3 = _run_sdpa_test(
-        S=1, S_k=2, num_heads=32, kv_num_heads=8, D=64,
-        label="SmolVLM dims (H=32, kv_H=8, D=64)")
-    results.append(("SmolVLM dims", ok3, nt3))
+    for S, S_k, H, kv_H, D, label in SDPA_CASES:
+        max_err, mean_err, nt = _run_sdpa_test(
+            S=S, S_k=S_k, num_heads=H, kv_num_heads=kv_H, D=D, label=label)
+        results.append((label,
+                        max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL, nt))
 
     print("\n" + "=" * 60)
     print("SUMMARY")

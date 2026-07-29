@@ -13,9 +13,15 @@ from npu.backend.abstract import (
 
 
 def _npu_available():
-    """Check if NPU device is accessible."""
-    import os
-    return os.path.exists("/dev/rknpu")
+    """Check if the NPU is actually usable.
+
+    The old check was ``os.path.exists("/dev/rknpu")``, which is false on
+    every board this compiler supports -- the node is /dev/dri/renderD128 --
+    so the hardware test below skipped silently and always had.  Defer to
+    the session-wide probe in tests/conftest.py, which opens the device.
+    """
+    from tests.conftest import NPU_AVAILABLE
+    return NPU_AVAILABLE
 
 
 def _gelu_graph(M, N):
@@ -79,8 +85,7 @@ class TestGeluLowering:
 class TestGeluHardware:
     """Hardware test — run GELU on NPU and compare to reference."""
 
-    @pytest.mark.skipif(
-        not _npu_available(), reason="NPU hardware not available")
+    @pytest.mark.hw
     def test_gelu_npu(self):
         from npu.runtime import CompiledModel
 
@@ -92,8 +97,16 @@ class TestGeluHardware:
         with CompiledModel(g, weights={}) as model:
             out = model(x=x)
 
+        # The runtime returns (M, 1, N) here.  Comparing that against an
+        # (M, N) reference broadcasts to (M, M, N) and reports a meaningless
+        # "error" -- reshape explicitly, after checking the element count.
+        got = np.asarray(out["y"], dtype=np.float32)
+        assert got.size == M * N, (
+            f"expected {M * N} output elements, got {got.size} "
+            f"(shape {got.shape})")
+
         np.testing.assert_allclose(
-            out["y"].astype(np.float32),
+            got.reshape(M, N),
             ref.astype(np.float32),
             rtol=0.05, atol=0.01,
             err_msg="GELU NPU output differs from reference",

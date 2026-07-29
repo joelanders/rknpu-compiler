@@ -15,6 +15,9 @@ Usage:
 """
 import sys
 import numpy as np
+import pytest
+
+from conftest import as_2d
 
 from npu.ir.tensors import Tensor
 from npu.ir.ops import SkipRMSNormOp
@@ -33,7 +36,18 @@ def cpu_skip_rmsnorm(x, residual, weight, eps=1e-5):
     return normed.astype(np.float32), summed.astype(np.float32)
 
 
-def test_skip_rmsnorm(M, K, eps=1e-5, label=""):
+MAX_ERR_TOL = 0.02
+MEAN_ERR_TOL = 0.005
+RESIDUAL_ERR_TOL = 0.01
+
+SKIP_RMSNORM_CASES = [
+    (1, 576, "Decode (SmolVLM)"),
+    (64, 576, "Prefill (SmolVLM)"),
+    (1, 128, "Minimal K"),
+]
+
+
+def _run_skip_rmsnorm(M, K, eps=1e-5, label=""):
     """Test NPU SkipRMSNorm decomposition against CPU reference."""
     print(f"\n=== SkipRMSNorm NPU Test: {label} (M={M}, K={K}) ===")
 
@@ -87,56 +101,65 @@ def test_skip_rmsnorm(M, K, eps=1e-5, label=""):
           f"{'segmented' if has_cpu else 'fast'} path "
           f"({n_segments} segments)")
 
-    for i, (gs, gc) in enumerate(model._submit_groups):
+    for i, (gs, gc, gm) in enumerate(model._submit_groups):
         meta = model._plan.metadata.get(f'task_{gs}', {})
         name = meta.get('name', '') if isinstance(meta, dict) else str(meta)
-        print(f"    Group {i}: start={gs}, count={gc} [{name}]")
+        print(f"    Group {i}: start={gs}, count={gc}, core_mask=0x{gm:x} [{name}]")
 
     print("  Running inference...")
     result = model(input=test_input, residual=test_residual)
-    output = result["output"]
-    residual_output = result["residual_out"]
+    output = as_2d(result["output"], M, K)
+    residual_output = as_2d(result["residual_out"], M, K)
 
     model.close()
 
     # Compare normed output
-    abs_err = np.abs(output.astype(np.float32) - expected_normed)
+    abs_err = np.abs(output - expected_normed)
     max_err = abs_err.max()
     mean_err = abs_err.mean()
     print(f"  Normed output:")
     print(f"    Max absolute error:  {max_err:.6f}")
     print(f"    Mean absolute error: {mean_err:.6f}")
-    normed_ok = max_err < 0.02 and mean_err < 0.005
+    normed_ok = max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
 
     # Compare residual output (should be exact or near-exact since it's just an add)
-    res_err = np.abs(residual_output.astype(np.float32) - expected_summed)
+    res_err = np.abs(residual_output - expected_summed)
     res_max = res_err.max()
     res_mean = res_err.mean()
     print(f"  Residual output:")
     print(f"    Max absolute error:  {res_max:.6f}")
     print(f"    Mean absolute error: {res_mean:.6f}")
-    residual_ok = res_max < 0.01
+    residual_ok = res_max < RESIDUAL_ERR_TOL
 
     ok = normed_ok and residual_ok
     print(f"  Result: {'PASS' if ok else 'FAIL'}")
 
-    return ok, n_tasks, n_groups
+    return max_err, mean_err, res_max, n_tasks, n_groups
+
+
+@pytest.mark.hw
+@pytest.mark.parametrize("M,K,label", SKIP_RMSNORM_CASES)
+def test_skip_rmsnorm_npu(M, K, label):
+    """The 7-task SkipRMSNorm decomposition must match the CPU reference."""
+    max_err, mean_err, res_max, _, _ = _run_skip_rmsnorm(M, K, label=label)
+    assert max_err < MAX_ERR_TOL, (
+        f"SkipRMSNorm [{M},{K}] ({label}): normed max abs error "
+        f"{max_err:.6f} exceeds {MAX_ERR_TOL}")
+    assert mean_err < MEAN_ERR_TOL, (
+        f"SkipRMSNorm [{M},{K}] ({label}): normed mean abs error "
+        f"{mean_err:.6f} exceeds {MEAN_ERR_TOL}")
+    assert res_max < RESIDUAL_ERR_TOL, (
+        f"SkipRMSNorm [{M},{K}] ({label}): residual max abs error "
+        f"{res_max:.6f} exceeds {RESIDUAL_ERR_TOL}")
 
 
 if __name__ == "__main__":
     results = []
-
-    # Test 1: SmolVLM decoder decode mode
-    ok1, nt1, ng1 = test_skip_rmsnorm(1, 576, label="Decode (SmolVLM)")
-    results.append(("Decode [1,576]", ok1, nt1, ng1))
-
-    # Test 2: Prefill/batch
-    ok2, nt2, ng2 = test_skip_rmsnorm(64, 576, label="Prefill (SmolVLM)")
-    results.append(("Prefill [64,576]", ok2, nt2, ng2))
-
-    # Test 3: Minimal K
-    ok3, nt3, ng3 = test_skip_rmsnorm(1, 128, label="Minimal K")
-    results.append(("Minimal [1,128]", ok3, nt3, ng3))
+    for M, K, label in SKIP_RMSNORM_CASES:
+        max_err, mean_err, res_max, nt, ng = _run_skip_rmsnorm(M, K, label=label)
+        ok = (max_err < MAX_ERR_TOL and mean_err < MEAN_ERR_TOL
+              and res_max < RESIDUAL_ERR_TOL)
+        results.append((f"{label} [{M},{K}]", ok, nt, ng))
 
     print("\n" + "=" * 60)
     print("SUMMARY")

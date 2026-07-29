@@ -8,6 +8,17 @@ ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests/hardware"))
 
+import pytest
+
+# STALE SCRIPT — see the note in test_graph_a_debug.py.  build_mlp_block_graph
+# was replaced by build_mlp_graph(hidden, mlp_dim), which no longer contains
+# the O-projection or the SkipRMSNorm this script feeds it.
+pytest.skip(
+    "STALE: tests/hardware/test_graph_b_debug.py targets the removed "
+    "run_smolvlm2_npu.build_mlp_block_graph API (O-proj + SkipRMS + MLP). "
+    "Port it to build_mlp_graph or delete it -- see AUDIT-2026-07-29-BUGS.md A7.",
+    allow_module_level=True)
+
 from conftest import cpu_rmsnorm, cpu_silu
 from run_smolvlm2_npu import build_mlp_block_graph
 

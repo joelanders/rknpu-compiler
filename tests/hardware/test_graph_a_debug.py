@@ -8,6 +8,22 @@ ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests/hardware"))
 
+import pytest
+
+# STALE SCRIPT — kept for its reference computation, but it cannot run.
+# run_smolvlm2_npu no longer exports build_attn_input_graph; the nearest
+# current builder, build_qkv_graph(hidden), has *different* semantics (it
+# expects an already-normalised input because RMSNorm moved to the CPU), so
+# this cannot be ported by renaming.  Skipping loudly at module level rather
+# than letting the ImportError abort collection of the whole hardware suite,
+# and rather than letting the module body drive the NPU at import time.
+# See AUDIT-2026-07-29-BUGS.md A7 / A12.
+pytest.skip(
+    "STALE: tests/hardware/test_graph_a_debug.py targets the removed "
+    "run_smolvlm2_npu.build_attn_input_graph API (RMSNorm+QKV in one graph). "
+    "Port it to build_qkv_graph or delete it -- see AUDIT-2026-07-29-BUGS.md A7.",
+    allow_module_level=True)
+
 from conftest import cpu_rmsnorm
 from run_smolvlm2_npu import build_attn_input_graph, _cpu_rmsnorm
 

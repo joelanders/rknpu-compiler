@@ -26,3 +26,21 @@ def cpu_rmsnorm(x, weight, eps=1e-5):
 def cpu_silu(x):
     """Correct SiLU: x * sigmoid(x)."""
     return x * (1.0 / (1.0 + np.exp(-x)))
+
+
+def as_2d(arr, M, K):
+    """Reshape an NPU output to (M, K), checking the element count first.
+
+    Several hardware scripts compared an NPU output of shape (M, 1, K)
+    against an (M, K) reference.  numpy broadcasts that to (M, M, K), so the
+    reported "max absolute error" was the spread of the whole tensor rather
+    than a per-element error — a bogus failure that says nothing about the
+    hardware.  Route every comparison through here so a shape surprise is an
+    explicit assertion rather than a silent broadcast.
+    """
+    a = np.asarray(arr, dtype=np.float32)
+    if a.size != M * K:
+        raise AssertionError(
+            f"expected {M * K} output elements for ({M}, {K}), got {a.size} "
+            f"(shape {a.shape})")
+    return a.reshape(M, K)

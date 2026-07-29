@@ -3,8 +3,13 @@
 
 Merges activation and bias ops into preceding compute ops before lowering.
 Patterns:
-  - Conv2D/Matmul → ReLU/Clip(0,6)  →  Conv2D/Matmul with relu=True
-  - Conv2D/Matmul → Add(bias)        →  Conv2D/Matmul with bias field set
+  - Conv2D/Matmul → ReLU          →  relu=True, clip_max=0 (no upper bound)
+  - Conv2D        → Clip(0, hi)   →  relu=True, clip_max=hi
+  - Conv2D/Matmul → Add(bias)     →  Conv2D/Matmul with bias field set
+
+The fused activation must stay faithful to what the graph asked for: a Clip is
+only fused into a producer that can actually represent its upper bound, and a
+plain ReLU never acquires one.
 """
 
 from __future__ import annotations
@@ -184,7 +189,7 @@ class FusionPass:
         return False
 
     def _fuse_relu(self, graph: OpGraph) -> bool:
-        """Fuse ReLU/Clip(0,*) into preceding MatmulOp or Conv2DOp.
+        """Fuse ReLU / Clip(0, hi) into preceding MatmulOp or Conv2DOp.
 
         Pattern: {MatmulOp, Conv2DOp} -> tensor_mid -> ElementwiseOp(Relu|Clip) -> tensor_out
 
@@ -192,6 +197,12 @@ class FusionPass:
           - tensor_mid has exactly one consumer (the ReLU/Clip op)
           - producer is MatmulOp or Conv2DOp
           - producer doesn't already have relu=True
+          - for Clip: the lower bound is 0 (the DPU BN stage always clamps at
+            0), the upper bound is known, and the producer can represent it.
+            AbstractMatmulTask has no clip_max field, so Clip is never fused
+            into a MatmulOp — fusing it would turn Clip(0, 6) into a plain
+            ReLU, which is exactly the class of silent miscompile this pass
+            must not create.
         """
         for op in list(graph.ops):
             if not isinstance(op, ElementwiseOp):
@@ -217,11 +228,29 @@ class FusionPass:
             if producer.relu:
                 continue
 
+            # Decide the activation this fusion would produce, and bail out
+            # rather than approximate it.
+            fused_clip_max = 0.0
+            if op.op_type == "Clip":
+                if not isinstance(producer, Conv2DOp):
+                    continue  # matmul cannot carry an upper bound
+                clip_min = 0.0 if op.clip_min is None else float(op.clip_min)
+                if clip_min != 0.0:
+                    continue  # the BN stage always clamps at 0
+                if op.clip_max is None:
+                    continue  # unbounded Clip(0, +inf) is just a ReLU, but an
+                              # unknown bound is not something to guess at
+                fused_clip_max = float(op.clip_max)
+                if fused_clip_max <= 0.0:
+                    continue
+
             # --- Perform fusion ---
             tensor_out = op.output  # ElementwiseOp dataclass field
 
-            # 1. Set relu flag
+            # 1. Set the activation, faithfully
             producer.relu = True
+            if isinstance(producer, Conv2DOp):
+                producer.clip_max = fused_clip_max
 
             # 2. Update producer's output to point to tensor_out
             producer.outputs = [tensor_out]

@@ -188,8 +188,14 @@ class TestFusionPass:
         assert conv.outputs[0].name == "out"
         assert "mid" not in graph.tensors
 
-    def test_clip_treated_as_relu(self):
-        """Clip(0, 6) (ReLU6 from ONNX) should fuse as ReLU."""
+    def test_clip_not_fused_into_matmul(self):
+        """Clip(0, 6) must NOT fuse into a Matmul.
+
+        AbstractMatmulTask has no clip_max field, so fusing would silently
+        downgrade Clip(0, 6) to a plain ReLU — a wrong number, not an error.
+        The Clip has to stay a separate op (which lowering then rejects
+        loudly, because CPU_OPS has no 'clip' kernel either).
+        """
         graph = OpGraph()
         A = Tensor(name="A", shape=(1, 128), dtype="float16")
         B = Tensor(name="B", shape=(128, 256), dtype="float16")
@@ -202,7 +208,8 @@ class TestFusionPass:
         graph.add_tensor(out)
 
         matmul = MatmulOp(name="matmul", A=A, B=B, C=mid)
-        clip = ElementwiseOp(name="clip", op_type="Clip", inputs=[mid], output=out)
+        clip = ElementwiseOp(name="clip", op_type="Clip", inputs=[mid],
+                             output=out, clip_min=0.0, clip_max=6.0)
 
         graph.add_op(matmul)
         graph.add_op(clip)
@@ -211,8 +218,8 @@ class TestFusionPass:
 
         FusionPass().run(graph)
 
-        assert len(graph.ops) == 1
-        assert matmul.relu is True
+        assert len(graph.ops) == 2
+        assert matmul.relu is False
 
     def test_no_fusion_multi_consumer(self):
         """Don't fuse ReLU if intermediate tensor has multiple consumers."""

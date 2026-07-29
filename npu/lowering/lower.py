@@ -33,10 +33,18 @@ class LoweringPass:
             NpuGraph with AbstractTasks
         """
         from npu.ir.fusion import FusionPass
+        from npu.ir.ops import validate_precision
         from npu.ir.rope_decompose import RoPEDecompositionPass
 
         if config is None:
             config = {}
+
+        # Reject an unencodable precision here rather than let it reach
+        # regcmd_gen's `precision_map.get(..., PREC_FP16_CFG)` and be silently
+        # reinterpreted as fp16.
+        validate_precision(self.default_precision, "LoweringPass")
+        if "precision" in config:
+            validate_precision(config["precision"], "LoweringPass config")
 
         # Rewrite high-level RoPE op into primitive ops first.
         RoPEDecompositionPass().run(op_graph)
@@ -103,7 +111,7 @@ class LoweringPass:
         Creates TensorHandles for all tensors and sets up concat aliasing
         so that input tensors are aliases into the output buffer.
         """
-        from npu.ir.ops import ConcatOp, TransposeOp, SliceOp
+        from npu.ir.ops import ConcatOp, TransposeOp, SliceOp, CastOp
         from npu.backend.alignment import align_up
 
         # Create handles for all tensors
@@ -139,6 +147,17 @@ class LoweringPass:
 
         # For TransposeOp (NCHW→NHWC): output aliases input (same buffer)
         elif isinstance(op, TransposeOp):
+            input_handle = ctx.get_or_create_handle(op.input)
+            output_handle = ctx.get_or_create_handle(op.output)
+            output_handle.alias_parent = input_handle
+            output_handle.alias_offset = 0
+            output_handle.size_bytes = input_handle.size_bytes
+
+        # For CastOp (float -> float): output aliases input (same buffer).
+        # lower_cast() only returns [] for casts between float types, which do
+        # not change a single byte because every feature buffer is fp16 on the
+        # wire regardless of the IR dtype label.
+        elif isinstance(op, CastOp):
             input_handle = ctx.get_or_create_handle(op.input)
             output_handle = ctx.get_or_create_handle(op.output)
             output_handle.alias_parent = input_handle

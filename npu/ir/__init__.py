@@ -34,6 +34,8 @@ from .ops import (
     SqrtOp,
     SplitOp,
     Precision,
+    SUPPORTED_PRECISIONS,
+    validate_precision,
 )
 from .graph import OpGraph
 from .fusion import FusionPass
@@ -72,6 +74,8 @@ __all__ = [
     'SqrtOp',
     'SplitOp',
     'Precision',
+    'SUPPORTED_PRECISIONS',
+    'validate_precision',
     'OpGraph',
     'FusionPass',
     'RoPEDecompositionPass',

@@ -47,6 +47,8 @@ def match_node(node: Any, graph: OpGraph, tensor_info: dict) -> Any:
         return _match_elementwise_binary(node, op_type, graph, tensor_info)
     elif op_type in ("Relu", "Tanh"):
         return _match_elementwise_unary(node, op_type, graph, tensor_info)
+    elif op_type == "Clip":
+        return _match_clip(node, graph, tensor_info)
     elif op_type == "Sigmoid":
         return _match_sigmoid(node, graph, tensor_info)
     elif op_type in ("SiLU", "Swish"):
@@ -180,7 +182,43 @@ def _match_matmul(node: Any, graph: OpGraph, tensor_info: dict) -> MatmulOp:
 
 
 def _match_gemm(node: Any, graph: OpGraph, tensor_info: dict) -> MatmulOp:
-    """Match Gemm node (General Matrix Multiplication)."""
+    """Match Gemm node (General Matrix Multiplication).
+
+    ONNX Gemm is ``Y = alpha * A' * B' + beta * C`` where ``A' = A^T`` if
+    ``transA`` and ``B' = B^T`` if ``transB``.  MatmulOp is only ``A @ B``
+    with ``A:[M, K]``, ``B:[K, N]``.
+
+    ``transB=1`` is the normal shape of an exported ``nn.Linear`` (weights are
+    ``[out, in]``).  These attributes used to be ignored outright, so such a
+    Gemm produced ``N = B.shape[1] = in_features`` — a silently wrong output
+    shape rather than an error.  Now a constant ``B`` is materialised
+    transposed, and everything else is rejected.
+    """
+    attrs = _get_node_attrs(node, {
+        'alpha': 1.0,
+        'beta': 1.0,
+        'transA': 0,
+        'transB': 0,
+    })
+
+    if float(attrs['alpha']) != 1.0:
+        raise NotImplementedError(
+            f"Gemm '{node.name}': alpha={attrs['alpha']} is not supported "
+            f"(MatmulOp has no output scale). Fold alpha into the weights."
+        )
+    if float(attrs['beta']) != 1.0 and len(node.input) > 2 and node.input[2]:
+        raise NotImplementedError(
+            f"Gemm '{node.name}': beta={attrs['beta']} is not supported "
+            f"(the fused bias is added with unit scale). Fold beta into C."
+        )
+    if int(attrs['transA']):
+        raise NotImplementedError(
+            f"Gemm '{node.name}': transA=1 is not supported. A is an "
+            f"activation, so transposing it needs a real transpose op; "
+            f"MatmulOp reads A as [M, K] directly and would otherwise compute "
+            f"the wrong product with no error."
+        )
+
     a_name = node.input[0]
     b_name = node.input[1]
 
@@ -195,6 +233,12 @@ def _match_gemm(node: Any, graph: OpGraph, tensor_info: dict) -> MatmulOp:
     B = graph.get_tensor(b_name)
     output = graph.get_tensor(output_name)
 
+    if int(attrs['transB']):
+        B = _transposed_constant(
+            B, graph, tensor_info,
+            reason=f"Gemm '{node.name}': transB=1",
+        )
+
     bias_tensor = graph.get_tensor(c_name) if c_name else None
 
     return MatmulOp(
@@ -206,6 +250,42 @@ def _match_gemm(node: Any, graph: OpGraph, tensor_info: dict) -> MatmulOp:
         precision=Precision.FP16,
         bias=bias_tensor,
     )
+
+
+def _transposed_constant(B: Tensor, graph: OpGraph, tensor_info: dict,
+                         *, reason: str) -> Tensor:
+    """Return a new tensor holding ``B`` transposed.
+
+    Only works when ``B`` is a rank-2 constant whose value is known, which is
+    the case for every exported ``nn.Linear`` weight.  The transposed value is
+    registered in *tensor_info* so that the caller's weight-collection walk
+    (see ``npu.runtime.llm_cli.load_and_compile``) picks it up under the new
+    name.
+    """
+    info = tensor_info.get(B.name)
+    if len(B.shape) != 2:
+        raise NotImplementedError(
+            f"{reason}: B must be rank-2 to transpose, got shape "
+            f"{tuple(B.shape)}."
+        )
+    if info is None or not info.is_constant or info.value is None:
+        raise NotImplementedError(
+            f"{reason}: B ({B.name!r}) is not a constant initializer, so it "
+            f"cannot be transposed at compile time. MatmulOp requires "
+            f"B:[K, N]; there is no transpose op that can produce it on the "
+            f"NPU. Transpose the weight in the exporter instead."
+        )
+
+    value = np.ascontiguousarray(np.asarray(info.value).T)
+    t_name = f"{B.name}_transposed"
+    t_shape = (B.shape[1], B.shape[0])
+    t_tensor = Tensor(name=t_name, shape=t_shape, dtype=B.dtype)
+    graph.tensors[t_name] = t_tensor
+    tensor_info[t_name] = ONNXTensorInfo(
+        name=t_name, dtype=info.dtype, shape=t_shape,
+        is_constant=True, value=value,
+    )
+    return t_tensor
 
 
 def _match_elementwise_binary(node: Any, op_type: str, graph: OpGraph, tensor_info: dict) -> ElementwiseOp:
@@ -267,6 +347,52 @@ def _match_elementwise_unary(node: Any, op_type: str, graph: OpGraph, tensor_inf
         op_type=op_type,
         inputs=[A],
         output=B,
+    )
+
+
+def _clip_bound(node: Any, tensor_info: dict, idx: int, attr_name: str,
+                default: float | None) -> float | None:
+    """Read a Clip bound from input *idx* (opset 11+) or attribute (opset 6)."""
+    if len(node.input) > idx and node.input[idx]:
+        info = tensor_info.get(node.input[idx])
+        if info is None or not info.is_constant or info.value is None:
+            raise NotImplementedError(
+                f"Clip '{node.name}': the {attr_name} bound is a runtime "
+                f"tensor. Only compile-time constant bounds are supported."
+            )
+        return float(np.asarray(info.value).reshape(-1)[0])
+    for attr in node.attribute:
+        if attr.name == attr_name:
+            return float(attr.f)
+    return default
+
+
+def _match_clip(node: Any, graph: OpGraph, tensor_info: dict) -> ElementwiseOp:
+    """Match Clip node → ElementwiseOp('Clip') carrying its real bounds.
+
+    Clip is how ReLU6 (``nn.Hardtanh(0, 6)``) reaches ONNX. The bounds must
+    travel with the op: fusion into a preceding Conv2D reads them back, and
+    dropping them is what turned every fused ReLU into a ReLU6.
+    """
+    a_name = node.input[0]
+    out_name = node.output[0]
+
+    A = graph.get_tensor(a_name)
+    out = graph.get_tensor(out_name)
+    if out is None or out.shape != A.shape:
+        out = Tensor(name=out_name, shape=A.shape, dtype=A.dtype)
+        graph.tensors[out_name] = out
+
+    clip_min = _clip_bound(node, tensor_info, 1, 'min', None)
+    clip_max = _clip_bound(node, tensor_info, 2, 'max', None)
+
+    return ElementwiseOp(
+        name=node.name,
+        op_type="Clip",
+        inputs=[A],
+        output=out,
+        clip_min=clip_min,
+        clip_max=clip_max,
     )
 
 
@@ -490,11 +616,16 @@ def _match_conv(node: Any, graph: OpGraph, tensor_info: dict) -> Conv2DOp:
         'strides': (1, 1),
         'pads': (0, 0, 0, 0),
         'group': 1,
+        # `dilations` used to be neither read nor rejected here, so a dilated
+        # ONNX conv compiled to an ordinary dense one.  Read it and hand it to
+        # Conv2DOp, whose validation rejects anything but (1, 1).
+        'dilations': (1, 1),
     })
     kernel_shape = attrs['kernel_shape']
     strides = attrs['strides']
     pads = attrs['pads']
     group = attrs['group']
+    dilations = tuple(attrs['dilations']) or (1, 1)
 
     padding = (pads[0], pads[2], pads[1], pads[3])
 
@@ -530,6 +661,7 @@ def _match_conv(node: Any, graph: OpGraph, tensor_info: dict) -> Conv2DOp:
         bias=bias_tensor,
         mode=0,
         groups=group,
+        dilations=dilations,
     )
 
 

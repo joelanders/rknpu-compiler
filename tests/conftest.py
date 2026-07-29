@@ -422,7 +422,10 @@ def compile_and_run(H, W, C, N, kH, kW, stride, padding="valid",
         bias = np.random.randn(N).astype(np.float32) * 0.5
         weight_dict["bias"] = bias
 
-    clip_max = 6.0 if relu else 0.0
+    # Conv2DOp(relu=True) now means a *plain* ReLU: the upper bound lives in
+    # Conv2DOp.clip_max and defaults to 0.0 (= no upper bound).  This used to
+    # read `6.0 if relu else 0.0`, mirroring lower_conv's hardcoded ReLU6.
+    clip_max = 0.0
 
     # Compute reference
     if groups > 1:

@@ -233,12 +233,12 @@ class TestLoweringPass:
         assert c_handle in task2.inputs
 
     def test_config_precision(self):
-        """Test that config precision is used."""
+        """A supported precision passes straight through lowering."""
         graph = OpGraph()
 
-        A = Tensor(name="A", shape=(1, 64), dtype="float32")
-        B = Tensor(name="B", shape=(64, 128), dtype="float32")
-        C = Tensor(name="C", shape=(1, 128), dtype="float32")
+        A = Tensor(name="A", shape=(1, 64), dtype="float16")
+        B = Tensor(name="B", shape=(64, 128), dtype="float16")
+        C = Tensor(name="C", shape=(1, 128), dtype="float16")
 
         graph.add_tensor(A)
         graph.add_tensor(B)
@@ -250,14 +250,35 @@ class TestLoweringPass:
         graph.set_inputs(["A", "B"])
         graph.set_outputs(["C"])
 
-        # Run lowering with FP32 config
-        lowering = LoweringPass(default_precision="float32")
-        npu_graph = lowering.run(graph, config={"precision": "float32"})
+        lowering = LoweringPass(default_precision="float16")
+        npu_graph = lowering.run(graph, config={"precision": "float16"})
 
-        # Note: MatmulOp.to_task() currently doesn't use ctx precision
-        # This test verifies the lowering infrastructure works
-        # In the future, to_task() should respect ctx.config["precision"]
         assert len(npu_graph.tasks) == 1
+
+    def test_config_precision_fp32_rejected(self):
+        """fp32 must be rejected, not silently encoded as fp16.
+
+        Regression test: ``regcmd_gen.precision_map.get(prec, PREC_FP16_CFG)``
+        has no "float32" key, so an fp32 graph used to emit regcmds
+        byte-identical to fp16 (0 of 112 words differed) — and so did the
+        literal string "nonsense".
+        """
+        graph = OpGraph()
+
+        A = Tensor(name="A", shape=(1, 64), dtype="float16")
+        B = Tensor(name="B", shape=(64, 128), dtype="float16")
+        C = Tensor(name="C", shape=(1, 128), dtype="float16")
+        for t in (A, B, C):
+            graph.add_tensor(t)
+        graph.add_op(MatmulOp(name="matmul1", A=A, B=B, C=C))
+        graph.set_inputs(["A", "B"])
+        graph.set_outputs(["C"])
+
+        with pytest.raises(ValueError, match="unsupported precision 'float32'"):
+            LoweringPass(default_precision="float32").run(graph)
+
+        with pytest.raises(ValueError, match="unsupported precision 'nonsense'"):
+            LoweringPass().run(graph, config={"precision": "nonsense"})
 
 
     def test_transpose_zero_cost(self):

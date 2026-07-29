@@ -107,12 +107,49 @@ def lower_conv2d(op: Conv2DOp, ctx: LoweringContext):
 
     pad_top, pad_bottom, pad_left, pad_right = op._compute_padding()
 
+    # Conv2DOp._validate() already rejects grouped and dilated convolutions at
+    # construction, but `groups` is a plain mutable field and other passes edit
+    # ops in place, so re-check here: the descriptor builders accept `groups`
+    # and never read it, and a grouped conv that slipped through would compile
+    # to a dense one and return wrong numbers with no error.
+    if op.groups != 1 and op.groups != C:
+        raise NotImplementedError(
+            f"lower_conv2d({op.name}): groups={op.groups} with C={C} is a "
+            f"grouped convolution, which the backend does not implement — "
+            f"fill_conv_mode0_descriptors() ignores its `groups` argument, so "
+            f"this would silently become a dense convolution. Only groups=1 "
+            f"and groups=C are supported."
+        )
+    if tuple(getattr(op, 'dilations', (1, 1))) != (1, 1):
+        raise NotImplementedError(
+            f"lower_conv2d({op.name}): dilations="
+            f"{tuple(op.dilations)} is not supported anywhere in the backend."
+        )
+
     is_depthwise = op.groups > 1 and op.groups == C
-    clip_max = 6.0 if op.relu else 0.0
+    # Faithful activation: `relu` says whether there is a clamp at 0, and
+    # `clip_max` says whether there is an upper bound (6.0 for ReLU6, 0.0 for a
+    # plain ReLU).  This used to be `6.0 if op.relu else 0.0`, which turned
+    # every fused ReLU into a ReLU6 — correct for MobileNet, wrong for ResNet.
+    clip_max = float(op.clip_max) if op.relu else 0.0
 
     if op.mode == 0:
         # Mode 0: general convolution via im2col + MAC
         conv_mode = getattr(op, '_force_conv_mode', 0)
+
+        if conv_mode == 3 and op.relu and clip_max != 6.0:
+            # _fill_conv_mode3_descriptors() passes force_clip6=True, hardwiring
+            # bn_relux_cmp to float32(6.0).  Mode 3 therefore cannot express a
+            # plain ReLU.  Reject rather than emit a clamp nobody asked for.
+            raise NotImplementedError(
+                f"lower_conv2d({op.name}): conv_mode=3 (CHANNEL_EXT) hardwires "
+                f"the activation to Clip(0, 6) in "
+                f"npu/backend/_cna_regcfg.py:_fill_conv_mode3_descriptors "
+                f"(force_clip6=True), but this op asks for "
+                f"{'ReLU' if clip_max == 0.0 else f'Clip(0, {clip_max})'}. "
+                f"Fixing this needs force_clip6 replaced by the task's real "
+                f"clip_max in the backend."
+            )
 
         compute_task = AbstractConv2DTask(
             op_name=op.name,
@@ -297,7 +334,14 @@ def lower_conv2d(op: Conv2DOp, ctx: LoweringContext):
         # becomes a separate EW task (see _residual_task).
         return _with_residual(op, compute_task, [compute_task], ctx, clip_max)
     else:
-        # Mode 6: legacy direct spatial convolution (C <= 32, no padding)
+        # Mode 6: legacy direct spatial convolution (C <= 32, no padding).
+        # Mode 6 has no BN clip stage, so an upper bound cannot be honoured.
+        if clip_max > 0.0:
+            raise NotImplementedError(
+                f"lower_conv2d({op.name}): mode 6 (direct spatial) cannot apply "
+                f"an upper activation bound (asked for Clip(0, {clip_max})); it "
+                f"only supports a plain ReLU. Use mode=0."
+            )
         compute_task = AbstractConv2DTask(
             op_name=op.name,
             C=C,

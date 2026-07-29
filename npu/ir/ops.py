@@ -18,6 +18,54 @@ class Precision:
     FP16 = "float16"
     INT8 = "int8"
     INT16 = "int16"
+    BF16 = "bfloat16"
+
+
+#: Precisions for which the backend register encoders have a real
+#: configuration.  Keep this in sync with ``precision_map`` in
+#: ``npu/backend/regcmd_gen.py``.
+#:
+#: Anything *outside* this set used to be swallowed by that map's
+#: ``.get(task.precision, PREC_FP16_CFG)`` default and silently reinterpreted
+#: as fp16: a ``"float32"`` matmul emitted regcmds byte-identical to fp16
+#: (0 of 112 words differed) and so did the literal string ``"nonsense"``.
+#: Validation happens here, at the IR boundary, so an unsupported precision is
+#: rejected before it can reach the hardware as a wrong number.
+SUPPORTED_PRECISIONS = frozenset({
+    Precision.FP16,
+    Precision.INT8,
+    Precision.INT16,
+    Precision.BF16,
+})
+
+
+def validate_precision(precision: str, where: str) -> str:
+    """Reject a precision the backend cannot actually encode.
+
+    Args:
+        precision: precision string as it will be handed to the backend
+        where: human-readable context for the error message
+
+    Returns:
+        *precision* unchanged, if it is supported.
+
+    Raises:
+        ValueError: if *precision* is not in :data:`SUPPORTED_PRECISIONS`.
+    """
+    if precision in SUPPORTED_PRECISIONS:
+        return precision
+
+    supported = ", ".join(repr(p) for p in sorted(SUPPORTED_PRECISIONS))
+    hint = ""
+    if precision == Precision.FP32:
+        hint = (" The NPU has no fp32 datapath — every feature buffer is fp16 "
+                "on the wire. Convert to fp16 in the frontend and label the op "
+                "Precision.FP16 explicitly, rather than letting 'float32' fall "
+                "through to an fp16 encoding that looks like it worked.")
+    raise ValueError(
+        f"{where}: unsupported precision {precision!r}. Supported: {supported}."
+        f"{hint}"
+    )
 
 
 # =============================================================================
@@ -85,6 +133,7 @@ class MatmulOp(Op):
     bias: Tensor | None = None
 
     def __post_init__(self):
+        validate_precision(self.precision, f"MatmulOp({self.name})")
         inputs = [self.A, self.B]
         if self.bias is not None:
             inputs.append(self.bias)
@@ -126,11 +175,20 @@ class ElementwiseOp(Op):
         op_type: Type of elementwise operation
         inputs: Input tensors (1 for unary, 2 for binary)
         output: Output tensor (same shape as inputs)
+        clip_min: Lower bound, only meaningful for op_type == "Clip"
+        clip_max: Upper bound, only meaningful for op_type == "Clip"
+
+    ``Clip`` carries its actual bounds so that fusion into a preceding Conv2D
+    can reproduce *those* bounds.  Before these fields existed, a fused
+    activation was recorded as a bare ``relu=True`` flag and the conv lowering
+    hardcoded ``clip_max = 6.0``, so a plain ReLU silently became ReLU6.
     """
     name: str
-    op_type: str  # e.g., "Add", "Mul", "Sigmoid", "Tanh", "ReLU"
+    op_type: str  # e.g., "Add", "Mul", "Sigmoid", "Tanh", "ReLU", "Clip"
     inputs: list[Tensor]
     output: Tensor
+    clip_min: float | None = None
+    clip_max: float | None = None
 
     def __post_init__(self):
         # Call parent init with our attributes
@@ -336,9 +394,13 @@ class Conv2DOp(Op):
         kernel_size: (kH, kW)
         strides: (sH, sW) — must be equal
         padding: "valid" (no padding) or "same" (pad to preserve spatial dims)
-        relu: Whether to apply ReLU activation
+        relu: Whether to apply an activation clamp at 0 (ReLU)
         bias: Optional per-channel bias tensor
         mode: 0=im2col (general), 6=direct spatial (C<=32 legacy)
+        groups: 1=standard conv, C=depthwise conv. Nothing else is supported.
+        dilations: (dH, dW). Only (1, 1) is supported.
+        clip_max: Upper clamp applied after ReLU. 0.0 = plain ReLU (no upper
+            bound), 6.0 = ReLU6. Only meaningful when ``relu`` is True.
     """
     name: str
     input: Tensor
@@ -352,14 +414,99 @@ class Conv2DOp(Op):
     residual: Tensor | None = None
     mode: int = 0   # 6 = RKNN's direct-conv layout; never produced correct output
     groups: int = 1  # 1=standard conv, C=depthwise conv
+    dilations: tuple[int, int] = (1, 1)
+    clip_max: float = 0.0
 
     def __post_init__(self):
+        self._validate()
         inputs = [self.input, self.weight]
         if self.bias is not None:
             inputs.append(self.bias)
         if self.residual is not None:
             inputs.append(self.residual)
         Op.__init__(self, self.name, inputs, [self.output])
+
+    def _validate(self) -> None:
+        """Reject convolutions the backend would silently miscompile.
+
+        Every check here guards a parameter that the descriptor builders
+        *accept and never read*, so an unchecked value does not fail — it
+        produces a different convolution than the one that was asked for.
+        """
+        shape = tuple(self.input.shape)
+        if len(shape) != 3:
+            raise ValueError(
+                f"Conv2DOp({self.name}): input must be rank-3 [H, W, C], got "
+                f"shape {shape}. The CNA feature layout is [C/8, H, W, 8] and "
+                f"carries no batch dimension; the frontend must strip N "
+                f"(batch > 1 is not supported)."
+            )
+        C = shape[2]
+
+        dilations = tuple(self.dilations)
+        if dilations != (1, 1):
+            raise NotImplementedError(
+                f"Conv2DOp({self.name}): dilations={dilations} is not "
+                f"supported. There is no dilation support anywhere in the "
+                f"backend — the CNA im2col descriptors have no dilation field, "
+                f"so a dilated convolution would be compiled as a dense one "
+                f"and silently return wrong numbers. Rejecting instead. "
+                f"Implementing it needs CNA dilation programming plus a "
+                f"matching CBUF feature-window calculation in "
+                f"npu/backend/_cna_regcfg.py."
+            )
+
+        g = self.groups
+        if not isinstance(g, int) or g < 1:
+            raise ValueError(
+                f"Conv2DOp({self.name}): groups must be a positive integer, "
+                f"got {g!r}."
+            )
+        if C % g != 0:
+            raise ValueError(
+                f"Conv2DOp({self.name}): groups={g} does not divide the input "
+                f"channel count C={C}."
+            )
+        if g != 1 and g != C:
+            raise NotImplementedError(
+                f"Conv2DOp({self.name}): groups={g} with C={C} is a grouped "
+                f"convolution, which is not supported. Only groups=1 (dense) "
+                f"and groups=C={C} (depthwise) are implemented. "
+                f"fill_conv_mode0_descriptors() takes a `groups` argument and "
+                f"never reads it, so this would compile to a *dense* "
+                f"convolution over all {C} channels and silently return wrong "
+                f"numbers. Rejecting instead. Implementing it needs either G "
+                f"separate Conv2DOps over channel slices joined by a ConcatOp, "
+                f"or real CNA group programming."
+            )
+
+        w_shape = tuple(self.weight.shape)
+        if len(w_shape) == 4:
+            expected_c = C // g
+            if w_shape[1] != expected_c:
+                raise ValueError(
+                    f"Conv2DOp({self.name}): weight is [N, C_per_group, kH, kW]"
+                    f" = {w_shape}, but groups={g} and C={C} require "
+                    f"C_per_group={expected_c}, not {w_shape[1]}."
+                )
+            if g > 1 and g == C and w_shape[0] != C:
+                raise ValueError(
+                    f"Conv2DOp({self.name}): depthwise conv (groups=C={C}) "
+                    f"needs N == C, but weight is {w_shape}."
+                )
+
+        if self.clip_max < 0.0:
+            raise ValueError(
+                f"Conv2DOp({self.name}): clip_max must be >= 0 "
+                f"(0 = plain ReLU), got {self.clip_max}."
+            )
+        if self.clip_max > 0.0 and not self.relu:
+            raise ValueError(
+                f"Conv2DOp({self.name}): clip_max={self.clip_max} requires "
+                f"relu=True — the DPU BN stage clamps at 0 before it clamps at "
+                f"clip_max, so an upper bound without a lower bound is not "
+                f"representable."
+            )
 
     def _compute_padding(self) -> tuple[int, int, int, int]:
         """Compute per-side padding (top, bottom, left, right).
@@ -998,4 +1145,6 @@ __all__ = [
 
     # Precision
     'Precision',
+    'SUPPORTED_PRECISIONS',
+    'validate_precision',
 ]

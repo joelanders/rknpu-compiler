@@ -154,6 +154,7 @@ def load_mobilenetv2(max_ops=None):
                 strides=stride,
                 padding=padding,
                 relu=has_clip,
+                clip_max=6.0 if has_clip else 0.0,   # ReLU6 (Clip(0, 6))
                 bias=bias_tensor,
                 residual=residual_t,
                 mode=0,

@@ -86,10 +86,30 @@ class PatternMatcher:
             )
             graph.add_op(op)
 
+        # Step 4d: Drop constant tensors that no op ended up consuming.
+        #
+        # A matcher may substitute a rewritten copy of a weight — a Gemm with
+        # transB=1 replaces its [N, K] weight with a transposed [K, N] one —
+        # which leaves the original with no users.  Callers build the weights
+        # dict by walking graph.tensors (see npu.runtime.llm_cli), so an
+        # orphaned initializer becomes a weight with no buffer in the compiled
+        # graph.
+        self._drop_orphan_constants(graph)
+
         # Step 5: Mark graph inputs and outputs
         self._mark_inputs_outputs(onnx_model, graph)
 
         return graph
+
+    def _drop_orphan_constants(self, graph: OpGraph) -> None:
+        """Remove constant tensors with no producer and no consumers."""
+        for name, tensor in list(graph.tensors.items()):
+            if tensor.users or tensor.producer is not None:
+                continue
+            info = self.tensor_info.get(name)
+            if info is None or not info.is_constant:
+                continue
+            del graph.tensors[name]
 
     def _extract_tensor_info(self, onnx_model: Any) -> None:
         """Extract tensor information from ONNX model.

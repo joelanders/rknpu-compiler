@@ -481,6 +481,7 @@ def load_yolov5():
         'concat_107_shapes': [hwc(nodes[106].output[0]), hwc(node35_onnx)],
     }
 
+    load_yolov5.tensor_maps = (seg_a_map, seg_b_map, seg_c_map)   # for debugging
     return segments, all_weights, cross_info
 
 

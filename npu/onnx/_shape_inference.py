@@ -215,9 +215,19 @@ def infer_output_shapes(node: Any, tensor_info: dict) -> list[tuple[int, ...]]:
         a_info = tensor_info.get(node.input[0])
         b_info = tensor_info.get(node.input[1])
         if a_info and a_info.shape and b_info and b_info.shape:
-            M = a_info.shape[0]
-            N = b_info.shape[1]
+            # Gemm computes A' @ B', with A' = A^T if transA and B' = B^T if
+            # transB.  Ignoring transB here made a transposed-B Gemm claim an
+            # output width of in_features instead of out_features.
+            attrs = _get_node_attrs(node, {'transA': 0, 'transB': 0})
+            M = a_info.shape[1] if int(attrs['transA']) else a_info.shape[0]
+            N = b_info.shape[0] if int(attrs['transB']) else b_info.shape[1]
             return [(M, N)]
+        return [()]
+
+    elif node.op_type == 'Clip':
+        a_info = tensor_info.get(node.input[0])
+        if a_info:
+            return [a_info.shape]
         return [()]
 
     elif node.op_type == 'Softmax':

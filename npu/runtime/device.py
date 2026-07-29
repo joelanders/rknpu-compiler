@@ -12,6 +12,7 @@ import fcntl
 import mmap
 import os
 import struct
+import warnings
 
 import numpy as np
 
@@ -52,6 +53,103 @@ JOB_PC = 1 << 0
 JOB_NONBLOCK = 1 << 1
 JOB_PINGPONG = 1 << 2
 JOB_BLOCK = 0
+
+# ---------------------------------------------------------------------------
+# Core masks
+# ---------------------------------------------------------------------------
+# The rknpu driver only accepts a *contiguous* set of cores starting at core 0
+# (single-core masks excepted).  0x5 (cores 0+2) and 0x6 (cores 1+2) return a
+# bare EINVAL from the SUBMIT ioctl, which is easy to misread as a bug in the
+# regcmds.  Reject them here with an explanation instead.
+SINGLE_CORE_MASKS = (0x1, 0x2, 0x4)
+VALID_CORE_MASKS = (0x1, 0x2, 0x4, 0x3, 0x7)
+
+
+class CoreMaskWarning(UserWarning):
+    """Raised when the requested core_mask cannot be honoured as asked.
+
+    This hardware fails silently: a dependency chain split across cores
+    returns zeros rather than an error.  Any reduction of the requested
+    core_mask is therefore reported rather than applied quietly.
+    """
+
+
+def lowest_core(core_mask):
+    """Return the single-core mask for the lowest core in *core_mask*."""
+    return core_mask & -core_mask
+
+
+def resolve_core_mask(core_mask, num_tasks, independent_tasks=False,
+                      context=""):
+    """Return the core_mask that may actually be used for this submit.
+
+    The RK3588 NPU executes *all tasks belonging to one job sequentially on
+    one core* (Mesa UAPI: "All tasks in the same job will be executed
+    sequentially on the same core.").  The driver's ``subcore_task[]`` array
+    is the mechanism for spreading *independent* tasks over cores — using it
+    for a PC-chained dependency chain runs the consumer concurrently with the
+    producer, which reads a zeroed intermediate buffer and yields exactly 0.0.
+
+    Therefore:
+
+    * ``num_tasks > 1`` and ``independent_tasks=False`` (the default, and the
+      only case this compiler currently generates, since every multi-task
+      submit group is PC-chained) → the whole run stays on **one** core.
+    * ``num_tasks == 1`` under a multi-core mask → the driver would idle the
+      other cores anyway; collapse to one core.
+    * ``independent_tasks=True`` with more tasks than cores is the only case
+      that keeps a multi-core mask.
+
+    Every reduction is reported through :class:`CoreMaskWarning`.
+    """
+    if core_mask not in VALID_CORE_MASKS:
+        raise ValueError(
+            f"core_mask=0x{core_mask:x} is not supported by the rknpu driver. "
+            f"Valid masks are 0x1/0x2/0x4 (a single core), 0x3 (cores 0+1) and "
+            f"0x7 (all three cores).  Non-contiguous masks such as 0x5 and 0x6 "
+            f"are rejected by SUBMIT with a bare EINVAL."
+        )
+
+    if core_mask in SINGLE_CORE_MASKS:
+        return core_mask
+
+    where = f" [{context}]" if context else ""
+
+    if num_tasks > 1 and not independent_tasks:
+        new_mask = lowest_core(core_mask)
+        warnings.warn(
+            f"core_mask 0x{core_mask:x} -> 0x{new_mask:x}{where}: a submit of "
+            f"{num_tasks} PC-chained tasks must run on a single core.  All "
+            f"tasks in one job execute sequentially on the same core; "
+            f"distributing a dependency chain across cores runs the consumer "
+            f"before the producer has written its output and silently returns "
+            f"zeros.  Split the work into independent submit groups to use "
+            f"more than one core.",
+            CoreMaskWarning, stacklevel=3)
+        return new_mask
+
+    if num_tasks == 1:
+        new_mask = lowest_core(core_mask)
+        warnings.warn(
+            f"core_mask 0x{core_mask:x} -> 0x{new_mask:x}{where}: a single-task "
+            f"submit occupies one core; the driver times out if a core in the "
+            f"mask is left idle.",
+            CoreMaskWarning, stacklevel=3)
+        return new_mask
+
+    # independent_tasks and num_tasks > 1: we may keep multiple cores, but no
+    # core in the mask is allowed to be idle.
+    active = [i for i in range(3) if core_mask & (1 << i)]
+    if num_tasks < len(active):
+        new_mask = sum(1 << c for c in active[:num_tasks])
+        warnings.warn(
+            f"core_mask 0x{core_mask:x} -> 0x{new_mask:x}{where}: only "
+            f"{num_tasks} independent tasks to spread over {len(active)} "
+            f"cores; the driver times out if a core in the mask is idle.",
+            CoreMaskWarning, stacklevel=3)
+        return new_mask
+
+    return core_mask
 
 # ---------------------------------------------------------------------------
 # Action types
@@ -522,7 +620,7 @@ class Device:
     # -- task submission ---------------------------------------------------
 
     def submit(self, task_buf, core_mask, num_tasks=1, task_start=0,
-               flags=None, timeout=1000):
+               flags=None, timeout=1000, independent_tasks=False):
         """Submit a task to the NPU.
 
         Parameters
@@ -530,7 +628,9 @@ class Device:
         task_buf : Buffer
             Buffer containing ``RknpuTask`` struct(s), allocated with ``MEM_TASK``.
         core_mask : int
-            1=core0, 2=core1, 4=core2, 7=all three.
+            1=core0, 2=core1, 4=core2, 3=cores 0+1, 7=all three.  Any other
+            value raises ``ValueError``: the driver rejects non-contiguous
+            masks (0x5, 0x6) with a bare ``EINVAL``.
         num_tasks : int
             Number of ``RknpuTask`` entries in the buffer.
         task_start : int
@@ -539,7 +639,19 @@ class Device:
             Submit flags.  ``None`` → ``JOB_PC | JOB_BLOCK | JOB_PINGPONG``.
         timeout : int
             Timeout in milliseconds (default 1000).
+        independent_tasks : bool
+            ``True`` only if the ``num_tasks`` tasks in this submit have **no
+            data dependency on each other** and may therefore be spread over
+            several cores.  Defaults to ``False`` — every multi-task submit
+            this compiler builds is a PC chain, and splitting a PC chain
+            across cores silently produces zeros (see
+            :func:`resolve_core_mask`).  A dependent run is forced onto a
+            single core, with a :class:`CoreMaskWarning`.
         """
+        core_mask = resolve_core_mask(
+            core_mask, num_tasks, independent_tasks=independent_tasks,
+            context=f"submit task_start={task_start} num_tasks={num_tasks}")
+
         sub = RknpuSubmit()
         sub.flags = flags if flags is not None else (JOB_PC | JOB_BLOCK | JOB_PINGPONG)
         sub.timeout = timeout
@@ -562,22 +674,20 @@ class Device:
         # depending on how many cores are active (use_core_num):
         #   1 or 2 cores: subcore_task[core_index]        (indices 0..1)
         #   3 cores:      subcore_task[core_index + 2]    (indices 2..4)
-        if core_mask in (1, 2, 4):
-            # Single core: use_core_num=1, driver reads subcore_task[core_idx]
+        if core_mask in SINGLE_CORE_MASKS:
+            # Single core: use_core_num=1, driver reads subcore_task[core_idx].
+            # All num_tasks tasks run sequentially on this one core, which is
+            # what a PC chain requires.
             core_idx = {1: 0, 2: 1, 4: 2}[core_mask]
             sub.subcore_task[core_idx].task_start = task_start
             sub.subcore_task[core_idx].task_number = num_tasks
         else:
-            # Multi-core: distribute tasks across active cores.
+            # Multi-core: distribute *independent* tasks across active cores.
+            # resolve_core_mask() guarantees we only get here with
+            # independent_tasks=True and num_tasks >= len(active), so no core
+            # is left idle and no dependency chain is being split.
             active = [i for i in range(3) if core_mask & (1 << i)]
             count = len(active)
-            # Reduce core_mask so no core is idle (idle cores cause driver timeout).
-            cores_needed = min(count, num_tasks)
-            if cores_needed < count:
-                active = active[:cores_needed]
-                core_mask = sum(1 << c for c in active)
-                sub.core_mask = core_mask
-                count = cores_needed
             per_core = num_tasks // count
             remainder = num_tasks % count
             # Kernel quirk: for 3-core mode the driver reads

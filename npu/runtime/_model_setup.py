@@ -6,9 +6,13 @@ metadata, and build execution segments.  They are pure computation that
 reads from the ExecPlan and writes into pre-allocated buffers.
 """
 
+import warnings
+
 import numpy as np
 
 from ..backend.alignment import align_up as _align_up, pad_m as _pad_m
+from .device import (CoreMaskWarning, SINGLE_CORE_MASKS, VALID_CORE_MASKS,
+                     lowest_core)
 
 # Weight packing
 from .weight_pack import pack_weight
@@ -152,8 +156,24 @@ def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
                         regcmd_buf_dma, lut_task_addrs, trace_fn):
     """Build submit groups from the execution plan.
 
-    Returns (submit_groups, repeat_groups, lut_indices).
+    Returns (submit_groups, repeat_groups, lut_indices, cached_single_group).
+
+    Every group returned here that holds more than one task is PC-chained by
+    :func:`_apply_pc_chaining_range` below, i.e. it is a *dependency chain*.
+    The RK3588 NPU runs all tasks of one job sequentially on one core, so such
+    a group must be given a single-core mask: handing it 0x3/0x7 makes the
+    driver split the chain over two cores, the consumer then reads the zeroed
+    intermediate buffer and the model silently returns 0.0.  Parallelism has
+    to come from independent submit groups, never from splitting a chain.
     """
+    if core_mask not in VALID_CORE_MASKS:
+        raise ValueError(
+            f"core_mask=0x{core_mask:x} is not supported by the rknpu driver. "
+            f"Valid masks are 0x1/0x2/0x4 (a single core), 0x3 (cores 0+1) and "
+            f"0x7 (all three cores).  Non-contiguous masks such as 0x5 and 0x6 "
+            f"are rejected by SUBMIT with a bare EINVAL."
+        )
+
     # Detect LUT task boundaries
     lut_upload_indices = set()
     lut_execute_indices = set()
@@ -186,12 +206,36 @@ def build_submit_groups(plan, num_tasks, core_mask, regcmd_array,
     if group_start < num_tasks:
         raw_groups.append((group_start, num_tasks - group_start))
 
+    # Every multi-task group below is a PC chain, so it has to be serialised
+    # onto one core.  A single-task group cannot use more than one core
+    # either -- the driver times out if a core named in the mask is idle --
+    # so the whole plan collapses to one core.  This is not a workaround: with
+    # the group structure this compiler builds there is no submit that could
+    # legitimately occupy two cores at once.
+    serial_mask = lowest_core(core_mask)
+    chained_groups = sum(1 for _, g_count in raw_groups if g_count > 1)
+
     submit_groups = []
     for g_start, g_count in raw_groups:
         if g_count == 1 and g_start in lut_indices:
             submit_groups.append((g_start, g_count, 0x1))
         else:
-            submit_groups.append((g_start, g_count, core_mask))
+            submit_groups.append((g_start, g_count, serial_mask))
+
+    if core_mask not in SINGLE_CORE_MASKS:
+        warnings.warn(
+            f"core_mask 0x{core_mask:x} -> 0x{serial_mask:x} for this model: "
+            f"{len(raw_groups)} submit group(s), {chained_groups} of them "
+            f"PC-chained.  All tasks in one job execute sequentially on a "
+            f"single core, so a chained group cannot be spread over cores "
+            f"without the consumer racing the producer and returning zeros. "
+            f"Multi-core execution needs independent submit groups issued as "
+            f"separate jobs, which this plan does not have.",
+            CoreMaskWarning, stacklevel=2)
+        if trace_fn is not None:
+            trace_fn('CORES', f"requested 0x{core_mask:x}, using "
+                              f"0x{serial_mask:x} (chained groups must be "
+                              f"single-core)")
 
     if num_tasks > 1:
         for g_start, g_count, _ in submit_groups:

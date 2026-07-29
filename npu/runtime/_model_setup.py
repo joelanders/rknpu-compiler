@@ -330,6 +330,32 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
         if wname in _ew_input_names and wname in tensor_offsets:
             feature_weight_names.add(wname)
 
+    # A weight the graph does not know about is almost always a typo or a
+    # rename, and silently dropping it produces a model whose weight buffer
+    # keeps whatever the allocator left there — wrong numbers, no error.
+    # The one legitimate exception is a weight that was *consumed* by a
+    # derived weight (e.g. LayerNorm gamma folded into a row-broadcast
+    # tensor): the original name no longer has a buffer of its own.
+    _derived_sources = {
+        spec['source'] for spec in derived_weights.values()
+        if isinstance(spec, dict) and 'source' in spec
+    }
+    _unmatched = sorted(
+        wname for wname in weights
+        if wname not in tensor_offsets
+        and wname not in _derived_sources
+        and wname not in derived_weights
+    )
+    if _unmatched:
+        _known = sorted(tensor_offsets)
+        raise ValueError(
+            f"pack_model_weights: {len(_unmatched)} weight(s) do not match any "
+            f"tensor in the compiled graph and would be silently dropped, "
+            f"leaving those weight buffers uninitialised: {_unmatched}.  "
+            f"Graph tensors are: {_known}.  Check for a rename or a typo; if "
+            f"the tensor really is unused, remove it from the weights dict."
+        )
+
     # When uncacheable, pack_weight's fancy-indexed numpy writes cause
     # SIGBUS on WC memory.  Shadow each weight individually: pack into
     # a temp bytearray, then memcpy into the DMA mmap.
@@ -371,8 +397,20 @@ def pack_model_weights(weights, npu_graph, tensor_offsets, tensor_infos,
             off = tensor_offsets[wname]
             sz = tensor_sizes[wname]
             mem_mmap[off:off + sz] = tmp
-        if desc:
-            trace_fn('PACK', f"'{wname}'  {desc}")
+        if not desc and wname not in _derived_sources:
+            # pack_weight matched no layout, so nothing was written into the
+            # tensor's DMA buffer.  The tensor still has a buffer and the NPU
+            # will still read it — of uninitialised memory.  Fail here rather
+            # than at the numerics.  (A weight that is only *consumed* by a
+            # derived tensor is exempt: its own buffer is never read.)
+            raise ValueError(
+                f"pack_model_weights: no packing layout matched weight "
+                f"'{wname}' (shape={tuple(info.shape)}, precision={prec}).  "
+                f"Its DMA buffer would be left uninitialised and the NPU "
+                f"would read garbage from it.  pack_weight() handles conv2d "
+                f"weights, conv2d biases and 2-D matmul weights."
+            )
+        trace_fn('PACK', f"'{wname}'  {desc}")
 
 
 def build_io_metadata(plan, activation_names, output_names, input_infos,

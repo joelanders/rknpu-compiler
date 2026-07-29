@@ -29,13 +29,27 @@ def _build_addr_ranges(addr_map, tensor_sizes):
     (alloc_start, alloc_end, real_dma_base) ranges so we can do range
     lookups.
 
+    ``tensor_sizes`` **must** be the compiler's tensor sizes (the width of
+    the allocator's address space for that tensor), never the size of the
+    DMA buffer that backs it.  ``Device.alloc()`` may return a buffer far
+    larger than requested — it re-allocates with padding to dodge the IOMMU
+    IOVA limit — and a range built from that inflated size overlaps the
+    *next* tensor's allocator address.  Since the lookup below is
+    first-match-wins, one over-wide range silently captures every tensor
+    after it and rewrites their addresses as offsets into the wrong buffer.
+
     Args:
         addr_map: {allocator_addr: real_dma_addr}
-        tensor_sizes: {allocator_addr: size_in_bytes}
+        tensor_sizes: {allocator_addr: size_in_bytes}, from the ExecPlan
 
     Returns:
         List of (alloc_start, alloc_end, real_dma_base) tuples sorted by
         alloc_start.
+
+    Raises:
+        ValueError: if two ranges overlap.  An overlap means some tensor
+            address would be patched to the wrong buffer, which the hardware
+            reports as success while writing the output nowhere.
     """
     ranges = []
     for alloc_addr, real_dma in addr_map.items():
@@ -43,6 +57,17 @@ def _build_addr_ranges(addr_map, tensor_sizes):
         if size > 0:
             ranges.append((alloc_addr, alloc_addr + size, real_dma))
     ranges.sort(key=lambda r: r[0])
+
+    for (a_start, a_end, a_dma), (b_start, b_end, b_dma) in zip(ranges, ranges[1:]):
+        if a_end > b_start:
+            raise ValueError(
+                f"DMA address ranges overlap: "
+                f"[0x{a_start:x},0x{a_end:x}) -> 0x{a_dma:x} and "
+                f"[0x{b_start:x},0x{b_end:x}) -> 0x{b_dma:x}.  Range lookup is "
+                f"first-match-wins, so every address in the overlap would be "
+                f"patched into the first buffer and the NPU would read/write "
+                f"the wrong memory while still reporting success."
+            )
     return ranges
 
 
@@ -288,13 +313,21 @@ class Executor:
 
                 self.device.sync_to_device(buf)
 
-            # Build address map for DMA patching
+            # Build address map for DMA patching.
+            #
+            # The range width is the *compiler's* tensor size, not
+            # buffers[name].size: Device.alloc() silently re-allocates with
+            # up to ~768 KB of padding when the first attempt lands above the
+            # IOMMU IOVA limit, so buffers[name].size can be orders of
+            # magnitude larger than the tensor.  Using it here made the first
+            # tensor's range swallow every later tensor's allocator address
+            # (see _build_addr_ranges).
             addr_map = {}
             tensor_sizes = {}
             for name, tensor_info in plan.tensors.items():
                 if tensor_info.dma_addr is not None and name in buffers:
                     addr_map[tensor_info.dma_addr] = buffers[name].dma_addr
-                    tensor_sizes[tensor_info.dma_addr] = buffers[name].size
+                    tensor_sizes[tensor_info.dma_addr] = tensor_info.size_bytes
 
             # Build range-based address map for patching regcmds that
             # contain alloc_base + offset (e.g. N-tiled weight addresses)

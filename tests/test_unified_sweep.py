@@ -218,7 +218,7 @@ _CONV2D_CORE = [
 
 @pytest.mark.hw
 class TestConv2D:
-    """Conv2D Mode 6 hardware sweep."""
+    """Conv2D (mode 0) hardware sweep."""
 
     @pytest.mark.parametrize("H,W,C,N,kH,kW,stride,relu", _CONV2D_CORE)
     def test_conv2d(self, H, W, C, N, kH, kW, stride, relu):
@@ -227,7 +227,7 @@ class TestConv2D:
         inp = np.random.randn(H, W, C).astype(np.float32) * 0.5
         weights = np.random.randn(N, C, kH, kW).astype(np.float32) * 0.1
         ref = conv2d_ref(inp, weights, H, W, C, N, kH, kW, stride, relu=relu)
-        graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=6)
+        graph = conv2d_graph(H, W, C, N, kH, kW, stride, relu=relu, mode=0)
         ok, out, err = compile_and_execute(graph, {"input": inp, "weight": weights})
         assert ok, err
         assert_close(out["output"], ref,

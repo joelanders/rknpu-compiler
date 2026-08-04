@@ -441,7 +441,17 @@ def gen_ew_op(
     ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_OW_OP); i += 1
 
     # WDMA size: size_0 = channels, size_1 = height<<16 | width
-    ops[i] = npuop(OP_REG_DPU, cube_c & 0xFFFF, DPU_WDMA_SIZE_0); i += 1
+    # DPU_WDMA_SIZE_0.CHANNEL_WDMA is 13 bits.  This was masked 0xFFFF,
+    # which does not truncate but does let bits 13-15 land in adjacent
+    # field space once C_aligned exceeds 8192 — reachable at 7B-class
+    # hidden sizes.  gen_cna_dpu_regcmds already used 0x1FFF here; the
+    # elementwise path did not.  Mesa's registers.xml and the RK3588 TRM
+    # agree on 13.  Raise rather than silently drop the high bits.
+    if cube_c > 0x1FFF:
+        raise ValueError(
+            f'DPU_WDMA_SIZE_0 channel={cube_c} exceeds the 13-bit field '
+            f'maximum (8191); the tensor needs channel tiling')
+    ops[i] = npuop(OP_REG_DPU, cube_c & 0x1FFF, DPU_WDMA_SIZE_0); i += 1
     wdma_1 = ((cube_h & 0x1FFF) << 16) | (cube_w & 0x1FFF)
     ops[i] = npuop(OP_REG_DPU, wdma_1, DPU_WDMA_SIZE_1); i += 1
 

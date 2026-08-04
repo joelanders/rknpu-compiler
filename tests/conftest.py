@@ -90,8 +90,20 @@ def conv2d_atol(C, kH, kW):
 
     NPU internal FP16 accumulation diverges from FP16 CPU reference
     proportionally to sqrt(MACs) per output element.
+
+    This used to be ``max(1.0, 0.4 * sqrt(C * kH * kW))``.  At C=16, 1x1 that
+    is 1.6 — against a reference whose own maximum is 0.81.  A tolerance that
+    admits an error twice the size of the signal is not a test.  It is the
+    same failure as the return-instead-of-assert class, reached through a
+    wide tolerance instead of a missing assert.
+
+    The constants below come from measurement, not from taste: across
+    1x1 and 3x3 at every C that mode-0 handles correctly, the observed max
+    absolute error is 2e-4 to 1e-3.  0.01 * sqrt(MACs) leaves two orders of
+    magnitude of headroom over that and still refuses anything remotely
+    resembling a wrong answer.
     """
-    return max(1.0, 0.4 * math.sqrt(C * kH * kW))
+    return max(0.02, 0.01 * math.sqrt(C * kH * kW))
 
 
 # ---------------------------------------------------------------------------

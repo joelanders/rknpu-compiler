@@ -319,6 +319,46 @@ class TestMobileNetV2Layers:
 
 
 # ===================================================================
+# Input-channel alignment: C_wt aligned and not aligned to 32
+# ===================================================================
+
+# _cna_regcfg.fill_conv_mode0_descriptors computes
+#     C_wt = align_up(C, 8) if 0 < C % 32 <= 8 else align_up(C, 16)
+# and uses it for weight_bytes_per_kernel and data_entries; the weight packer
+# must use the same channel count per tap (weight_pack._pack_mode0_weights).
+# Both groups must be exact.
+_C_WT_ALIGNED = [20, 24, 28, 32, 64, 96, 128]     # C_wt % 32 == 0
+_C_WT_UNALIGNED = [4, 8, 12, 16, 40, 48]          # C_wt % 32 != 0
+
+
+@pytest.mark.hw
+class TestConvMode0Alignment:
+    """Mode-0 1x1 conv accuracy as a function of the input channel count."""
+
+    @pytest.mark.parametrize("C", _C_WT_ALIGNED)
+    def test_c_wt_32_aligned_is_exact(self, C):
+        """C values whose CNA channel count is 32-aligned must be exact."""
+        npu_out, ref = compile_and_run(8, 8, C, 32, kH=1, kW=1, stride=1)
+        assert_close(npu_out, ref, f"conv 1x1 C={C}", atol=conv2d_atol(C, 1, 1))
+
+    @pytest.mark.parametrize("C", _C_WT_UNALIGNED)
+    def test_c_wt_unaligned_is_exact(self, C):
+        """C with 0 < C % 32 <= 16 (C_wt not 32-aligned) is exact too.
+
+        The weights must be packed with C_wt-channel kernels to match the
+        descriptor; see weight_pack._pack_mode0_weights.
+        """
+        npu_out, ref = compile_and_run(8, 8, C, 32, kH=1, kW=1, stride=1)
+        assert_close(npu_out, ref, f"conv 1x1 C={C}", atol=conv2d_atol(C, 1, 1))
+
+    @pytest.mark.parametrize("C", [3, 16, 48, 64, 96])
+    def test_spatial_3x3_any_c(self, C):
+        """3x3 conv across aligned and unaligned C (block order per tap)."""
+        npu_out, ref = compile_and_run(8, 8, C, 24, kH=3, kW=3, stride=1)
+        assert_close(npu_out, ref, f"conv 3x3 C={C}", atol=conv2d_atol(C, 3, 3))
+
+
+# ===================================================================
 # Phase 7: Fused residual addition via DPU EW pipeline
 # ===================================================================
 

@@ -10,6 +10,7 @@ from npu.backend import (
     RegCmdGenerator,
     BlockType,
 )
+from npu.hardware import REGCMD_COUNT_EW
 
 
 class TestRegCmdGenerator:
@@ -235,7 +236,10 @@ class TestRegCmdGenerator:
         hw_task = generator.generate_elementwise(task, input_a, zeros, output)
 
         # Verify task structure
-        assert len(hw_task.regcmds) == 73  # DPU + DPU_RDMA expects 73 RegCmds
+        # REGCMD_COUNT_EW, not a literal: it went 73 -> 74 when a padding NOP
+        # was added to keep the count even for PC chaining, and these four
+        # assertions were left behind.
+        assert len(hw_task.regcmds) == REGCMD_COUNT_EW
         assert hw_task.enable_mask == 0x0018  # DPU + DPU_RDMA
 
         # Check block types - should be DPU and DPU_RDMA
@@ -267,7 +271,7 @@ class TestRegCmdGenerator:
         hw_task = generator.generate_elementwise(task, input_a, input_b, output)
 
         # Verify task structure
-        assert len(hw_task.regcmds) == 73
+        assert len(hw_task.regcmds) == REGCMD_COUNT_EW
         assert hw_task.enable_mask == 0x0018  # DPU + DPU_RDMA
 
         # Verify DMA addresses are present in RegCmds
@@ -299,7 +303,7 @@ class TestRegCmdGenerator:
         hw_task = generator.generate_elementwise(task, input_a, zeros, output)
 
         # Verify basic structure
-        assert len(hw_task.regcmds) == 73
+        assert len(hw_task.regcmds) == REGCMD_COUNT_EW
         assert hw_task.enable_mask == 0x0018  # DPU + DPU_RDMA
 
     def test_elementwise_tanh(self):
@@ -325,7 +329,7 @@ class TestRegCmdGenerator:
         hw_task = generator.generate_elementwise(task, input_a, ones, output)
 
         # Verify basic structure
-        assert len(hw_task.regcmds) == 73
+        assert len(hw_task.regcmds) == REGCMD_COUNT_EW
         assert hw_task.enable_mask == 0x0018  # DPU + DPU_RDMA
 
 

@@ -378,7 +378,17 @@ def _gen_lut_execute(ops, cube_w, cube_h, cube_c,
     ops[i] = npuop(OP_REG_DPU, 0, DPU_BS_OW_OP); i += 1
 
     # WDMA size
-    ops[i] = npuop(OP_REG_DPU, cube_c & 0xFFFF, DPU_WDMA_SIZE_0); i += 1
+    # DPU_WDMA_SIZE_0.CHANNEL_WDMA is 13 bits.  This was masked 0xFFFF,
+    # which does not truncate but does let bits 13-15 land in adjacent
+    # field space once C_aligned exceeds 8192 — reachable at 7B-class
+    # hidden sizes.  gen_cna_dpu_regcmds already used 0x1FFF here; the
+    # elementwise path did not.  Mesa's registers.xml and the RK3588 TRM
+    # agree on 13.  Raise rather than silently drop the high bits.
+    if cube_c > 0x1FFF:
+        raise ValueError(
+            f'DPU_WDMA_SIZE_0 channel={cube_c} exceeds the 13-bit field '
+            f'maximum (8191); the tensor needs channel tiling')
+    ops[i] = npuop(OP_REG_DPU, cube_c & 0x1FFF, DPU_WDMA_SIZE_0); i += 1
     wdma_1 = ((cube_h & 0x1FFF) << 16) | (cube_w & 0x1FFF)
     ops[i] = npuop(OP_REG_DPU, wdma_1, DPU_WDMA_SIZE_1); i += 1
 
@@ -455,17 +465,29 @@ def _gen_lut_execute(ops, cube_w, cube_h, cube_c,
 
 from .abstract import AbstractMatmulTask, AbstractElementwiseTask, AbstractConv2DTask, AbstractMaxPoolTask
 
-def _reciprocal_bn_mul_cfg(max_domain):
-    """Compute BN_MUL_CFG for reciprocal LUT with given domain."""
-    prescale = 16384.0 / max_domain
+def _prescale_bn_mul_cfg(prescale):
+    """Pack a LUT input prescale into BN_MUL_CFG (FP16 in the high 16 bits)."""
     prescale_fp16 = int(np.array([prescale], dtype=np.float16).view(np.uint16)[0])
     return prescale_fp16 << 16
+
+
+def _reciprocal_bn_mul_cfg(max_domain):
+    """Compute BN_MUL_CFG for reciprocal LUT with given domain."""
+    return _prescale_bn_mul_cfg(16384.0 / max_domain)
+
+
+# Derived from lut_tables.RSQRT_DOMAIN so the table and the prescale that
+# indexes it can never drift apart.  They did: the table was rebuilt for a
+# domain of 2.0 while this field said 8192 (= 16384/2), and nothing checked
+# that an input above the domain saturates rather than wrapping.
+from .lut_tables import RSQRT_DOMAIN as _RSQRT_DOMAIN
 from .lut_tables import EXP_NEG_LUT_SHIFT as _EXP_NEG_SHIFT
 
 _LUT_EXECUTE_PARAMS = {
     'sigmoid': dict(bn_mul_cfg=0x69120000, ew_cfg=0x300,
                     lut_le_slope_scale=0x5A43, lut_le_slope_shift=0x16),
-    'rsqrt':   dict(bn_mul_cfg=0x70000000, ew_cfg=0x300,
+    'rsqrt':   dict(bn_mul_cfg=_prescale_bn_mul_cfg(16384.0 / _RSQRT_DOMAIN),
+                    ew_cfg=0x300,
                     lut_le_slope_scale=0, lut_le_slope_shift=0,
                     lut_lo_slope_scale=0, lut_lo_slope_shift=0),
     'exp':     dict(bn_mul_cfg=0x64000000, ew_cfg=0x300,  # prescale=1024 → range [-16,16]
@@ -636,7 +658,16 @@ class RegCmdGenerator:
             "bfloat16": PREC_BF16_CFG,
             "int16": PREC_INT16_CFG,
         }
-        pc = precision_map.get(task.precision, PREC_FP16_CFG)
+        # No silent default.  An unrecognised precision used to fall back to
+        # FP16, so an int8 matmul spelled "i8" (or a dtype the frontend never
+        # validated) was compiled as FP16 against int8 data — a wrong answer
+        # with no diagnostic.  The IR now rejects bad dtypes on the frontend
+        # route, but AbstractMatmulTask can still be constructed directly.
+        if task.precision not in precision_map:
+            raise ValueError(
+                f"Unsupported matmul precision {task.precision!r}; expected "
+                f"one of {sorted(precision_map)}")
+        pc = precision_map[task.precision]
 
         # Get DMA addresses from tensor handles
         input_dma = input_a.dma_addr
@@ -996,7 +1027,7 @@ class RegCmdGenerator:
             # Kernel config
             kernel_cfg = (
                 (((stride_h - 1) & 0xF) << 20) | (((stride_w - 1) & 0xF) << 16)
-                | (((kH - 1) & 0xFF) << 8) | ((kW - 1) & 0xFF)
+                | (((kH - 1) & 0xF) << 8) | ((kW - 1) & 0xF)
             )
             ops[i] = npuop(OP_REG_PPU, kernel_cfg, 0x6034); i += 1
 
@@ -1006,8 +1037,8 @@ class RegCmdGenerator:
 
             # Padding
             pad_cfg = (
-                ((pad_bottom & 0xF) << 12) | ((pad_top & 0xF) << 8)
-                | ((pad_right & 0xF) << 4) | (pad_left & 0xF)
+                ((pad_bottom & 0x7) << 12) | ((pad_top & 0x7) << 8)
+                | ((pad_right & 0x7) << 4) | (pad_left & 0x7)
             )
             ops[i] = npuop(OP_REG_PPU, pad_cfg, 0x6040); i += 1
             ops[i] = npuop(OP_REG_PPU, 0, 0x6044); i += 1
@@ -1034,7 +1065,8 @@ class RegCmdGenerator:
             in_surf_stride = in_line_stride * H
             ops[i] = npuop(OP_REG_PPU_RDMA, in_line_stride, 0x7024); i += 1
             ops[i] = npuop(OP_REG_PPU_RDMA, in_surf_stride, 0x7028); i += 1
-            ops[i] = npuop(OP_REG_PPU_RDMA, prec & 0x7, 0x7030); i += 1
+            # PPU_RDMA_RDMA_DATA_FORMAT.IN_PRECISION is 2 bits, not 3.
+            ops[i] = npuop(OP_REG_PPU_RDMA, prec & 0x3, 0x7030); i += 1
 
             # PC control tail
             _write_pc_tail(ops, 26, TASK_PPU_ENABLE_MASK)

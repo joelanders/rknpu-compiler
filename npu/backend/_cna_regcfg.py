@@ -679,6 +679,27 @@ def _fill_conv_mode3_descriptors(
         channel_wdma=C - 1,
         width_wdma=W_out - 1,
         height_wdma=H_out_eff - 1,
+        # KNOWN DEFECT, deliberately left in place: force_clip6=True hardwires
+        # Clip(0, 6) here regardless of what the op asked for, so a plain ReLU
+        # (or no activation at all) silently becomes ReLU6 and every output
+        # above 6.0 is wrong.  Same class as the hardcoded ReLU6 removed from
+        # the conv lowering.  Unreachable today: mode 3 is only entered
+        # via `_force_conv_mode`, which nothing sets.
+        #
+        # Simply dropping force_clip6 is NOT a complete fix and was reverted on
+        # 2026-07-29 after it regressed the suite.  Completing it needs all
+        # three of:
+        #   1. this call site changed to `relu=relu, clip_max=clip_max`;
+        #   2. tests/test_conv_mode0.py::TestConvMode3::
+        #      test_mode3_register_encoding updated — it is trace-derived and
+        #      asserts DPU_BN_CFG == 0x92 / DPU_BN_RELUX_CMP == float32(6.0),
+        #      i.e. exactly the clip6 encoding.  Without force_clip6 the graph
+        #      it builds (bias, no activation) bypasses BN and yields 0x53;
+        #   3. the now-stale NotImplementedError guard at
+        #      npu/lowering/lower_conv.py:74 removed, since it exists only to
+        #      refuse plain-ReLU mode-3 ops on account of this hardwiring.
+        # Mode 3 has no passing hardware coverage, so step 2 needs a decision
+        # about what the trace actually encodes before it can be re-derived.
         **_bn_stage_flags(relu=relu, clip_max=clip_max, force_clip6=True),
         **_bs_stage_flags(has_bias=has_bias),
         ew_cfg_override=_ew_override(has_residual=has_residual),

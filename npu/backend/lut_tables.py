@@ -4,9 +4,20 @@
 Each table is 513 uint16 entries stored as Python lists.
 
 Rsqrt tables:
-  PRESCALE = 8192.0 maps input domain [0, 2] to LUT index range [0, 16384].
+  The LO table covers the input domain [0, RSQRT_DOMAIN] linearly in 512
+  steps; the DPU prescale (BN_MUL_CFG) is 16384 / RSQRT_DOMAIN, which maps
+  that domain onto the LUT index range [0, 16384].
   OUT_SCALE = 32.0 keeps table values in Q0.15 range; compensated downstream
   by folding OUT_SCALE into the W_tile broadcast matrix (2.0 instead of 1/16).
+
+  RSQRT_DOMAIN is the maximum mean-square (variance) an (Skip)RMSNorm row may
+  have before the table saturates.  It used to be 2.0, which is *below* the
+  variance of ordinary residual-stream activations: x + residual with unit-
+  variance x and residual has mean-square 2.0 exactly, so roughly half of all
+  rows fell off the end of the table and were clamped to rsqrt(2) = 0.7071.
+  That produced a silent per-row scale error of up to 27% in
+  test_skip_rmsnorm_npu, while single-row cases (variance ~1.95) passed.  See
+  notes/opus/2026-07-29-fix-hardware-bugs.md, bug 3.
 
 Sigmoid tables:
   Pre-computed FP16 sigmoid lookup values for the NPU DPU LUT engine.
@@ -15,19 +26,32 @@ Sigmoid tables:
 
 import numpy as np
 
-PRESCALE = 8192.0
+# Maximum representable rsqrt input (row mean-square).  RMS up to sqrt(8)=2.83.
+RSQRT_DOMAIN = 8.0
+PRESCALE = 16384.0 / RSQRT_DOMAIN
 OUT_SCALE = 32.0
 EPS = 1e-7
 
-# LO table (positive domain, 513 entries): rsqrt(x) for x in [0, 64]
-RSQRT_LO_TABLE = []
-for _i in range(513):
-    _x = _i / 512.0 * 16384.0 / PRESCALE
-    _val = 1.0 / np.sqrt(_x + EPS) / OUT_SCALE * 32768.0
-    RSQRT_LO_TABLE.append(min(int(round(_val)), 0x7FFF))
 
-# LE table (negative domain): saturate high (rsqrt undefined for x<0)
-RSQRT_LE_TABLE = [0x7FFF] * 513
+def build_rsqrt_tables(max_domain=RSQRT_DOMAIN):
+    """Build (le_table, lo_table, prescale) for rsqrt over [0, max_domain].
+
+    Returns the same 513-entry uint16 lists the DPU LUT upload expects, plus
+    the BN prescale the LUT execute task must program so that an input of
+    *max_domain* lands on the last table entry.
+    """
+    prescale = 16384.0 / max_domain
+    lo_table = []
+    for i in range(513):
+        x = i / 512.0 * max_domain
+        val = 1.0 / np.sqrt(x + EPS) / OUT_SCALE * 32768.0
+        lo_table.append(min(int(round(val)), 0x7FFF))
+    # LE table (negative domain): saturate high (rsqrt undefined for x<0)
+    le_table = [0x7FFF] * 513
+    return le_table, lo_table, prescale
+
+
+RSQRT_LE_TABLE, RSQRT_LO_TABLE, _ = build_rsqrt_tables(RSQRT_DOMAIN)
 
 
 # ---------------------------------------------------------------------------
